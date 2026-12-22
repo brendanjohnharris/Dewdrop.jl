@@ -20,5 +20,6 @@ lcov*.info
 assets/
 test/plots/
 .claude/
+.gitnexus/
 INSTRUCTIONS.md
 

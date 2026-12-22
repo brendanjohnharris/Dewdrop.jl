@@ -154,8 +154,11 @@ Schedule
 
 ## Plasticity
 
+See [synaptic plasticity](guide/plasticity.md).
+
 ```@docs
 STDP
+STD
 ```
 
 ## Differentiable backend
@@ -235,8 +238,11 @@ backend and `TimeseriesMakie` loaded.
 
 ```@docs
 traceplot
+traceplot!
 phaseplane
+phaseplane!
 positionplot
+positionplot!
 connectivity
 ```
 

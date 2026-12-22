@@ -13,6 +13,12 @@ per unit, over time; `of` restricts to a named subpopulation. Reuses TimeseriesM
 recipe. Requires a Makie backend and `TimeseriesMakie` loaded.
 """
 function traceplot end
+
+"""
+    traceplot!(ax, sol, name = :V; of = :all, kwargs...)
+
+Draw the lines of [`traceplot`](@ref) into the axis `ax`, and return the plot.
+"""
 function traceplot! end
 export traceplot, traceplot!
 
@@ -25,6 +31,12 @@ record key): e.g. the `(V, w)` plane of an [`AdEx`](@ref) unit. Reuses Timeserie
 recipe. Requires a Makie backend and `TimeseriesMakie` loaded.
 """
 function phaseplane end
+
+"""
+    phaseplane!(ax, sol; vars = (:V, :w), neuron = 1, kwargs...)
+
+Draw the trajectory of [`phaseplane`](@ref) into the axis `ax`, and return the plot.
+"""
 function phaseplane! end
 export phaseplane, phaseplane!
 
@@ -37,6 +49,13 @@ Scatter the per-neuron positions of a spatial network (2-D or 3-D), colored by `
 Makie backend and `TimeseriesMakie` loaded.
 """
 function positionplot end
+
+"""
+    positionplot!(ax, sol; color = :rate, kwargs...)
+
+Draw the points of [`positionplot`](@ref) into `ax`, and return the plot. `ax` is an `Axis` for 2-D
+positions and an `Axis3` for 3-D ones.
+"""
 function positionplot! end
 export positionplot, positionplot!
 

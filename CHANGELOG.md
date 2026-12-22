@@ -6,6 +6,33 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
+  `ConstantCurrent` and `FunctionalConductance`.
+- The Zenodo DOI in the README.
+
+### Fixed
+
+- A current vector or matrix that does not match the network is refused at `init`, whether it comes from
+  `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
+  `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
+- A vector `ConstantCurrent` in `stimuli =` moves to the device with `arch = GPU()`. It stayed on the host, so
+  the kernel failed to compile.
+- A `ConstantCurrent` in `stimuli =` takes `Unitful` currents, as `input =` does.
+- The version in `Project.toml` follows the tag `v0.1.0`; it still read `0.0.1-DEV`.
+- The first examples in the documentation and the connected network in the README spike: their input settled
+  below threshold.
+- The examples in the inputs guide run: they called `LIF()`, which has no default parameters.
+- The documentation builds from any clone; its environment pointed at a local folder.
+- The benchmark figure shows in the README, whose link to it was misspelled.
+
+### Changed
+
+- Dependabot also proposes updates to the `[compat]` entries.
+
+## [0.1.0] - 2026-09-23
+
+### Added
+
 - Short-term synaptic depression (`STD`, Tsodyks-Markram): a presynaptic spike transmits `w·x` and then
   depletes the resource `x ← (1-U)·x`, which recovers towards 1 with `τD`. Weights are never mutated, so
   unlike `STDP` the rule is also supported on the ensemble-batched path (which keeps one shared

@@ -68,8 +68,9 @@ targets the whole network (`src => :all`). Connectivity is chosen by which keywo
 `weight` and `delay` are scalars or per-source functions of the presynaptic index. `delay` is a
 physical time in milliseconds (resolved to integer steps at the solve `dt`); use [`steps`](@ref) for
 an explicit step count. Other keywords: `seed` keys the random wiring, `allow_self` permits
-self-connections, `plasticity` attaches an [`STDP`](@ref) rule, and `adjust = conn -> …` runs a hook
-over the materialised connectivity (e.g. [`correlate_weights`](@ref) to normalise in-degree):
+self-connections, `plasticity` attaches a rule ([`STDP`](@ref) or [`STD`](@ref)), and
+`adjust = conn -> …` runs a hook over the materialised connectivity (e.g. [`correlate_weights`](@ref)
+to normalise in-degree):
 
 ```julia
 project!(nb, :E => :E, ConductanceSynapse(τ = 5.0, Erev = 0.0);

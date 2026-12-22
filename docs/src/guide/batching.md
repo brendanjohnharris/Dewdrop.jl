@@ -78,8 +78,8 @@ The shared-connectome design rejects what cannot be tensorised over a single CSR
 
 - connectivity *structure* and per-synapse *delays* must be identical across the batch;
 - [`MultiModel`](@ref) (several model groups) is not supported; use the block-diagonal batch;
-- [`STDP`](@ref) (plastic projections) is not supported; run `B` sequential solves, or the block
-  batch.
+- [`STDP`](@ref) is not supported, as each member would need its own weights; run `B` sequential
+  solves, or the block batch. [`STD`](@ref) keeps the weights fixed and is supported.
 
 A single-group [`Heterogeneous`](@ref) model *is* supported (it resolves per neuron through the same
 megakernel seam).
@@ -132,6 +132,6 @@ block solution exposes `memberB` subpopulations via `bs.raw[:member2]`).
 - **Simulation-based inference**: ensemble batch over a `(N, B)` parameter grid, one solve per call.
 - **Noise / initial-condition realisations**: ensemble batch with default `streams` (independent per
   member) and a `(lo, hi)` `v0`.
-- **Heterogeneous topology / plastic / multi-model members**: block-diagonal [`batch`](@ref).
+- **Heterogeneous topology / STDP / multi-model members**: block-diagonal [`batch`](@ref).
 
 See also [building networks](networks.md) and [choosing a backend](backends.md).

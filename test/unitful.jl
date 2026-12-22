@@ -35,6 +35,11 @@ using Unitful
         m = LIF(; τ = 20u"ms", EL = 0u"mV", Vθ = 20u"mV", Vr = 10u"mV", R = 1u"GΩ", tref = 2u"ms")
         prob = DewdropNetwork(m, 10; input = 0.5u"pA", tspan = (0u"ms", 50u"ms"))
         @test prob.tspan == (0.0, 50.0) && prob.input == 0.5
+        # a ConstantCurrent in `stimuli =` converts like `input =`: 0.5 pA + 700 fA = 1.2 pA
+        V(input, stimuli) = solve(DewdropNetwork(m, 3; input, stimuli, tspan = (0u"ms", 50u"ms")), FixedStep(0.1)).state.state.V
+        for I in (700u"fA", fill(700u"fA", 3))
+            @test V(0.5u"pA", ConstantCurrent(I)) ≈ V(1.2, nothing)
+        end
         # connectivity weights stripped by their OWN dimension (delta→mV, COBA→nS, CUBA→pA)
         @test all(≈(0.1), fixed_prob(Dewdrop.CPU(), 10, 10, 0.5; weight = 0.1u"mV", delay = steps(1), seed = UInt64(1)).weight)
         @test all(≈(6.0), fixed_prob(Dewdrop.CPU(), 10, 10, 0.5; weight = 6u"nS", delay = steps(1), seed = UInt64(1)).weight)

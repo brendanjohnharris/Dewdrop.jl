@@ -120,13 +120,19 @@ A large connectome is block-mean binned so the image stays bounded.
 
 ## Composing figures
 
-Every recipe has a mutating form (`spikeraster!`, `psth!`, …) that draws into an existing axis, so
-they compose into Fathom panel layouts:
+Every recipe has a mutating form (`spikeraster!`, `psth!`, [`traceplot!`](@ref), [`phaseplane!`](@ref),
+[`positionplot!`](@ref), …) that draws into an existing axis and returns the plot, so they compose into
+Fathom panel layouts. Here `prob` is a spatial network of [`AdEx`](@ref) neurons with populations `E` and `I`,
+not the network above:
 
 ```julia
-fig = TwoPanel()
+sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), v = Trace(:V), w = Trace(:w)))
+
+fig = FourPanel()
 spikeraster!(Axis(fig[1, 1]; xlabel = "Time (ms)", ylabel = "Neuron"), sol)
-psth!(Axis(fig[1, 2]; xlabel = "Time (ms)", ylabel = "Rate"), sol; binwidth = 5.0)
+traceplot!(Axis(fig[1, 2]; xlabel = "Time (ms)", ylabel = "V (mV)"), sol, :v; of = :I)
+phaseplane!(Axis(fig[2, 1]; xlabel = "V (mV)", ylabel = "w (pA)"), sol; vars = (:v, :w), neuron = 3)
+positionplot!(Axis(fig[2, 2]; xlabel = "x", ylabel = "y"), sol; color = :type)   # Axis3 for 3-D positions
 addlabels!(fig)
 ```
 

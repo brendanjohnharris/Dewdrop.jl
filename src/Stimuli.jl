@@ -164,9 +164,9 @@ end
 """
     ConstantCurrent(input)
 
-A time-invariant external input current: a shared scalar or a per-neuron vector, applied to `itot`. This is
-what `input =` on a [`DewdropNetwork`](@ref) lowers to; use it (in `stimuli =`) to combine a constant input
-with other stimuli.
+A time-invariant external input current, applied to `itot`: a shared scalar, a per-neuron vector or, in a
+batched run, an `N × B` matrix with one column per member. This is what `input =` on a
+[`DewdropNetwork`](@ref) lowers to; use it (in `stimuli =`) to combine a constant input with other stimuli.
 """
 struct ConstantCurrent{In} <: AbstractStimulus
     input::In
@@ -174,6 +174,12 @@ end
 Adapt.@adapt_structure ConstantCurrent
 stim_point(::Type{<:ConstantCurrent}) = Val(:current)
 @inline stim_current(c::ConstantCurrent, x) = _binputval(c.input, x.i, x.b)
+stim_upload(c::ConstantCurrent, arch) = ConstantCurrent(on_architecture(arch, to_current(c.input)))
+function stim_validate(c::ConstantCurrent, N, nsteps, dt)
+    c.input isa AbstractArray && size(c.input, 1) != N &&         # `_batched_init` checks the columns of a matrix
+        throw(ArgumentError("input holds currents for $(size(c.input, 1)) neurons, but N = $N"))
+    return nothing
+end
 export ConstantCurrent
 
 # * WhiteNoise gains the :noise point (struct in Noise.jl)
@@ -185,9 +191,9 @@ end
 
 # * init-time hooks: device upload + shape validation
 # Two optional per-stimulus hooks the engine applies once (upload at network construction, validate at init),
-# defaulting to no-ops (`input`/`drive`/`noise` and any isbits stimulus need neither): `stim_upload` moves a
+# defaulting to no-ops (`drive`/`noise` and any isbits stimulus need neither): `stim_upload` moves a
 # stimulus's backing arrays to the run architecture (mirrors `on_architecture(arch, input)`); `stim_validate`
-# checks its shapes against the run's `(N, nsteps, dt)`. Applied across the extras tuple by the `_*_stimuli`.
+# checks its shapes against the run's `(N, nsteps, dt)`. Applied across a stimulus tuple by the `_*_stimuli`.
 stim_upload(s, arch) = s
 stim_validate(s, N, nsteps, dt) = nothing
 @inline _upload_stimuli(stimuli::Tuple, arch) = map(s -> stim_upload(_check_stimulus(s), arch), stimuli)

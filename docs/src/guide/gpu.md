@@ -72,8 +72,8 @@ sol = solve(prob, FixedStep(0.1); scatter = :auto)    # :auto (default) | :edge 
   at the cost of one device→host sync per step; far faster on large, sparsely-firing networks.
 
 `:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half
-the device L2 (the measured crossover). Plastic (STDP) projections always use `:edge`: the
-compacted scatter cannot drive the postsynaptic-potentiation branch. The full discussion, including
+the device L2 (the measured crossover). Plastic (STDP, STD) projections always use `:edge`; for STDP,
+the compacted scatter cannot drive the postsynaptic-potentiation branch. The full discussion, including
 the L2-spill crossover and the CPU case, is in [choosing a backend](backends.md).
 
 ## Batching on the device

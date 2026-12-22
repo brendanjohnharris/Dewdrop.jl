@@ -115,3 +115,54 @@ end
     warm = init(prob, FixedStep(0.1)); step!(warm)
     @test @allocated(step!(warm)) == 0
 end
+
+# Short-term depression. A presynaptic spike transmits `w·x` and then depletes `x ← (1 - U)·x`, which recovers as
+# `ẋ = (1 - x)/τD`. Neuron 1 fires every `tref + dt` (its input crosses threshold in one step), and neuron 2 has no
+# input, so `V₂` is a sum of decaying kicks whose sizes follow from that recursion alone.
+@testset "STD: closed-form depression of a regular spike train" begin
+    U, τD, τ, w, d, dt, nsteps = 0.4, 50.0, 20.0, 2.0, 3, 1.0, 400
+    m = LIF(; τ, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 9.0)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, w, d)]; npre = 2, npost = 2)
+    prob = DewdropNetwork(
+        m, 2; input = [1.0e6, 0.0], tspan = (0.0, nsteps * dt),
+        projection = Projection(DeltaSynapse(), conn; plasticity = STD(; U, τD))
+    )
+    rec = (spikes = Spikes(), V = Trace(:V))
+
+    Δ = 10                                                                    # steps between spikes
+    fired = 1:Δ:nsteps
+    x = accumulate((x, _) -> 1 - (1 - (1 - U) * x) * exp(-Δ * dt / τD), fired[2:end]; init = 1.0)
+    pushfirst!(x, 1.0)                                                        # the resource each spike finds
+    V₂ = [sum(w * x[j] * exp(-(k - (s + d) + 1) * dt / τ) for (j, s) in pairs(fired) if s + d ≤ k; init = 0.0) for k in 1:nsteps]
+
+    for backend in (Serial(), Fused())
+        sol = solve(prob, FixedStep(dt); record = rec, backend)
+        @test findall(sol.record.spikes.data[1, :]) == fired
+        @test maximum(abs, sol.record.V.data[2, :] .- V₂) < 1.0e-9
+        # periodic steady state: x* = (1 - e)/(1 - (1 - U)·e) with e = exp(-Δ/τD)
+        e = exp(-Δ * dt / τD)
+        peak = w * (1 - e) / (1 - (1 - U) * e) * exp(-dt / τ) / (1 - exp(-Δ * dt / τ))
+        @test maximum(sol.record.V.data[2, (end - Δ + 1):end]) ≈ peak rtol = 1.0e-6
+    end
+
+    # batched: the resource is per member (neuron 1 of the second member never fires)
+    b = solve(prob, FixedStep(dt); record = rec, batch = 2, input = [1.0e6 0.0; 0.0 0.0])
+    @test maximum(abs, b.record.V.data[2, 1, :] .- V₂) < 1.0e-9
+    @test all(iszero, b.record.V.data[:, 2, :])
+
+    # device scatter; the weights are never written, only the resource
+    gpu = adapt(JLArray, init(prob, FixedStep(dt); record = rec))
+    @test maximum(abs, solve!(gpu).record.V.data[2, :] .- V₂) < 1.0e-9
+    @test Array(gpu.syns[1].weight) == [w]
+end
+
+@testset "STD: refuses what it cannot run" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    net(npre) = DewdropNetwork(
+        m, 2; input = 0.0, tspan = (0.0, 1.0),
+        projection = Projection(DeltaSynapse(), Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 1)]; npre, npost = 2); plasticity = STD())
+    )
+    @test_throws ArgumentError init(net(1), FixedStep(0.1))                      # the resource is per neuron: npre == npost
+    @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted)
+    @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted, batch = 2)
+end
