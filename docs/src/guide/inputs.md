@@ -213,4 +213,4 @@ DewdropNetwork(m, N; input = fill(0.1, N), tspan = tspan,
   `FunctionalCurrent` is GPU-safe when its function is isbits; capture only isbits data (avoid closing
   over a host array; use a `TimedArray` for tabulated data).
 - **Validation.** Shapes are checked against `(N, nsteps)` at `init`, so a too-short `TimedArray`, or a
-  current vector or rate matrix of the wrong size, raises a clear error before the run.
+  current or rate array of the wrong size, raises a clear error before the run.

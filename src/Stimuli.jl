@@ -164,9 +164,9 @@ end
 """
     ConstantCurrent(input)
 
-A time-invariant external input current: a shared scalar or a per-neuron vector, applied to `itot`. This is
-what `input =` on a [`DewdropNetwork`](@ref) lowers to; use it (in `stimuli =`) to combine a constant input
-with other stimuli.
+A time-invariant external input current, applied to `itot`: a shared scalar, a per-neuron vector or, in a
+batched run, an `N × B` matrix with one column per member. This is what `input =` on a
+[`DewdropNetwork`](@ref) lowers to; use it (in `stimuli =`) to combine a constant input with other stimuli.
 """
 struct ConstantCurrent{In} <: AbstractStimulus
     input::In
@@ -174,10 +174,10 @@ end
 Adapt.@adapt_structure ConstantCurrent
 stim_point(::Type{<:ConstantCurrent}) = Val(:current)
 @inline stim_current(c::ConstantCurrent, x) = _binputval(c.input, x.i, x.b)
-stim_upload(c::ConstantCurrent, arch) = ConstantCurrent(on_architecture(arch, c.input))
+stim_upload(c::ConstantCurrent, arch) = ConstantCurrent(on_architecture(arch, to_current(c.input)))
 function stim_validate(c::ConstantCurrent, N, nsteps, dt)
-    c.input isa AbstractVector && length(c.input) != N &&
-        throw(ArgumentError("input vector length $(length(c.input)) ≠ N = $N"))
+    c.input isa AbstractArray && size(c.input, 1) != N &&         # `_batched_init` checks the columns of a matrix
+        throw(ArgumentError("input holds currents for $(size(c.input, 1)) neurons, but N = $N"))
     return nothing
 end
 export ConstantCurrent

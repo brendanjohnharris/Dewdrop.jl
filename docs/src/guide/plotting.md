@@ -122,7 +122,8 @@ A large connectome is block-mean binned so the image stays bounded.
 
 Every recipe has a mutating form (`spikeraster!`, `psth!`, [`traceplot!`](@ref), [`phaseplane!`](@ref),
 [`positionplot!`](@ref), …) that draws into an existing axis and returns the plot, so they compose into
-Fathom panel layouts. For a spatial network of [`AdEx`](@ref) neurons with populations `E` and `I`:
+Fathom panel layouts. Here `prob` is a spatial network of [`AdEx`](@ref) neurons with populations `E` and `I`,
+not the network above:
 
 ```julia
 sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), v = Trace(:V), w = Trace(:w)))

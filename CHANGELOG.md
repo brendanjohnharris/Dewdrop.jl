@@ -12,11 +12,12 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
-- A per-neuron current whose length is not `N` is refused at `init`, whether it comes from `input =` or from
-  a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under `@inbounds` and
-  ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
+- A current vector or matrix that does not match the network is refused at `init`, whether it comes from
+  `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
+  `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
 - A vector `ConstantCurrent` in `stimuli =` moves to the device with `arch = GPU()`. It stayed on the host, so
   the kernel failed to compile.
+- A `ConstantCurrent` in `stimuli =` takes `Unitful` currents, as `input =` does.
 - The version in `Project.toml` follows the tag `v0.1.0`; it still read `0.0.1-DEV`.
 - The first examples in the documentation and the connected network in the README spike: their input settled
   below threshold.

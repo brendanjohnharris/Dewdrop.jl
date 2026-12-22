@@ -250,6 +250,9 @@ end
         @test follows(net(0.0, ConstantCurrent(2.5)), [relax(EL, t; I = 2.5) for i in 1:N, t in ts])
         @test follows(net(0.0, ConstantCurrent(I)), [relax(EL, t; I = I[i]) for i in 1:N, t in ts])
         @test follows(net(0.5, ConstantCurrent(I)), [relax(EL, t; I = 0.5 + I[i]) for i in 1:N, t in ts])
+        perbatch = [I 2 .* I]                                 # N × B: one column per member
+        V = solve(net(0.5, ConstantCurrent(perbatch)), FixedStep(dt); record = (V = Trace(:V),), batch = 2).record.V.data
+        @test maximum(abs, V .- [relax(EL, t; I = 0.5 + perbatch[i, b]) for i in 1:N, b in 1:2, t in ts]) < 1.0e-9
     end
 
     @testset "FunctionalConductance: f(i, t) opening mid-run on top of a current" begin
@@ -274,5 +277,9 @@ end
         for prob in (net(ones(N - 1), nothing), net(0.0, ConstantCurrent(ones(N - 1)))), batch in (nothing, 2)
             @test_throws ArgumentError solve(prob, FixedStep(dt); batch)
         end
+        for sz in ((N - 1, 2), (N, 1), (N, 3))                # a matrix must be N × B
+            @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(sz))), FixedStep(dt); batch = 2)
+        end
+        @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))
     end
 end

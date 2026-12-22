@@ -571,8 +571,10 @@ function _batched_init(
         _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
     end
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
-    inp isa AbstractMatrix && size(inp) != (N, B) && throw(ArgumentError("input matrix $(size(inp)) ≠ (N, B) = ($N, $B)"))
-    inp isa AbstractVector && length(inp) != N && throw(ArgumentError("input vector length $(length(inp)) ≠ N = $N"))
+    for c in (inp, (s.input for s in prob.stimuli if s isa ConstantCurrent)...)
+        c isa AbstractMatrix && size(c) != (N, B) && throw(ArgumentError("input matrix $(size(c)) ≠ (N, B) = ($N, $B)"))
+        c isa AbstractVector && length(c) != N && throw(ArgumentError("input vector length $(length(c)) ≠ N = $N"))
+    end
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
     monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, dt, prob.subpops)
     # fail at init, not mid-solve: the compacted scatter has no plastic variant (STD deposits w·x)
