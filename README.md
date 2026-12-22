@@ -36,7 +36,7 @@ N, NE, J, g = 1000, 800, 0.1, 5.0      # 800 E, 200 I; inhibition g× stronger
 conn  = fixed_prob(CPU(), N, N, 0.1; weight = pre -> pre ≤ NE ? J : -g*J, delay = 15, seed = UInt64(1))
 prob  = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, 600.0),
                        projection = Projection(DeltaSynapse(), conn),
-                       drive = PoissonDrive(; rate = 6.0, weight = J, seed = UInt64(2)))
+                       drive = PoissonDrive(; rate = 10.0, weight = J, seed = UInt64(2)))
 sol   = solve(prob, FixedStep(0.1); record = (spikes = Spikes(),))
 times, ids = raster(sol)
 ```
@@ -71,7 +71,7 @@ Experimental, but broad. Implemented and tested:
   point positions, with periodic boundaries and narrow (Int32) index options.
 - **Drive & noise**: counter-based (reproducible) RNG, per-neuron Poisson drive, streaming
   Poisson sources, and an exact Ornstein-Uhlenbeck `WhiteNoise` SDE term.
-- **Plasticity**: event-driven STDP (mutable weights + traces).
+- **Plasticity**: event-driven STDP (mutable weights + traces) and short-term depression.
 - **Engine**: fixed-step `CommonSolve` interface with pluggable execution backends
   (`Serial`/`Fused`/`Turbo`/`Differentiable`, chosen by `Auto`), a CUDA GPU path via a fused
   megakernel, and ensemble + block-diagonal batching.
@@ -94,4 +94,4 @@ faster than NEST at N=512k) and the **fastest on the GPU** (2.2× brian2cuda, 8�
 competitive with both at small sizes. Full methodology and tables are in the
 [benchmarks documentation](https://brendanjohnharris.github.io/Dewdrop.jl/dev/benchmarks).
 
-![Simulation time and peak memory versus network size, on CPU and GPU, across simulators.](docs/srcs/assets/comparison.png)
+![Simulation time and peak memory versus network size, on CPU and GPU, across simulators.](docs/src/assets/comparison.png)

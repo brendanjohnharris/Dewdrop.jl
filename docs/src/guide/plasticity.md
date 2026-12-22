@@ -2,18 +2,19 @@
 CurrentModule = Dewdrop
 ```
 
-# Synaptic plasticity (STDP)
+# Synaptic plasticity
 
-Plasticity in Dewdrop is *event-driven*: weights change only on spikes, and the between-spike
-trace decay is folded analytically into the existing synaptic phases. There is no extra schedule
-phase and no continuous integration of the learning variables; a static network pays nothing.
+Plasticity in Dewdrop is *event-driven*: a rule acts only on spikes, and the decay or recovery of its
+variables between spikes is folded analytically into the existing synaptic phases. There is no extra
+schedule phase and no continuous integration of the learning variables; a static network pays nothing.
 
-The one rule is [`STDP`](@ref): pair-based, additive spike-timing-dependent plasticity. It is
-*orthogonal to transmission*: an STDP rule wraps any base synapse ([`CurrentSynapse`](@ref),
-[`ConductanceSynapse`](@ref), [`DeltaSynapse`](@ref), ...), so the kinetics that deliver a spike and
-the rule that adjusts its weight are chosen independently.
+There are two rules: [`STDP`](@ref), pair-based additive spike-timing-dependent plasticity, and
+[`STD`](@ref), [short-term depression](@ref "Short-term depression"). Both are *orthogonal to
+transmission*: a rule wraps any base synapse ([`CurrentSynapse`](@ref), [`ConductanceSynapse`](@ref),
+[`DeltaSynapse`](@ref), ...), so the kinetics that deliver a spike and the rule that adjusts it are
+chosen independently.
 
-## The rule
+## Spike-timing-dependent plasticity
 
 ```julia
 STDP(; Aplus, Aminus, τplus, τminus, wmin = -Inf, wmax = Inf)
@@ -55,7 +56,8 @@ enforced at [`init`](@ref): requesting `scatter = :compacted` with any plastic p
 default `scatter = :auto` already resolves to `:edge` whenever a plastic projection is present, so you
 normally need not set it.
 
-STDP also needs a *recurrent* projection (`npre == npost`); this too is checked at `init`.
+Both rules also need a *recurrent* projection over the whole population (`npre == npost == N`); this too
+is checked at `init`.
 
 ## Attaching a rule
 
@@ -105,6 +107,43 @@ x_pre = integ.syns[1].x_pre     # final presynaptic eligibility traces
 projection too, so count accordingly). The base synapse state is reachable as `integ.syns[1].base` if
 you need the transmission variables. `weight`, `x_pre`, and `x_post` are internal fields of the
 plastic state struct, not part of the exported API, but they are stable and safe to read.
+
+## Short-term depression
+
+```julia
+STD(; U = 0.2, τD = 400.0)
+```
+
+[`STD`](@ref) is Tsodyks-Markram depression. Each presynaptic neuron has a resource `x`, which starts at 1.
+A spike transmits `w·x` and then depletes the resource, `x ← (1 - U)·x`; between spikes it recovers as
+`ẋ = (1 - x)/τD`. For Poisson spikes at rate `ν`, the mean transmitted weight is `w/(1 + U·ν·τD)`.
+
+| parameter | meaning |
+|---|---|
+| `U` | fraction of the resource used by a spike |
+| `τD` | recovery time constant (ms, or a `Unitful` time) |
+
+Attach it with the same `plasticity =` keyword. Here depression lowers the mean firing rate (Hz) of a
+recurrent excitatory network:
+
+```@example std
+using Dewdrop, Statistics
+
+m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 3.0)
+conn = fixed_prob(CPU(), 400, 400, 0.1; weight = 0.3, delay = steps(15), seed = 0x1)
+
+function rate(plasticity)
+    proj = Projection(DeltaSynapse(), conn; plasticity)
+    prob = DewdropNetwork(m, 400; input = 18.0, noise = WhiteNoise(2.0; seed = 2),
+                          tspan = (0.0, 2000.0), projection = proj)
+    return 1000 * mean(firing_rate(solve(prob, FixedStep(0.1))))
+end
+
+(static = rate(nothing), depressing = rate(STD(U = 0.2, τD = 400.0)))
+```
+
+The weights never change, so `STD` also runs in an [ensemble batch](batching.md) (`batch = B`), where each
+member has its own resources. After a scalar run, `integ.syns[1].x_pre` holds the resource of each neuron.
 
 ## Backends and reproducibility
 

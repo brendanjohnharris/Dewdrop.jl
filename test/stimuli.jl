@@ -225,3 +225,54 @@ end
         DewdropNetwork(m, 8; input = 15.0, tspan = (0.0, 20.0), stimuli = (wn,)), FixedStep(0.1); backend = Turbo()
     )
 end
+
+# Under a constant current `I` and conductance `g`, the LIF membrane is linear with constant coefficients: `V`
+# relaxes to `V∞ = (EL + R·(I + g·Erev)) / (1 + R·g)` with time constant `τ / (1 + R·g)`. The oracle here is that
+# solution, on the two scalar backends and on each column of a batched run.
+@testset "ConstantCurrent and FunctionalConductance: closed-form V(t)" begin
+    N, τ, EL, R, dt = 4, 20.0, -65.0, 2.0, 0.1
+    ts = dt .* (1:1000)                                       # a trace column holds V at the end of its step
+    m = LIF(; τ, EL, Vθ = 1.0e6, Vr = EL, R, tref = 2.0)      # never spikes
+    net(input, stimuli) = DewdropNetwork(m, N; input, stimuli, tspan = (0.0, 100.0))
+    function relax(V0, t; I, g = 0.0, Erev = 0.0)
+        V∞ = (EL + R * (I + g * Erev)) / (1 + R * g)
+        return V∞ + (V0 - V∞) * exp(-t * (1 + R * g) / τ)
+    end
+    function follows(prob, exact)
+        rec = (V = Trace(:V),)
+        scalar = [solve(prob, FixedStep(dt); record = rec, backend).record.V.data for backend in (Serial(), Fused())]
+        batched = solve(prob, FixedStep(dt); record = rec, batch = 2).record.V.data
+        return all(V -> maximum(abs, V .- exact) < 1.0e-9, (scalar..., batched[:, 1, :], batched[:, 2, :]))
+    end
+
+    @testset "ConstantCurrent: shared, per neuron, added to `input =`" begin
+        I = [1.0, 3.0, -2.0, 5.0]
+        @test follows(net(0.0, ConstantCurrent(2.5)), [relax(EL, t; I = 2.5) for i in 1:N, t in ts])
+        @test follows(net(0.0, ConstantCurrent(I)), [relax(EL, t; I = I[i]) for i in 1:N, t in ts])
+        @test follows(net(0.5, ConstantCurrent(I)), [relax(EL, t; I = 0.5 + I[i]) for i in 1:N, t in ts])
+    end
+
+    @testset "FunctionalConductance: f(i, t) opening mid-run on top of a current" begin
+        I, Erev, t0 = 1.5, 0.0, 20.0
+        g(i) = 0.05 * i
+        function exact(i, t)
+            t < t0 + dt / 2 && return relax(EL, t; I)
+            return relax(relax(EL, t0; I), t - t0; I, g = g(i), Erev)
+        end
+        opening = FunctionalConductance((i, t) -> t > t0 - dt / 2 ? g(i) : 0.0; Erev)
+        @test follows(net(I, opening), [exact(i, t) for i in 1:N, t in ts])
+    end
+
+    @testset "FunctionalConductance: f(t), two reversal potentials sum" begin
+        pair = (FunctionalConductance(t -> 0.1; Erev = 0.0), FunctionalConductance(t -> 0.3; Erev = -80.0))
+        exact = [relax(EL, t; I = 1.5, g = 0.4, Erev = -60.0) for i in 1:N, t in ts]   # (0.1·0 - 0.3·80) / 0.4 = -60
+        @test follows(net(1.5, pair), exact)
+    end
+
+    # unchecked, the `@inbounds` read runs past the end of the vector and returns whatever is there
+    @testset "a per-neuron current of the wrong length is refused" begin
+        for prob in (net(ones(N - 1), nothing), net(0.0, ConstantCurrent(ones(N - 1)))), batch in (nothing, 2)
+            @test_throws ArgumentError solve(prob, FixedStep(dt); batch)
+        end
+    end
+end

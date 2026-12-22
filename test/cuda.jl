@@ -84,6 +84,15 @@ using CUDA
             @test sg.record.V.data ≈ sc.record.V.data
         end
 
+        @testset "per-neuron ConstantCurrent in `stimuli =` moves to the device" begin
+            I = [1.0, 3.0, -2.0, 5.0]
+            net = DewdropNetwork(m, 4; input = 0.5, stimuli = ConstantCurrent(I), tspan = (0.0, 100.0), arch = Dewdrop.GPU())
+            exact = [(0.5 + I[i]) * (1 - exp(-0.1k / 20.0)) for i in 1:4, k in 1:1000]   # sub-threshold: V(t) = R·I·(1 - exp(-t/τ))
+            rec = (V = Trace(:V),)
+            @test maximum(abs, solve(net, FixedStep(0.1); record = rec).record.V.data .- exact) < 1.0e-9
+            @test maximum(abs, solve(net, FixedStep(0.1); record = rec, batch = 2).record.V.data[:, 2, :] .- exact) < 1.0e-9
+        end
+
         @testset "MultiModel (AdEx-E + LIF-I) runs on-device + matches CPU" begin
             # multi-type populations: the fused launch loops the groups, launching the per-neuron
             # kernel once per (model, range). On the GPU each group is its own monomorphic launch over

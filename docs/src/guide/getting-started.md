@@ -49,7 +49,7 @@ Define a neuron model, wrap `N` units in a [`DewdropNetwork`](@ref), and solve o
 using Dewdrop
 
 m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
-prob = DewdropNetwork(m, 1000; input = 1.5, tspan = (0.0, 1000.0))
+prob = DewdropNetwork(m, 1000; input = 20.0, tspan = (0.0, 1000.0))
 sol = solve(prob, FixedStep(0.1))                 # the default Auto backend
 ```
 

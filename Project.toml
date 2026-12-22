@@ -1,7 +1,7 @@
 authors = ["brendanjohnharris <bhar9988@uni.sydney.edu.au> and contributors"]
 name = "Dewdrop"
 uuid = "4456f7f7-597c-4333-80f0-10ee3d430c1b"
-version = "0.0.1-DEV"
+version = "0.1.1-DEV"
 
 [compat]
 Adapt = "4.5"

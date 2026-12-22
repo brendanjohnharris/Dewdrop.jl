@@ -71,6 +71,66 @@ _saved(fig, name) = (p = joinpath(MPLOTDIR, name); save(p, fig); isfile(p))
         @test _saved(phaseplane(sol; vars = (:V, :w), neuron = 1).figure, "adex_phaseplane.png")
     end
 
+    # The `!` forms return the plot they add to the axis, so the data it holds can be checked against values
+    # known beforehand. With `τw = τ`, linear adaptation has the closed-form solution `spiral`: `(V, w)` turns
+    # around its fixed point at angular frequency `κ/τ`, `κ = √(a·R)`, while closing in on it as `exp(-t/τ)`.
+    @testset "traceplot! + phaseplane! hold the closed-form trajectory" begin
+        τ, EL, R, a, I = 20.0, -60.0, 1.0, 4.0, [5.0, 20.0]
+        m = AdaptLIF(; τ, EL, Vθ = 1.0e6, Vr = EL, R, tref = 2.0, a, b = 0.0, τw = τ)
+        sol = solve(
+            DewdropNetwork(m, 2; input = I, tspan = (0.0, 100.0), subpops = (A = 1:1, B = 2:2)), FixedStep(dt);
+            record = (V = Trace(:V), w = Trace(:w), slow = Trace(:V; every = 10))
+        )
+        function spiral(i, t)
+            κ = sqrt(a * R)
+            x∞ = R * I[i] / (1 + κ^2)
+            z = -x∞ * (1 + κ * im) * exp((-1 + κ * im) * t / τ)
+            return Point2(EL + x∞ + real(z), a * x∞ + κ / R * imag(z))
+        end
+        near(A, B) = size(A) == size(B) && maximum(abs, A .- B) < 0.1             # mV; the split step is first order in dt
+        ts = dt .* (1:1000)
+
+        fig = Figure()
+        axt, axp = Axis(fig[1, 1]), Axis(fig[1, 2])
+        p = traceplot!(axt, sol)                                      # defaults: every unit of `V`
+        @test p in axt.scene.plots
+        @test p.x[] ≈ ts && p.y[] == 1:2                              # times, then the neuron ids that color the lines
+        @test near(p.Z[], [spiral(i, t)[1] for t in ts, i in 1:2])
+        p = traceplot!(axt, sol, :w; of = :B)
+        @test p.y[] == [2] && near(p.Z[], [spiral(2, t)[2] for t in ts, _ in 1:1])
+        p = traceplot!(axt, sol, :slow)                               # a strided record keeps its own time axis
+        @test p.x[] ≈ ts[1:10:end] && near(p.Z[], [spiral(i, t)[1] for t in ts[1:10:end], i in 1:2])
+
+        p = phaseplane!(axp, sol)                                     # defaults: `(V, w)` of neuron 1
+        @test p in axp.scene.plots
+        @test near(stack(p[1][]), stack(spiral(1, t) for t in ts))
+        p = phaseplane!(axp, sol; vars = (:w, :V), neuron = 2)
+        @test near(stack(p[1][]), stack(reverse(spiral(2, t)) for t in ts))
+        @test _saved(fig, "mutating_traces.png")
+    end
+
+    @testset "positionplot! holds the positions and their colors" begin
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 9.0)
+        function run(positions)                                       # neuron 2 fires every tref + dt = 10, the others never
+            net = DewdropNetwork(m, 3; input = [0.0, 1.0e6, 0.0], tspan = (0.0, 100.0), positions, subpops = (E = 1:2, I = 3:3))
+            return solve(net, FixedStep(1.0))
+        end
+        flat = [(0.0, 0.0), (1.0, 0.5), (3.0, 4.0)]
+        solid = [(0.0, 0.0, 1.0), (1.0, 0.5, 2.0), (3.0, 4.0, 3.0)]
+        fig = Figure()
+        ax, ax3 = Axis(fig[1, 1]), Axis3(fig[1, 2])
+        sol = run(flat)
+        p = positionplot!(ax, sol)
+        @test p in ax.scene.plots
+        @test p[1][] == Point2f.(flat)
+        @test p.color[] ≈ [0.0, 0.1, 0.0]                             # rate: 10 spikes in 100 ms
+        @test positionplot!(ax, sol; color = :type).color[] == [1, 1, 2]
+        @test positionplot!(ax, sol; color = [5.0, 6.0, 7.0]).color[] == [5.0, 6.0, 7.0]
+        @test positionplot!(ax3, run(solid))[1][] == Point3f.(solid)
+        @test _saved(fig, "mutating_positions.png")
+        @test_throws ErrorException positionplot!(ax, solve(DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 1.0)), FixedStep(1.0)))
+    end
+
     @testset "positions + connectivity" begin
         m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
         N = 60

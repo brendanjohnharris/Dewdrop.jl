@@ -62,7 +62,7 @@ pages = [
         "Recording & outputs" => "guide/recording.md",
         "Units" => "guide/units.md",
         "Batching & ensembles" => "guide/batching.md",
-        "Plasticity (STDP)" => "guide/plasticity.md",
+        "Plasticity" => "guide/plasticity.md",
         "Analysis & observables" => "guide/analysis.md",
         "Plotting" => "guide/plotting.md",
     ],

@@ -39,7 +39,7 @@ around two orthogonal choices:
 using Dewdrop
 
 m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
-prob = DewdropNetwork(m, 10_000; input = 1.5, tspan = (0.0, 1000.0))
+prob = DewdropNetwork(m, 10_000; input = 20.0, tspan = (0.0, 1000.0))
 sol = solve(prob, FixedStep(0.1))            # the default Auto backend picks the execution path
 ```
 

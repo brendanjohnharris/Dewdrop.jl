@@ -84,7 +84,7 @@ default):
 `:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half
 the device L2 (the measured crossover), keeping the GPU step on the lower envelope at every size. On the
 CPU the scatter already walks only spiking rows, so `:auto` is always `:edge` there. Force a mode with
-`solve(...; scatter = :edge | :compacted)`; plastic (STDP) projections always use `:edge`.
+`solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
 
 ## Guidance (the advisor)
 
