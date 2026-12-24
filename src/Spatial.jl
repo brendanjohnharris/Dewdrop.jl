@@ -105,6 +105,7 @@ function distance_prob(
     for pre in sources
         w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
         d = _delayval(delay isa Function ? delay(pre) : delay)         # ms or steps; resolved at init
+        _check_delay_unit(d, dtype <: Integer)
         ppos = positions[pre]
         for post in targets
             (!allow_self && pre == post) && continue
@@ -235,6 +236,7 @@ function distance_fixed_count(
         pre, post = h.pre[k], h.post[k]
         w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
         d = _delayval(delay isa Function ? delay(pre) : delay)         # ms or steps; resolved at init
+        _check_delay_unit(d, dtype <: Integer)
         push!(edges, (pre, post, w, d))
     end
     sort!(edges; by = e -> (e[1], e[2]))                      # CSR order (by source, then target)

@@ -35,6 +35,19 @@ All notable changes to Dewdrop.jl are documented here.
   unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
   far above their starting values gave currents of the wrong size and sign, or an `InexactError`.
+- `init` refuses a connectome that does not fit the network: a projection needs `N × N`, the `extconn` of a
+  `PoissonSource` or `SpikeSourceArray` needs `N` targets, and every index must lie inside these sizes. The
+  scatter read and wrote out of bounds, which crashed Julia or gave a wrong result.
+- `init` refuses a `PoissonSource` or `SpikeSourceArray` in a projection whose connectome has edges, and one that
+  wraps another source. The spikes of the network also went through that connectome, with wrong delays, and the
+  inner source did not run.
+- `project!` with a prebuilt `connectivity` is refused at `build` unless every edge runs from the source to the
+  target population, and likewise for a connectome that an `adjust` hook rewired. Wiring for other populations
+  ran without an error.
+- `adjust` in `project!` works on a copy of a prebuilt `connectivity`. It changed the connectome passed in, so a
+  hook that rescales weights did so again each time a frozen spec was solved or a network was built.
+- A connectome whose delays mix milliseconds and `steps(n)` is refused; the unit of the first edge was applied
+  to all.
 - A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a
   `step_input` from `t = 0` could miss its first step, and a window that is not a whole number of steps was
   shifted. The `tspan` of a solution is the window that its steps cover.

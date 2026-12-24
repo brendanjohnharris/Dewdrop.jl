@@ -63,3 +63,37 @@ end
     @test Dewdrop.nedges(fixed_prob(Dewdrop.CPU(), 8, 8, 1.0; weight = 1.0, delay = 1.0, seed = UInt64(1))) == 64
     @test Dewdrop.nedges(fixed_prob(Dewdrop.CPU(), 8, 8, 0.0; weight = 1.0, delay = 1.0, seed = UInt64(1))) == 0
 end
+
+# The scatters index the state and the delay ring by the connectome without bounds checks, so its size and
+# its indices have to fit the network before the first step. Only `init` is called: a run could crash.
+@testset "a connectome has to fit the network" begin
+    N = 50
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+    conn(npre, npost) = fixed_prob(Dewdrop.CPU(), npre, npost, 0.2; weight = 1.0, delay = steps(1), seed = UInt64(1))
+    none = Dewdrop._empty_csr(Dewdrop.CPU(), N)
+    cuba(c) = Projection(CurrentSynapse(τ = 5.0), c)
+    poisson(ext) = Projection(PoissonSource(DeltaSynapse(), ext; rate = 20.0), none)
+    replay(ext) = Projection(SpikeSourceArray(DeltaSynapse(), ext, trues(Dewdrop.npre(ext), 50)), none)
+    # one edge in a connectome of the right size: the positional constructor takes any index
+    edge(src, post) = SparseCSR([1; fill(2, N)], [post], [1.0], [1], [src], 1, N, N)
+    @testset "$name" for (name, kw) in (("scalar", (;)), ("batched", (; batch = 2)))
+        start(projections...) =
+            init(DewdropNetwork(m, N; input = 25.0, tspan = (0.0, 5.0), projections), FixedStep(0.1); kw...)
+        for (npre, npost) in ((40, 40), (60, 60), (40, 50), (50, 60))
+            @test_throws "is $npre × $npost (sources × targets), but this network needs 50 × 50" start(cuba(conn(npre, npost)))
+            @test_throws ArgumentError start(cuba(conn(N, N)), cuba(conn(npre, npost)))     # any of the projections
+        end
+        for drive in (poisson, replay), npost in (40, 60)
+            @test_throws "is 7 × $npost (sources × targets), but this network needs 7 × 50" start(drive(conn(7, npost)))
+        end
+        for (src, post) in ((1, 0), (1, 51), (0, 1), (51, 1))
+            @test_throws "must lie in 1:50" start(cuba(edge(src, post)))
+        end
+        for drive in (poisson, replay)                       # the network's own spikes would reach the drive's synapse
+            @test_throws "must be empty" start(Projection(drive(conn(7, N)).synapse, conn(N, N)))
+            nested = PoissonSource(drive(conn(7, N)).synapse, conn(7, N); rate = 20.0)       # the inner source would not run
+            @test_throws "cannot wrap" start(Projection(nested, none))
+        end
+        @test start(cuba(conn(N, N)), cuba(edge(50, 50)), poisson(conn(7, N)), replay(conn(7, N))).n == 0
+    end
+end

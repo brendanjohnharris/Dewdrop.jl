@@ -130,6 +130,7 @@ using Statistics
     end
 
     @testset "Gaussian kernel → local connectivity + runs end-to-end" begin
+        pos = line_positions(50; spacing = 1.0)                     # the testsets above assign other positions
         cg = distance_prob(Dewdrop.CPU(), pos; kernel = gaussian_kernel(2.0), weight = 1.0, delay = steps(1), seed = UInt64(7))
         dists = Float64[]
         for pre in 1:50

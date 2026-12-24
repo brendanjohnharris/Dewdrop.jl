@@ -30,6 +30,9 @@ target, the weight, and the delay. You rarely build it by hand; the rules below 
 Int32` narrows the `rowptr`/`post`/`delay` (step-delay) index arrays, halving the bandwidth of the
 bandwidth-bound scatter; safe whenever `nedges < 2^31` (`Int` is the default).
 
+A [`Projection`](@ref) in a network of `N` neurons needs an `N × N` connectome: [`init`](@ref) refuses any
+other size, and any index outside `1:N`.
+
 ## Random connectivity: `fixed_prob`
 
 [`fixed_prob`](@ref) is Erdos-Renyi: each ordered `(pre, post)` pair is an edge with probability
@@ -129,7 +132,7 @@ With `Unitful` loaded, a delay may also be a quantity, such as `1500u"μs"` (see
 
 [`steps`](@ref) requires `n ≥ 1`: the fixed-step engine delivers no earlier than the next step, so it
 cannot represent a within-step delay. Internally the connectome holds the delay as given (Float ms or
-Int steps) and the scatter always reads resolved integer steps; the delivery uses a ring
+Int steps, but not a mixture) and the scatter always reads resolved integer steps; the delivery uses a ring
 buffer, so arbitrarily distinct per-synapse delays cost the same O(1) delivery as a single global one.
 
 ## Adjusting weights after building

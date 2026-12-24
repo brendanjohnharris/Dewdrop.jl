@@ -155,6 +155,12 @@ end
     @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, -1)]; npre = 3, npost = 3)
     # a physical (millisecond) delay is resolved to ≥ 1 step at init, so 0.0 ms is fine
     @test Dewdrop.nedges(SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 0.0)]; npre = 3, npost = 3)) == 1
+    # the delays are stored in one unit, so 2 ms after a step count would be read as 2 steps
+    for (d1, d2) in ((steps(2), 2.0), (2.0, steps(2)), (2, 2.0), (2.0, 2))
+        @test_throws "delays mix milliseconds and `steps(n)`" SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, d1), (2, 3, 1.0, d2)]; npre = 3, npost = 3)
+    end
+    @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, steps(2)), (2, 3, 1.0, 3)]; npre = 3, npost = 3).delay == [2, 3]
+    @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 2.0), (2, 3, 1.0, 0.5f0)]; npre = 3, npost = 3).delay == [2.0, 0.5]
 end
 
 @testset "correlate_weights! rejects edges outside `targets`" begin
@@ -162,6 +168,22 @@ end
     @test correlate_weights!(conn, 1.0; seed = UInt64(2)) === conn          # the default covers every post
     # a narrower `targets` used to index `k` out of bounds under `@inbounds` and return silently
     @test_throws ArgumentError correlate_weights!(conn, 1.0; targets = 21:40, seed = UInt64(2))
+end
+
+# The delay function is probed once for the unit of all delays, so every value has to be in that unit.
+@testset "a delay function that mixes milliseconds and steps is refused" begin
+    pos = line_positions(12)
+    build = (
+        delay -> fixed_prob(Dewdrop.CPU(), 12, 12, 0.5; weight = 1.0, delay, seed = UInt64(1)),
+        delay -> distance_prob(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), weight = 1.0, delay, seed = UInt64(1)),
+        delay -> distance_fixed_count(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), count = 40, weight = 1.0, delay, seed = UInt64(1)),
+    )
+    for f in build
+        @test_throws "delays mix milliseconds and `steps(n)`" f(i -> i > 6 ? 2.0 : steps(2))
+        @test_throws "delays mix milliseconds and `steps(n)`" f(i -> i > 6 ? steps(2) : 2.0)
+        @test eltype(f(i -> i > 6 ? 2.0 : 1.5f0).delay) <: AbstractFloat
+        @test Set(f(i -> i > 6 ? steps(2) : steps(3)).delay) == Set([2, 3])
+    end
 end
 
 # An empty `sources`/`targets` admits no edges, but also leaves no real index to probe the weight and

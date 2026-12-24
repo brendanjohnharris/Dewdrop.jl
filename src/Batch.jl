@@ -568,6 +568,7 @@ function _batched_init(
     # per-projection batched synapse states; `syn_overrides[j]` (a NamedTuple like `(; a = avec)`) makes
     # chosen scalar params of projection j vary per member (the generic synaptic sweep, e.g. `delta`).
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
+    foreach(p -> _check_projection(p, N), prob.projections)
     syns = ntuple(length(prob.projections)) do j
         p = prob.projections[j]
         _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))

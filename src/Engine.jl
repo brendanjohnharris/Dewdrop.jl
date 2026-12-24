@@ -15,7 +15,7 @@ export init, step!, solve!, solve
 
 A synaptic projection: a synapse model applied over connectivity `conn`, which carries the
 per-synapse weights and (heterogeneous) delays. The projection acts within a single
-population.
+population, so `conn` is `N × N` in a network of `N` neurons.
 """
 struct Projection{SM <: AbstractSynapseModel, C <: AbstractConnectivity, PL}
     synapse::SM
@@ -25,6 +25,24 @@ end
 Projection(synapse::AbstractSynapseModel, conn::AbstractConnectivity; plasticity = nothing) =
     Projection(synapse, conn, plasticity)
 export Projection
+
+# A projection acts within the population, so its connectome is N × N; a drive's own one ends on the N neurons.
+function _check_projection(p::Projection, N)
+    s = p.synapse
+    _check_wiring(s, "connectome", p.conn, N, N)
+    is_source_synapse(s) || return nothing
+    hasproperty(s, :synapse) && is_source_synapse(s.synapse) && throw(
+        ArgumentError("a $(nameof(typeof(s))) cannot wrap a $(nameof(typeof(s.synapse))): give each source a projection of its own")
+    )
+    _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
+    nedges(p.conn) == 0 || throw(      # its delays are not those the ring was sized for
+        ArgumentError(
+            "the connectome of a $(nameof(typeof(s))) projection has $(nedges(p.conn)) edges, but must be empty: the " *
+                "drive is wired by its `extconn`, and a recurrent connectome needs a projection of its own"
+        )
+    )
+    return nothing
+end
 
 # Runtime synaptic state, assembled at `init`. one generic state for every synapse; the per-synapse
 # physics lives entirely in the descriptor methods (src/Synapses.jl: `_syn_accumulators`, `_syn_coeffs`,
@@ -271,6 +289,7 @@ function CommonSolve.init(
         throw(ArgumentError("STDP (plastic projections) require scatter = :edge; the compacted scatter cannot drive the postsynaptic potentiation branch"))
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
+    foreach(p -> _check_projection(p, N), prob.projections)
     syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))

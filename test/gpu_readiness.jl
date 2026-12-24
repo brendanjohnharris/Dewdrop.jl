@@ -78,4 +78,17 @@ using GPUArrays
         @test Array(gpu.state.state.V) ≈ cpu.state.state.V
         @test Array(gpu.spike_count) == cpu.spike_count
     end
+
+    @testset "a connectome is checked without scalar indexing" begin
+        GPUArrays.allowscalar(false)
+        check(n) = Dewdrop._check_projection(
+            Projection(
+                CurrentSynapse(τ = 5.0),
+                adapt(JLArray, fixed_prob(arch, n, n, 0.5; weight = 1.0, delay = steps(1), seed = UInt64(1)))
+            ), 20
+        )
+        @test check(20) === nothing
+        @test_throws ArgumentError check(10)
+        @test_throws ArgumentError check(30)
+    end
 end

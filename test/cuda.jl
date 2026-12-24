@@ -93,6 +93,21 @@ using CUDA
             @test maximum(abs, solve(net, FixedStep(0.1); record = rec, batch = 2).record.V.data[:, 2, :] .- exact) < 1.0e-9
         end
 
+        @testset "a connectome has to fit the network" begin
+            conn(n) = fixed_prob(Dewdrop.GPU(), n, n, 0.2; weight = 1.0, delay = steps(1), seed = UInt64(1))
+            start(n; kw...) = init(
+                DewdropNetwork(
+                    m, 50; input = 25.0, tspan = (0.0, 5.0), arch = Dewdrop.GPU(),
+                    projection = Projection(CurrentSynapse(τ = 5.0), conn(n))
+                ), FixedStep(0.1); kw...
+            )
+            for kw in ((;), (; batch = 2))
+                @test start(50; kw...).n == 0
+                @test_throws ArgumentError start(40; kw...)
+                @test_throws ArgumentError start(60; kw...)
+            end
+        end
+
         @testset "MultiModel (AdEx-E + LIF-I) runs on-device + matches CPU" begin
             # multi-type populations: the fused launch loops the groups, launching the per-neuron
             # kernel once per (model, range). On the GPU each group is its own monomorphic launch over

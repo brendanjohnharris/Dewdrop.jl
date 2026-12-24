@@ -134,4 +134,43 @@ end
     w = build(nb2).projections[1].conn.weight
     @test !all(==(1.0), w) && all(>(0.0), w)             # in-degree-normalised, not the raw 1.0
     @test build(nb2).projections[1].conn.weight == w     # deterministic / reproducible
+
+    # a hook may rewire within the populations, not beyond them
+    for (rewire, message) in (
+            (c -> reverse!(c.post)) => nothing,
+            (c -> (c.post .-= 5)) => "after `adjust`, the connectome has targets in 1:5, but population :I is 6:10",
+            (c -> (c.src .= 6)) => "after `adjust`, the connectome has sources in 6:6, but population :E is 1:5",
+        )
+        nb3 = network(; tspan = (0.0, 20.0))
+        population!(nb3, :E, _lif(), 5; input = 0.3)
+        population!(nb3, :I, _lif(), 5; input = 0.3)
+        project!(nb3, :E => :I, DeltaSynapse(); p = 1.0, weight = 0.5, delay = steps(1), seed = UInt64(1), adjust = rewire)
+        message === nothing ? (@test build(nb3) isa DewdropNetwork) : (@test_throws message build(nb3))
+    end
+    nb4 = network(; tspan = (0.0, 20.0))
+    population!(nb4, :E, _lif(), 5; input = 0.3)
+    population!(nb4, :I, _lif(), 5; input = 0.3)
+    drive!(nb4, :I, DeltaSynapse(); rate = 5.0, n_ext = 4, p = 1.0, weight = 0.5, delay = steps(1), adjust = c -> (c.post .-= 5))
+    @test_throws "targets in 1:5, but population :I is 6:10" build(nb4)
+end
+
+# `adjust` works in place, so on a prebuilt connectome it used to rescale the caller's arrays at every build.
+@testset "adjust leaves a prebuilt connectome alone" begin
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 3, 1.0, 1), (2, 4, 1.0, 1)]; npre = 4, npost = 4)
+    function wired(; kw...)
+        nb = network(; tspan = (0.0, 50.0))
+        population!(nb, :E, _lif(), 2; input = 0.3)
+        population!(nb, :I, _lif(), 2)
+        return project!(nb, :E => :I, DeltaSynapse(); connectivity = conn, kw...)
+    end
+    for adjust in (c -> (c.weight .*= 2), correlate_weights(2.0; jitter = 0.0, seed = UInt64(1)))
+        nb = wired(; adjust)
+        @test build(nb).projections[1].conn.weight == [2.0, 2.0]
+        @test build(nb).projections[1].conn.weight == [2.0, 2.0]   # not [4.0, 4.0]
+        spec = freeze(nb)
+        V = [solve(spec, FixedStep(0.1); progress = false).state.state.V for _ in 1:3]
+        @test V[1] == V[2] == V[3] && V[1][3] > -70.0                # :I received the spikes of :E
+        @test conn.weight == [1.0, 1.0]
+    end
+    @test build(wired()).projections[1].conn.weight === conn.weight   # without a hook there is nothing to copy
 end

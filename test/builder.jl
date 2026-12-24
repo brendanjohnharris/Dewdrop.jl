@@ -135,3 +135,28 @@ end
         nb(), :E => :E, DeltaSynapse(); p = 0.3, weight = 0.2, delay = steps(1), seed = UInt64(1), wieght = 3.0
     )
 end
+
+# A prebuilt connectome holds flat indices: made for other populations, it ran without an error and drove
+# the wrong neurons.
+@testset "a prebuilt connectome must fit its projection" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+    csr(edges, npre = 4, npost = npre) =
+        Dewdrop.SparseCSR(Dewdrop.CPU(), [(e..., 1.0, 1) for e in edges]; npre, npost)
+    function wire(pair, conn)                             # :E is 1:2, :I is 3:4
+        nb = network(m, 2, 2; tspan = (0.0, 10.0))
+        project!(nb, pair, DeltaSynapse(); connectivity = conn)
+        return only(build(nb).projections).conn
+    end
+    EI = csr([(1, 3), (2, 4)])
+    @test wire(:E => :I, EI).post == wire(:all => :all, EI).post == wire(:E => :all, EI).post == EI.post
+    @test Dewdrop.nedges(wire(:E => :I, Dewdrop._empty_csr(Dewdrop.CPU(), 4))) == 0
+
+    @test_throws ArgumentError wire(:I => :E, EI)
+    @test_throws "project!(:I => :I, …): the prebuilt `connectivity` has sources in 1:2, but population :I is 3:4" wire(:I => :I, EI)
+    @test_throws "project!(:E => :E, …): the prebuilt `connectivity` has targets in 3:4, but population :E is 1:2" wire(:E => :E, EI)
+    @test_throws ArgumentError wire(:E => :I, csr([(1, 3), (2, 2)]))      # one edge astray is enough
+    for conn in (csr([(1, 2)], 2), csr([(1, 3)], 8), csr([(1, 3)], 2, 4), csr([(1, 2)], 4, 2))
+        @test_throws DimensionMismatch wire(:E => :I, conn)
+    end
+    @test_throws "is 2 × 4, but this network needs 4 × 4" wire(:E => :I, csr([(1, 3)], 2, 4))
+end

@@ -118,11 +118,13 @@ _registry(nb::NetworkBuilder) = _registry(nb.names, nb.sizes)
 Add a projection from subpopulation `src` onto `dst` (a `src => dst` pair of subpop names; the
 single-symbol form targets the whole network, `src => :all`). Connectivity is `fixed_prob` with
 probability `p` by default, `distance_prob` if a `kernel` is given (using the populations'
-`positions`), or a prebuilt `connectivity`. `weight`/`delay` may be scalars or per-source functions
+`positions`), or a prebuilt `connectivity`: an `N × N` [`SparseCSR`](@ref) over the flat indices of the
+whole network, every edge from `src` to `dst`. `weight`/`delay` may be scalars or per-source functions
 of the presynaptic index; `delay` is a physical time in **milliseconds** (resolved to integer steps at
 the solve `dt`), or use `steps(n)` for an explicit step count. An optional `adjust = conn -> …` hook
-runs over the materialised connectivity (e.g. to rescale/correlate weights). (Named `project!` rather
-than `connect!` to avoid clashing with `Observables.connect!`, which `Makie` re-exports.)
+runs over the materialized connectivity (e.g. to rescale/correlate weights), or over a copy of a prebuilt
+`connectivity`. (Named `project!` rather than `connect!` to avoid clashing with `Observables.connect!`,
+which `Makie` re-exports.)
 """
 function project!(
         nb::NetworkBuilder, pair::Pair{Symbol, Symbol}, synapse::AbstractSynapseModel;
@@ -287,6 +289,27 @@ function _combine_positions(positions::Vector, sizes::Vector{Int})
     return reduce(vcat, positions)
 end
 
+function _check_prebuilt(conn, spec::_ProjSpec, sources, targets, N::Int)
+    what = "project!(:$(spec.src) => :$(spec.dst), …): the prebuilt `connectivity`"
+    npre(conn) == npost(conn) == N || throw(
+        DimensionMismatch(
+            "$what is $(npre(conn)) × $(npost(conn)), but this network needs $N × $N (flat indices over all populations)"
+        )
+    )
+    return _check_populations(conn, what, "population :$(spec.src)" => sources, "population :$(spec.dst)" => targets)
+end
+
+# A connectome that the caller made, or rewired in an `adjust` hook, carries flat indices: with those of other
+# populations it would run without an error.
+function _check_populations(conn, what, sources::Pair, targets::Pair)
+    nedges(conn) == 0 && return nothing
+    for (role, idx, (name, rng)) in (("sources", conn.src, sources), ("targets", conn.post, targets))
+        lo, hi = extrema(idx)
+        (lo in rng && hi in rng) || throw(ArgumentError("$what has $role in $lo:$hi, but $name is $rng"))
+    end
+    return nothing
+end
+
 # build one projection's connectivity from its spec, resolving src/dst names against the registry.
 function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N::Int)
     spec.src === :__poisson__ && return _build_drive(spec, reg, arch, N)   # targeted Poisson drive
@@ -298,7 +321,8 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
     # weight hook host-side, then move the finished CSR onto `arch` at the end (the Projection below); so
     # adjusters like `correlate_weights` never touch a device array, with no host↔device round-trip.
     conn = if haskey(kw, :connectivity) && kw.connectivity !== nothing
-        kw.connectivity
+        _check_prebuilt(kw.connectivity, spec, sources, targets, N)
+        get(kw, :adjust, nothing) === nothing ? kw.connectivity : deepcopy(kw.connectivity)   # `adjust` works in place
     elseif haskey(kw, :kernel) && kw.kernel !== nothing
         positions === nothing && error("distance-kernel projection :$(spec.src)=>:$(spec.dst) needs population `positions`")
         if haskey(kw, :count) && kw.count !== nothing
@@ -325,7 +349,13 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
     # receives the projection's resolved `(; sources, targets)` ranges: e.g. `correlate_weights`, which
     # normalises the in-degree over the destination sub-population.
     adj = get(kw, :adjust, nothing)
-    adj === nothing || _apply_adjust(adj, conn, sources, targets)
+    if adj !== nothing
+        _apply_adjust(adj, conn, sources, targets)
+        _check_populations(
+            conn, "project!(:$(spec.src) => :$(spec.dst), …): after `adjust`, the connectome",
+            "population :$(spec.src)" => sources, "population :$(spec.dst)" => targets
+        )
+    end
     return Projection(spec.synapse, on_architecture(arch, conn); plasticity = spec.plasticity)   # host → device
 end
 
@@ -341,7 +371,13 @@ function _build_drive(spec::_ProjSpec, reg::NamedTuple, arch, N::Int)
         CPU(), kw.n_ext, N, kw.p; weight = kw.weight, delay = kw.delay,   # build host-side
         seed = wseed, sources = 1:(kw.n_ext), targets = rng, index_type = get(kw, :index_type, Int)
     )
-    kw.adjust === nothing || _apply_adjust(kw.adjust, extconn, 1:(kw.n_ext), rng)           # adjust host-side
+    if kw.adjust !== nothing                                                                # adjust host-side
+        _apply_adjust(kw.adjust, extconn, 1:(kw.n_ext), rng)
+        _check_populations(
+            extconn, "drive!(…, :$(spec.dst), …): after `adjust`, the connectome",
+            "the range of the sources" => 1:(kw.n_ext), "population :$(spec.dst)" => rng
+        )
+    end
     extconn = on_architecture(arch, extconn)                                                # then move onto the device
     fseed = kw.fire_seed === nothing ? kw.seed : kw.fire_seed                               # firing stream (shareable)
     return Projection(PoissonSource(spec.synapse, extconn; rate = kw.rate, seed = fseed), _empty_csr(arch, N))
