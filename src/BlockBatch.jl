@@ -37,8 +37,13 @@ nmembers(b::NetworkBatch) = length(b.members)
 Construct a [`NetworkBatch`](@ref) of `B` members, which must be networks or specs to be solved.
 - a vector of `DewdropNetwork`s / [`AbstractNetworkSpec`](@ref)s: the members directly;
 - a generator: member `i` is `f(base, i)` for `i in 1:n`;
-- a parameter sweep over `base` (a neuron model / spec / network): `B = length(values)`, member `i` sets each
-  `param` to `values[i]` (zipped). `cartesian = true` sweeps the Cartesian product.
+- a parameter sweep over `base`: `B = length(values)`, member `i` sets each `param` to `values[i]` (zipped).
+  `cartesian = true` sweeps the Cartesian product.
+
+In a sweep over a built network, `param` is `input` or a parameter of its neuron model, set for every neuron
+(also where the model has a per-neuron array); `params` replaces the arrays of a [`Heterogeneous`](@ref) model. In a
+sweep over a [`defer`](@ref)red spec, `param` is a keyword of its constructor; `tspan` and `dt` cannot be swept. A
+[`freeze`](@ref)d builder is refused, since a parameter may belong to any of its populations: use a generator.
 """
 batch(items::AbstractVector) = NetworkBatch(collect(items))
 batch(f, base; n::Integer) = NetworkBatch([f(base, i) for i in 1:Int(n)])
@@ -46,10 +51,12 @@ export batch, nmembers
 
 # parameter sweep
 # rebuild an isbits model/struct with the named fields overridden (positional reconstruction; no extra dep).
+# On a per-neuron model a value applies to every neuron, so a swept field loses its array.
 function _setparams(x, nt::NamedTuple)
     T = typeof(x)
     for k in keys(nt)
-        hasfield(T, k) || error("sweep parameter `$k` is not a field of $T")
+        hasfield(T, k) ||
+            throw(ArgumentError("sweep parameter `$k` is not a field of $T (its fields: $(join(fieldnames(T), ", ")))"))
     end
     vals = ntuple(fieldcount(T)) do i
         f = fieldname(T, i)
@@ -57,15 +64,44 @@ function _setparams(x, nt::NamedTuple)
     end
     return T(vals...)
 end
+# The fields of the wrapper itself (`params`, `models`, …) are replaced whole.
+function _setparams(m::Union{Heterogeneous, MultiModel}, nt::NamedTuple)
+    own = filter(k -> hasfield(typeof(m), k), keys(nt))
+    isempty(own) || (m = invoke(_setparams, Tuple{Any, NamedTuple}, m, NamedTuple{own}(nt)))
+    rest = _without(nt, own)
+    return isempty(rest) ? m : _setleaves(m, rest)
+end
+function _setleaves(h::Heterogeneous, nt::NamedTuple)
+    base = _setparams(h.base, nt)
+    kept = _without(h.params, keys(nt))
+    return isempty(kept) ? base : Heterogeneous(base, kept)
+end
+_setleaves(mm::MultiModel, nt::NamedTuple) = MultiModel(map(m -> _setparams(m, nt), mm.models), mm.ranges)
+
+_without(nt::NamedTuple, ks) = NamedTuple{Tuple(filter(!in(ks), keys(nt)))}(nt)
 
 # apply one member's sweep values. A neuron model varies its own params; on a network a pure `input` sweep
 # keeps the same model + connectome (→ the fused Mode-0 ensemble), while a model-param sweep varies the
-# model but shares the connectome (→ multi-run / block).
+# model but shares the connectome (→ `:fused` for a plain model, else multi-run). A deferred spec takes the
+# values as keywords.
 _apply_sweep(base::AbstractNeuronModel, nt::NamedTuple) = _setparams(base, nt)
 function _apply_sweep(net::DewdropNetwork, nt::NamedTuple)
-    keys(nt) == (:input,) && return _swap_input(net, nt.input)
-    return _setparams(net, (; model = _setparams(net.model, nt)))
+    params = _without(nt, (:input,))
+    model = isempty(params) ? net.model : _setparams(net.model, params)      # `===` if only `input` varies
+    return _respec(net; model = model, input = get(nt, :input, net.input))
 end
+function _apply_sweep(spec::DeferredNetwork, nt::NamedTuple)
+    for k in (:tspan, :dt)
+        haskey(nt, k) && throw(ArgumentError("`$k` cannot be swept: `solve` sets it for all members of a batch"))
+    end
+    return DeferredNetwork(spec.build, merge(spec.kw, nt), spec.label)
+end
+_apply_sweep(base, nt::NamedTuple) = throw(
+    ArgumentError(
+        "`$(first(keys(nt)))` cannot be swept over a $(nameof(typeof(base))), where a parameter may belong to any of " *
+            "several populations; make each member with a generator, `batch(f, base; n)`, or sweep a built network"
+    )
+)
 # Rebuild a network with named fields replaced, carrying every other field through. The one place that
 # knows `DewdropNetwork`'s field list, so a new field cannot be silently dropped by a mode's rebuild
 # every mode's rebuild.
@@ -79,10 +115,6 @@ function _respec(net::DewdropNetwork; kw...)
         projlabels = keep(:projlabels), stimuli = keep(:stimuli),
     )
 end
-
-# a fresh network with `input` swapped but the same model + projections objects (`===`), so a pure-input
-# sweep is detected as a shared-connectivity batch and runs as the fused Mode-0 ensemble.
-_swap_input(net::DewdropNetwork, input) = _respec(net; input = input)
 
 function batch(base; cartesian::Bool = false, kw...)
     isempty(kw) && error("batch(base; param = values, …) needs at least one swept parameter")

@@ -88,6 +88,9 @@ All notable changes to Dewdrop.jl are documented here.
 - A threaded `:multirun` runs each member on its default backend, as the member's own solve does, so plain and
   `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
   adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
+- `batch(net; param = values)` sweeps `input` together with model parameters, and networks with a
+  `Heterogeneous` or `MultiModel` model; `batch(spec; key = values)` sweeps the keywords of a deferred spec. For
+  a frozen builder the error names the generator form, `batch(f, base; n)`.
 - `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
   added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
 - `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.

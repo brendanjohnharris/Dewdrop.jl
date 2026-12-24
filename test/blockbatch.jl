@@ -533,6 +533,42 @@ end
     @test_throws ArgumentError run(batch(DewdropNetwork[]))
 end
 
+@testset "parameter sweeps over each kind of base" begin
+    alg = FixedStep(0.1)
+    lif(τ, Vθ = -50.0) = LIF(; τ, EL = -70.0, Vθ, Vr = -60.0, R = 100.0, tref = 2.0)
+    net(model, input = 0.3) = DewdropNetwork(model, 4; input, tspan = (0.0, 100.0))
+    check(bt, own) = @test solve(bt, alg; tspan = (0.0, 100.0), progress = false).spike_counts == [_solve(n).spike_count for n in own]
+
+    check(batch(net(lif(20.0)); input = [0.3, 0.5], τ = [20.0, 10.0]), [net(lif(20.0), 0.3), net(lif(10.0), 0.5)])
+
+    # over a per-neuron model a value applies to every neuron, and the other parameters keep their arrays
+    Vθ = [-50.0, -52.0, -54.0, -56.0]
+    h = Heterogeneous(lif(20.0); Vθ)
+    check(batch(net(h); τ = [20.0, 10.0]), [net(h), net(Heterogeneous(lif(10.0); Vθ))])
+    check(batch(net(h); Vθ = [-51.0, -55.0]), [net(lif(20.0, -51.0)), net(lif(20.0, -55.0))])
+    mm = Dewdrop.MultiModel([lif(20.0), h], [2, 2])
+    check(batch(net(mm); τ = [10.0]), [net(Dewdrop.MultiModel([lif(10.0), Heterogeneous(lif(10.0); Vθ)], [2, 2]))])
+
+    # the arrays of a per-neuron model, and the groups of a `MultiModel`
+    other = Heterogeneous(lif(20.0); Vθ = reverse(Vθ))
+    check(batch(net(h); params = [h.params, other.params]), [net(h), net(other)])
+    check(batch(net(h); params = [other.params], τ = [10.0]), [net(Heterogeneous(lif(10.0); other.params...))])
+    check(batch(net(mm); models = [(lif(10.0), other)]), [net(Dewdrop.MultiModel([lif(10.0), other], [2, 2]))])
+
+    # the constructor of a deferred spec takes the values
+    make(; n, I, tspan, dt) = DewdropNetwork(_lif(), n; input = I, tspan)
+    spec = defer(make; n = 4, I = 0.0)
+    check(batch(spec; I = [0.3, 0.5]), [net(_lif(), 0.3), net(_lif(), 0.5)])
+    @test_throws ArgumentError batch(spec; tspan = [(0.0, 50.0), (0.0, 100.0)])
+
+    nb = network(; tspan = (0.0, 50.0))
+    population!(nb, :E, _lif(), 4; input = 0.3)
+    @test_throws ArgumentError batch(nb; τ = [10.0, 20.0])
+    @test_throws ArgumentError batch(freeze(nb); τ = [10.0, 20.0])
+    @test_throws ArgumentError batch(net(_lif()); Vth = [-50.0, -45.0])
+    @test_throws ArgumentError solve(batch(_lif(); τ = [10.0, 20.0]), alg; tspan = (0.0, 50.0))
+end
+
 @testset "auto mode: STDP, schedules and model groups" begin
     alg = FixedStep(0.1)
     run(x; kw...) = solve(x, alg; progress = false, kw...)

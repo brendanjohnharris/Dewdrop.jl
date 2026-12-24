@@ -109,8 +109,9 @@ addressed by index.
 
 ```julia
 nb = batch([net1, net2, net3])              # explicit members (networks or specs)
-nb = batch(base; gK = [4.0, 6.0, 8.0])      # parameter sweep over a base model/spec/network
-nb = batch(base; gK = gs, τw = ts, cartesian = true)  # Cartesian product of the sweeps
+nb = batch(net; τ = [10.0, 20.0, 30.0])     # parameter sweep over a built network
+nb = batch(net; input = Is, τ = τs, cartesian = true)  # Cartesian product of the sweeps
+nb = batch(spec; seed = 1:8)                # sweep a keyword of a deferred spec
 nb = batch((b, i) -> perturb(b, i), base; n = 16)     # generator: member i is f(base, i)
 
 nmembers(nb)                                 # B
@@ -120,6 +121,9 @@ bs[2]                 # member 2's (N₂,) spike counts
 firing_rate(bs)       # Vector of per-member per-cell rates
 firing_rate(bs, 2)    # member 2's rates
 ```
+
+A sweep over a built network sets `input` or a parameter of its neuron model, for every neuron. To
+vary one population of several, or a frozen builder, use a generator.
 
 `solve(::NetworkBatch, …; mode = :auto)` routes by what varies (force a mode with `mode = …`):
 
