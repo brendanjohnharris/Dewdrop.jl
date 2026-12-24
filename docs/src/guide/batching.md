@@ -40,7 +40,8 @@ sol.record              # NamedTuple of batched monitor results (B is the middle
 Each member draws its drive and SDE noise from an independent, bit-reproducible counter-based stream
 (the Philox high counter word keys per member; see [reproducibility](#Reproducibility)). The batched
 path is always the fused megakernel, so `backend` does not apply; the architecture (`CPU()`/`GPU()`
-on the [`DewdropNetwork`](@ref)) still selects where state lives.
+on the [`DewdropNetwork`](@ref)) still selects where state lives. The spikes of a [`drive!`](@ref)
+source follow its seed alone, so they are the same for all members.
 
 ### Per-member variation
 
@@ -102,8 +103,9 @@ deterministic at any thread count.
 ## Block-diagonal batch
 
 [`batch`](@ref) builds a [`NetworkBatch`](@ref) from members that may differ in model, weights,
-delays, or topology. Solving stacks them into one block-diagonal [`DewdropNetwork`](@ref) and returns
-a [`BatchSolution`](@ref); per-member results are addressed by index.
+delays, or topology. Solving stacks them into one block-diagonal [`DewdropNetwork`](@ref), or picks a
+cheaper mode if they share a connectome, and returns a [`BatchSolution`](@ref); per-member results are
+addressed by index.
 
 ```julia
 nb = batch([net1, net2, net3])              # explicit members (networks or specs)
@@ -124,12 +126,20 @@ firing_rate(bs, 2)    # member 2's rates
 | mode | when | how |
 |---|---|---|
 | `:shared` | same model + connectome, vary input | the fused `(N, B)` ensemble above |
-| `:multirun` | shared connectome, per-member model | `B` scalar solves sharing the connectome array (threaded over members) |
-| `:fused` | shared connectome, uniform model *type*, per-member params | one fused `(N, B)` launch with per-member overrides |
-| `:block` | distinct topology | block-diagonal stack, one scalar solve |
+| `:multirun` | shared connectome, and members that differ in model *type*, subpopulations, or a [`Heterogeneous`](@ref) model, or that have a [`MultiModel`](@ref); any schedule other than the default | `B` scalar solves sharing the connectome array (threaded over members) |
+| `:fused` | shared connectome, uniform plain model *type*, per-member params | one fused `(N, B)` launch with per-member overrides |
+| `:block` | distinct topology, or [`STDP`](@ref) | block-diagonal stack, one scalar solve |
 
 The realised mode is `bs.mode`; the underlying solution(s) are in `bs.raw` for full access (e.g. the
 block solution exposes `memberB` subpopulations via `bs.raw[:member2]`).
+
+A member gives the same result in every mode. Its stimuli see its own neuron indices, and it draws its
+random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensemble batch: member 1
+equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the same draws. Besides
+the forms above, `v0` may be one vector over the neurons of all members in a row.
+
+The members must have the same drive, noise, stimuli, schedule, and time window (`tspan` sets it for all
+of them). A forced mode refuses members that it cannot hold, such as different connectomes in `:shared`.
 
 ## When to use which
 

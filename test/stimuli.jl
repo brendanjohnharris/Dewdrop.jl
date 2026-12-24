@@ -335,6 +335,9 @@ end
         for kw in ((;), (; batch = 2))
             @test_throws "give a ConstantCurrent through `stimuli =`" solve(prob, FixedStep(dt); kw...)
         end
+        for mode in (:shared, :multirun, :block)
+            @test_throws "give a ConstantCurrent through `stimuli =`" solve(batch([prob, prob]), FixedStep(dt); mode)
+        end
     end
 end
 

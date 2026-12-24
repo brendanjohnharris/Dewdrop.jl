@@ -319,5 +319,38 @@ using CUDA
             @info "ensemble batching throughput" N = Nb B = Bb batched_s = tbatch sequential_s = tseq speedup = tseq / tbatch
             @test tseq / tbatch ≥ 3.0                                  # measured ~12×; conservative guard
         end
+
+        @testset "batch members on the device equal the CPU's, in every mode" begin
+            cpu, gpu, N = Dewdrop.CPU(), Dewdrop.GPU(), 50
+            net(arch, model; kw...) = DewdropNetwork(
+                model, N; input = 15.0, tspan = (0.0, 50.0), arch, drive = PoissonDrive(rate = 5.0, weight = 0.5, seed = 3),
+                projection = Projection(
+                    DeltaSynapse(),
+                    fixed_prob(arch, N, N, 0.2; weight = 0.5, delay = steps(5), seed = UInt64(1), allow_self = false)
+                ), kw...
+            )
+            counts(nets, mode) = solve(batch(nets), FixedStep(0.1); mode, v0 = (0.0, 20.0), progress = false).spike_counts
+
+            stimuli = (
+                InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 0.5, seed = 5),
+                FunctionalCurrent((i, t) -> 0.1 * i), TimedArray([0.2 * i for i in 1:N, n in 1:500]),
+            )
+            same(arch) = fill(net(arch, m; noise = WhiteNoise(10.0; seed = 4), stimuli), 3)
+            ref = counts(same(cpu), :shared)
+            @test allunique(ref)
+            for mode in (:shared, :multirun, :block)
+                @test counts(same(gpu), mode) == ref
+            end
+
+            # the device and the host round `lo + (hi - lo) * u` differently, so all modes draw `v0` on the device
+            m32 = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 10.0f0, R = 1.0f0, tref = 2.0f0)
+            net32 = DewdropNetwork(m32, 500; input = 15.0f0, tspan = (0.0f0, 5.0f0), arch = gpu)
+            volts(x; kw...) = solve(x, FixedStep(0.1f0); v0 = (-7.3f0, 19.1f0), record = (V = Trace(:V),), progress = false, kw...)
+            own = volts(net32).record.V.data
+            twice(mode) = volts(batch([net32, net32]); mode, streams = [0, 0]).raw
+            @test twice(:shared).record.V.data[:, 1, :] == own
+            @test twice(:multirun)[1].record.V.data == own
+            @test twice(:block).record.V.data[1:500, :] == own
+        end
     end
 end

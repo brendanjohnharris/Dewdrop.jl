@@ -6,6 +6,8 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `solve` of a `batch(…)` takes `streams` in every mode; `streams = zeros(Int, B)` gives all members the same
+  draws.
 - Any integer is accepted as a seed in `project!`, the connectome builders, `random_positions`,
   `correlate_weights`, and `v0_seed`, which took unsigned integers only. Unsigned seeds give the same streams as
   before.
@@ -65,6 +67,16 @@ All notable changes to Dewdrop.jl are documented here.
 - A custom stimulus sees the model of its own neuron as `x.m` in a `Heterogeneous` network and in a batch with a
   parameter sweep, where it saw the wrapper.
 - `Timeseries(sol, name)` takes a `Probe` record, as its docstring says.
+- In a block batch, a function stimulus sees the neuron index within the member, and a per-neuron `TimedArray`
+  and a `v0` vector of member length apply to every member. Members may mix delays in ms and in `steps`. These
+  gave wrong spikes or an error.
+- `tspan` applies to batch members that are built networks; it was ignored. Members with different time windows
+  are refused.
+- A forced batch mode refuses members that it cannot hold. `:shared` and `:fused` used the subpopulations and
+  projections of member 1 for all members, and `:multirun` its projections; `:multirun` now runs each member
+  with its own.
+- `solve` of a `batch(…)` refuses an `input` or `model_overrides` keyword that would replace the values of its
+  members; the sweep was lost without a message.
 - `model_overrides` and `syn_overrides` with an unknown name, a missing projection, or arrays of the wrong size
   are refused, as are `Heterogeneous` arrays of the wrong length in a batched run. An unknown model field or a
   missing projection was ignored, and a short array of a model field was read past its end.
@@ -72,6 +84,10 @@ All notable changes to Dewdrop.jl are documented here.
   member; it gave `NaN`.
 - A run with `batch = B` refuses a schedule other than the default, which it ignored; `mode = :multirun` of a
   `batch(…)` runs one.
+- `mode = :auto` runs members with `STDP` as a block batch; it chose a mode that refuses them.
+- A threaded `:multirun` runs each member on its default backend, as the member's own solve does, so plain and
+  `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
+  adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
 - `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
   added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
 - `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.
@@ -106,6 +122,10 @@ All notable changes to Dewdrop.jl are documented here.
 - Each `drive!` without a `seed` that follows another gets its own wiring and spikes, from its position among the
   drives. They all shared one default seed, so drives with the same parameters had the same wiring and fired on
   the same steps. The first drive, and drives with a given `seed`, are unchanged.
+- The result of a member of a `batch(…)` no longer depends on the mode. With a `PoissonDrive`, `WhiteNoise`,
+  `InhomogeneousPoisson`, or a `(lo, hi)` `v0`, member `b` draws from the random stream `b - 1`, as with
+  `batch = B`, so member 1 equals its own solve. Members 2 and later get other draws than before in `:multirun`,
+  which gave all members the same ones, and in `:block`.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
   rate, whose mean reaches 700 events per step, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
