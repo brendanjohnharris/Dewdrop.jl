@@ -294,11 +294,11 @@ end
         w0 = _aux_read(aux, i, b)
         v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, b, n, t, dt, str)))
-        r = max(r - dt, z)
+        r = _refrac_tick(r, dt)
         s = (r ≤ z) & threshold(m_i, v)
         v = ifelse(s, reset_value(m_i), v)
         w_new = _spike_aux(m_i, w_adv, s)
-        r = ifelse(s, refractory(m_i), r)
+        r = ifelse(s, _refrac_arm(refractory(m_i), dt), r)
         V[i, b] = v
         refrac[i, b] = r
         _aux_write!(aux, w_new, i, b)

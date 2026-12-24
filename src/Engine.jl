@@ -483,7 +483,7 @@ end
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
     _integrate_membrane!(m, st, gtot, itot, dt, refrac, Vr, z)
     _apply_noises!(integ.stimuli, V, refrac, z, m, integ.n, _step_time(integ), dt)   # :noise stimuli (no-op if none)
-    @. refrac = max(refrac - dt, z)
+    @. refrac = _refrac_tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
 end
@@ -500,7 +500,7 @@ end
     st = integ.state.state
     spiked = integ.spiked
     Vr = reset_value(integ.model)
-    tref = refractory(integ.model)
+    tref = _refrac_arm(refractory(integ.model), integ.dt)
     @. st.V = ifelse(spiked, Vr, st.V)
     @. st.refrac = ifelse(spiked, tref, st.refrac)
     _reset_aux!(integ.model, st, spiked)        # spike-triggered adaptation increment (no-op if no w)

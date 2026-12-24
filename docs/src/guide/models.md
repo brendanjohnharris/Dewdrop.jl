@@ -49,8 +49,8 @@ julia> Dewdrop.statevars(AdEx)
 LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
 ```
 
-Spike when `V ≥ Vθ`, reset to `Vr`, then hold for the absolute refractory period `tref`. State: `V`,
-`refrac`.
+Spike when `V ≥ Vθ`, reset to `Vr`, then hold for the absolute refractory period `tref`, rounded up to whole
+steps. State: `V`, `refrac`.
 
 ### AdaptLIF
 

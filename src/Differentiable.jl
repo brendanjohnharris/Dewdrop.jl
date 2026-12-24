@@ -62,12 +62,12 @@ stand-in for the spike indicator, with steepness `β`. As `β → ∞` it approa
         w0 = _aux_read(aux, i)
         v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
-        r = max(r - dt, z)
+        r = _refrac_tick(r, dt)
         # surrogate spike block (the only difference from `_fused_unit!`)
         s = oftype(v, r ≤ z) * surrogate_spike(m_i, v, β)            # refractory-gated smooth spike ∈ [0,1)
         v = v - s * (v - reset_value(m_i))                           # soft reset (→ hard reset as s → 1)
         w_new = _diff_spike_aux(m_i, w_adv, s)                       # soft adaptation increment
-        r = r + s * (refractory(m_i) - r)                           # soft refractory arm
+        r = r + s * (_refrac_arm(refractory(m_i), dt) - r)           # soft refractory arm
         V[i] = v
         refrac[i] = r
         _aux_write!(aux, w_new, i)

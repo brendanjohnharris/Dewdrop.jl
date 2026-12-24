@@ -40,7 +40,7 @@ potential) are left alone, as are functions and literals.
 | `@timeconstant` | the membrane time constant for the exponential decay |
 | `@threshold` | spike predicate over `V`, e.g. `V ≥ Vθ` |
 | `@reset` | the post-spike membrane value |
-| `@refractory` | absolute refractory duration |
+| `@refractory` | absolute refractory duration, rounded up to whole steps |
 
 All of `@asymptote`, `@resistance`, `@timeconstant`, `@threshold`, `@reset` and `@refractory` are
 required; omitting one errors at macro expansion.

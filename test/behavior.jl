@@ -1,6 +1,17 @@
 using Dewdrop
 using Test
 
+@neuron StepRefracLIF begin
+    @parameters τ = 20.0 EL = 0.0 Vθ = 20.0 Vr = 0.0 R = 1.0 tref = 2.0
+    @state V refrac
+    @asymptote EL + R * I
+    @resistance R
+    @timeconstant τ
+    @threshold V ≥ Vθ
+    @reset Vr
+    @refractory tref
+end
+
 # Engine behaviours not covered by the subthreshold / f-I tests: the CommonSolve verb
 # interface, solution metadata, the exact refractory branch semantics, custom schedules,
 # float-type propagation.
@@ -42,6 +53,40 @@ using Test
         @test integ.state.state.V[1] == m.Vr
         @test integ.state.state.refrac[1] ≈ m.tref - dt
         @test integ.spike_count[1] == 1
+    end
+
+    @testset "refractory period lasts ceil(tref / dt) steps ($T, dt = $dt)" for T in (Float64, Float32), dt in (0.05, 0.1, 0.25, 0.5, 1.0)
+        trefs = 0.5:0.5:20.0
+        expected = [[ceil(Int, rationalize(t) / rationalize(dt))] for t in trefs]     # exact arithmetic
+        lif(tref) = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(tref))
+        alif(tref) = AdaptLIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(tref), a = T(0), b = T(0), τw = T(100))
+        custom(tref) = StepRefracLIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(tref))
+        het = Heterogeneous(lif(2); tref = T.(trefs))
+        nsteps = 3 * (only(last(expected)) + 1)
+        net(model, N = 1) = DewdropNetwork(model, N; input = T(1.0e6), tspan = (T(0), T(nsteps * dt)))
+        # A neuron driven this strongly fires on its first free step, so the steps between two spikes
+        # are the clamped ones. Every distinct number is returned, for each neuron (and batch member).
+        function clamped(prob; kw...)
+            integ = init(prob, FixedStep(T(dt)); kw...)
+            fired = stack([(step!(integ); copy(vec(integ.spiked))) for _ in 1:nsteps])
+            return [unique(diff(findall(row))) .- 1 for row in eachrow(fired)]
+        end
+        @testset "$(nameof(typeof(backend)))" for backend in (Serial(), Fused())
+            @test [only(clamped(net(lif(t)); backend)) for t in trefs] == expected
+            @test [only(clamped(net(custom(t)); backend)) for t in trefs] == expected
+        end
+        @test clamped(net(het, length(trefs))) == expected
+        @test [clamped(net(Dewdrop.MultiModel([lif(t), alif(t)], [1, 1]), 2)) for t in trefs] == [[e, e] for e in expected]
+        @test clamped(net(lif(2)); batch = length(trefs), model_overrides = (; tref = T.(trefs))) == expected
+        @test clamped(net(het, length(trefs)); batch = 2) == [expected; expected]
+        @test clamped(Dewdrop._block_diagonal([net(lif(t)) for t in trefs])) == expected
+    end
+
+    @testset "refractory period next to a whole number of steps" begin
+        @test Dewdrop._refrac_arm(2.0005, 1.0) == 2.0 && Dewdrop._refrac_arm(2.0015, 1.0) == 3.0
+        @test Dewdrop._refrac_arm(1.9995, 1.0) == 2.0 && Dewdrop._refrac_arm(Inf, 0.1) == Inf
+        @test Dewdrop._refrac_arm(0.0, 0.1) === 0.0
+        @test Dewdrop._refrac_arm(2, 0.1f0) isa Float32                # a hook may return any number type
     end
 
     @testset "custom schedule (arbitrary order/subset honoured)" begin

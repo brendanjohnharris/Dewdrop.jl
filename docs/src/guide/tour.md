@@ -61,7 +61,7 @@ rate_hz = 1000 * mean(firing_rate(sol))      # population mean rate in Hz (dt in
 round(rate_hz; digits = 1)
 ```
 
-The network settles into an asynchronous-irregular state at ≈ 55 Hz. Plotting the raster (excitatory
+The network settles into an asynchronous-irregular state at ≈ 60 Hz. Plotting the raster (excitatory
 neurons in blue, inhibitory in red) over the population rate:
 
 ```@setup tour

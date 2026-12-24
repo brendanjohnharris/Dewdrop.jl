@@ -119,12 +119,12 @@ end
         v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
         # :noise under the refractory gate; ctx carries the resolved model (for `_tau`) and the advanced v
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
-        r = max(r - dt, z)
+        r = _refrac_tick(r, dt)
         # threshold (respecting refractory), then reset + arm refractory + spike-triggered adaptation
         s = (r ≤ z) & threshold(m_i, v)
         v = ifelse(s, reset_value(m_i), v)
         w_new = _spike_aux(m_i, w_adv, s)
-        r = ifelse(s, refractory(m_i), r)
+        r = ifelse(s, _refrac_arm(refractory(m_i), dt), r)
         V[i] = v
         refrac[i] = r
         _aux_write!(aux, w_new, i)

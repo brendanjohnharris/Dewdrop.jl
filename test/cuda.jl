@@ -114,6 +114,15 @@ using CUDA
             @test Array(g.state.state.w) ≈ c.state.state.w            # adaptation column matches (exp ULP)
         end
 
+        @testset "refractory period in Float32" begin
+            lif(tref) = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref)
+            for (tref, k) in ((0.5f0, 5), (2.5f0, 25), (9.5f0, 95))       # fires on its first free step, `k` clamped ones after a spike
+                net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 3 * (tref + 0.1f0)), arch = Dewdrop.GPU())
+                fired = solve(net, FixedStep(0.1f0); record = (spikes = Spikes(),)).record.spikes.data
+                @test diff(findall(vec(fired))) == [k + 1, k + 1]
+            end
+        end
+
         @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
             function ei(::Type{T}, N, IT; Tend = 150.0) where {T}
                 mm = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))

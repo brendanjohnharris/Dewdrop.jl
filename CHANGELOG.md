@@ -12,6 +12,10 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- The refractory period after a spike is `tref`, rounded up to whole steps (in `Float32`, up to 5000 steps).
+  Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half of those
+  up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or 0.5 no
+  step was added.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
@@ -27,6 +31,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single
+  neurons), should set and count down the timer as the updated template in the guide does; a copy of the old
+  countdown can still add a step, and no longer matches the engine.
 - Dependabot also proposes updates to the `[compat]` entries.
 
 ## [0.1.0] - 2026-09-23
