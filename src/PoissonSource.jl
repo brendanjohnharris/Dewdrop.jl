@@ -196,3 +196,8 @@ end
 @inline _accumulate!(s::SpikeSourceArrayState, gtot, itot, V) = _accumulate!(s.inner, gtot, itot, V)
 @inline _decay!(s::SpikeSourceArrayState) = _decay!(s.inner)
 @inline _syn_one(s::SpikeSourceArrayState, i, n, v0, vj, gtot, itot) = _syn_one(s.inner, i, n, v0, vj, gtot, itot)
+
+# monitors: `Trace(:Isyn; projection = j)` of a drive reads the wrapped synapse (as for the plastic wrappers)
+@inline _syn_acc(
+    s::Union{PoissonSourceState, SpikeSourceArrayState, BatchedPoissonSourceState, BatchedSpikeSourceArrayState}
+) = _syn_acc(s.inner)

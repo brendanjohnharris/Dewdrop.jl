@@ -32,6 +32,7 @@ network's [architecture](backends.md) without you copying anything by hand.
 [`Trace`](@ref) reads a state-variable column by symbol (`Trace(:V)`, `Trace(:refrac)`). The same
 constructor reaches two other sources: the dense membrane accumulators with `Trace(:gtot)` /
 `Trace(:itot)`, and a synaptic variable of projection `i` with `Trace(:g_decay; projection = i)`.
+The synapse form of [`drive!`](@ref) appends a projection, which is recorded in the same way.
 Accumulators are only materialised by the [`Serial`](@ref), [`Fused`](@ref), and [`Turbo`](@ref)
 backends; recording them under another backend errors rather than returning zeros (synaptic
 variables are materialised under every backend).

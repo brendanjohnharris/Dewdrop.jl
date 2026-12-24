@@ -728,7 +728,11 @@ function raster(sol::DewdropSolution; name = nothing, of = nothing)
 end
 export raster
 
-_find_spikes(record, name::Symbol) = record[name]
+function _find_spikes(record, name::Symbol)
+    kind = record[name].kind
+    kind === :spikes || throw(ArgumentError("`record.$name` holds no spikes, but a record of kind :$kind"))
+    return record[name]
+end
 function _find_spikes(record, ::Nothing)
     for r in values(record)
         r.kind === :spikes && return r

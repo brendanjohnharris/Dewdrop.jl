@@ -436,7 +436,7 @@ end
 # the recorded host result + metadata for a monitor (consumed by raster/firing_rate + the ext)
 struct RecordResult{D}
     data::D              # host (n_out × ncols)
-    idx::Any             # selected neuron indices (`Colon`/vector), or `nothing` for aggregates/probes
+    idx::Any             # selected neuron indices (`Colon`/host vector), or `nothing` for aggregates/probes
     every::Int           # steps per column (the bin width when binned), so `every * dt` is the sample period
     kind::Symbol         # :trace | :spikes | :aggregate | :probe
     bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
@@ -462,9 +462,9 @@ RecordResult(data, idx, every, kind, bin) = RecordResult(data, idx, every, kind,
 _coltimes(res::RecordResult, dt, t0) =
     range(_coltime(res, 1, dt, t0); step = res.every * dt, length = size(res.data, 2))
 
-_result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :spikes, m.bin, :spikes)
+_result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
 _result(m::PerUnitMonitor{<:ProbeSrc}) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :probe, m.bin, :probe)
-_result(m::PerUnitMonitor) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
+_result(m::PerUnitMonitor) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
 _result(m::AggMonitor) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
 
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned

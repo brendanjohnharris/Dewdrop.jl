@@ -60,7 +60,7 @@ end
 
 # rows of a per-unit monitor for subpop `of` (Colon for :all), with the global neuron ids they carry
 function _sub_rows(sol, res, of)
-    of === :all && return (Colon(), res.idx isa Colon ? collect(1:size(res.data, 1)) : collect(res.idx))
+    of === :all && return (Colon(), res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1)) : collect(res.idx))
     r = Dewdrop._subrange(sol.subpops, of)
     res.idx isa Colon || error("subpop `of = :$of` needs a full recording (idx = :all)")
     return (r, collect(r))

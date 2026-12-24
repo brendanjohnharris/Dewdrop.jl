@@ -137,11 +137,19 @@ using GPUArrays
         @test_throws ArgumentError Aggregate(Trace(:V; bin = 2), :mean)   # inner knobs are ignored
         @test Aggregate(Trace(:V), :mean; every = 5) isa Aggregate        # signals may stride
 
+        # `f` runs at the recorded steps alone, and sees the spikes of each
+        calls = Ref(0)
+        pr = solve(prob, FixedStep(dt); record = (p = Probe(i -> (calls[] += 1; i.spiked); n = 4, every = 5),))
+        @test calls[] == cld(nsteps, 5) && pr.record.p.data == ref.record.s.data[:, 1:5:end]
+        pb = solve(prob, FixedStep(dt); record = (p = Probe(i -> i.spiked; n = 4, bin = 5),))
+        @test 5 * sum(pb.record.p.data) ≈ tot
+
         # Spike TIMES do not survive binning, so the statistics built on them refuse the record.
         rb = solve(prob, FixedStep(dt); record = (s = Spikes(bin = 10),))
         @test_throws ErrorException raster(rb)
         @test_throws ErrorException cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
+        @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
 
         B = 3                                             # the batched path mirrors the scalar one
         ba = solve(
@@ -175,6 +183,11 @@ using GPUArrays
         Dewdrop._finalize_all!(gpu.monitors)
         @test gpu.monitors.rate.buf.flushed == 50         # one aggregate column per step reached the host store
         @test all(<(0), view(gpu.monitors.V.buf.store, :, 1:50))   # the 50 recorded columns hold real voltages
+
+        some = (spikes = Spikes(of = [4, 2]),)            # the indices come back to the host with the record
+        got = solve!(adapt(JLArray, init(prob, FixedStep(dt); record = some)))
+        @test got.record.spikes.idx isa Vector
+        @test raster(got) == raster(solve(prob, FixedStep(dt); record = some))
     end
 end
 

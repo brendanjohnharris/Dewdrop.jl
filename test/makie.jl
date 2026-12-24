@@ -79,7 +79,10 @@ _saved(fig, name) = (p = joinpath(MPLOTDIR, name); save(p, fig); isfile(p))
         m = AdaptLIF(; τ, EL, Vθ = 1.0e6, Vr = EL, R, tref = 2.0, a, b = 0.0, τw = τ)
         sol = solve(
             DewdropNetwork(m, 2; input = I, tspan = (0.0, 100.0), subpops = (A = 1:1, B = 2:2)), FixedStep(dt);
-            record = (V = Trace(:V), w = Trace(:w), slow = Trace(:V; every = 10))
+            record = (
+                V = Trace(:V), w = Trace(:w), slow = Trace(:V; every = 10),
+                probe = Probe(integ -> integ.state.state.V; n = 2),
+            )
         )
         function spiral(i, t)
             κ = sqrt(a * R)
@@ -100,6 +103,8 @@ _saved(fig, name) = (p = joinpath(MPLOTDIR, name); save(p, fig); isfile(p))
         @test p.y[] == [2] && near(p.Z[], [spiral(2, t)[2] for t in ts, _ in 1:1])
         p = traceplot!(axt, sol, :slow)                               # a strided record keeps its own time axis
         @test p.x[] ≈ ts[1:10:end] && near(p.Z[], [spiral(i, t)[1] for t in ts[1:10:end], i in 1:2])
+        p = traceplot!(axt, sol, :probe)                              # a probe numbers its rows
+        @test p.y[] == 1:2 && near(p.Z[], [spiral(i, t)[1] for t in ts, i in 1:2])
 
         p = phaseplane!(axp, sol)                                     # defaults: `(V, w)` of neuron 1
         @test p in axp.scene.plots

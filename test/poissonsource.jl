@@ -55,6 +55,38 @@ end
     @test fires(DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)) > 0   # dual-exp COBA
 end
 
+# With a drive as the only input, `:itot`/`:gtot` is what its synapse holds before the step's decay, and
+# `Trace(...; projection)` what is left after it.
+@testset "Trace reads the synapse that a drive wraps" begin
+    N, nsteps, dt = 4, 200, 0.1
+    ext = fixed_prob(Dewdrop.CPU(), 6, N, 0.6; weight = 0.3, delay = steps(2), seed = UInt64(5))
+    before(x, τ) = x.data .* exp(dt / τ)
+    a = Dewdrop._dualexp_a(1.0, 5.0)
+    cases = (
+        (CurrentSynapse(; τ = 5.0), (:Isyn,), :itot, r -> before(r.Isyn, 5.0)),
+        (ConductanceSynapse(; τ = 5.0, Erev = 0.0), (:g,), :gtot, r -> before(r.g, 5.0)),
+        (
+            DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0), (:g_rise, :g_decay), :gtot,
+            r -> a .* (before(r.g_decay, 5.0) .- before(r.g_rise, 1.0)),
+        ),
+    )
+    for (syn, vars, total, held) in cases, drive in (
+                PoissonSource(syn, ext; rate = 500.0, seed = 1),
+                Dewdrop.SpikeSourceArray(syn, ext, [isodd((i * n) ÷ 3) for i in 1:6, n in 1:nsteps]),
+            )
+        prob = DewdropNetwork(
+            _lif(), N; input = 0.0, tspan = (0.0, nsteps * dt),
+            projection = Projection(drive, Dewdrop._empty_csr(Dewdrop.CPU(), N))
+        )
+        rec = (; total = Trace(total), (v => Trace(v; projection = 1) for v in vars)...)
+        r = solve(prob, FixedStep(dt); record = rec).record
+        @test maximum(r.total.data) > 0
+        @test held(r) ≈ r.total.data
+        b = solve(prob, FixedStep(dt); batch = 2, record = rec).record
+        @test all(b[v].data[:, c, :] ≈ r[v].data for v in vars, c in 1:2)
+    end
+end
+
 @testset "drive! verb attaches a Poisson source to a population" begin
     nb = network(; tspan = (0.0, 200.0))
     population!(nb, :E, _lif(), 5; input = 0.0)

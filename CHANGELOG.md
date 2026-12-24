@@ -33,6 +33,8 @@ All notable changes to Dewdrop.jl are documented here.
   times too large. A `τ` shorter than `dt` is refused.
 - `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
   fifth of the firing rate.
+- `raster` and the spike statistics refuse a `name` that belongs to another kind of record; `mua(sol; name = :V)`
+  returned a sum of voltages.
 - `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
   unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
@@ -62,6 +64,10 @@ All notable changes to Dewdrop.jl are documented here.
 - A `SpikeSourceArray` needs one row per source; a single row drove every source.
 - A custom stimulus sees the model of its own neuron as `x.m` in a `Heterogeneous` network and in a batch with a
   parameter sweep, where it saw the wrapper.
+- `Timeseries(sol, name)` takes a `Probe` record, as its docstring says.
+- `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
+  added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
+- `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.
 - `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
   `NetworkBuilder`, and `Unitful` quantities in a builder or spec; both threw a `MethodError`.
 - Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with

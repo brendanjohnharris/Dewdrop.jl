@@ -50,6 +50,19 @@ using CUDA
             @test length(tg) == sum(g.spike_count) && all(x -> 1 ≤ x ≤ 200, ig)
         end
 
+        @testset "a recording of some of the neurons comes back with host indices" begin
+            for of in (1:50, [150, 3, 77])
+                g, c = map((Dewdrop.GPU(), Dewdrop.CPU())) do arch
+                    raster(solve(ei_net(arch), FixedStep(0.1); record = (spikes = Spikes(; of),)))
+                end
+                @test g == c
+                @test !isempty(g[2])
+            end
+            rec = (s = Spikes(of = 1:50), V = Trace(:V; of = 1:50), r = SpikeRate(of = 1:50))
+            b = solve(ei_net(Dewdrop.GPU()), FixedStep(0.1); batch = 2, record = rec)
+            @test all(r -> r.idx isa Vector && r.idx == 1:50, b.record)
+        end
+
         @testset "COBA conductance synapses + randomized init on GPU" begin
             function coba(arch)
                 mc = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 5.0)

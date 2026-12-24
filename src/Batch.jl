@@ -844,8 +844,8 @@ end
 _bmaterialize(::Probe, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} =
     error("Probe is not supported in batched runs (needs an (n,B) batched layout); use Trace/Spikes/Aggregate")
 
-_result(m::BatchedPerUnit{<:SpikeSrc}) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :spikes, m.bin, :spikes)
-_result(m::BatchedPerUnit) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
+_result(m::BatchedPerUnit{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
+_result(m::BatchedPerUnit) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
 _result(m::BatchedAgg) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
 
 # Batched streaming temporal monitors (MADev / Welch). Fold each step's selected (n_out, B) slice into a
@@ -909,7 +909,7 @@ _step_limit(::BatchedTemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # its 
 function _result(m::BatchedTemporalMonitor)
     r = result(m.reducer, m.k)
     data = m.kind === :welch ? permutedims(r, (2, 3, 1)) : r   # welch (nfreq,n_out,B) → (n_out,B,nfreq); madev already (n_out,B,nlags)
-    return RecordResult(data, m.idx, m.every, m.kind)
+    return RecordResult(data, adapt(Array, m.idx), m.every, m.kind)
 end
 
 _make_batched_monitors(::Nothing, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} = (;)
