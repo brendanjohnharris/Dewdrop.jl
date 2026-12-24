@@ -50,7 +50,10 @@ on the [`DewdropNetwork`](@ref)) still selects where state lives.
 | `input` | scalar, `(N,)` vector, or `(N, B)` matrix | the external current per member |
 | `v0` | scalar, `(lo, hi)`, `(N,)` vector, or `(N, B)` matrix | the initial voltage per member |
 | `model_overrides` | `NamedTuple` of length-`B` (per member) or `(N, B)` (per neuron and member) arrays | neuron-model fields |
-| `syn_overrides` | `NamedTuple` keyed by projection index `→ (; field = vec)` | scalar synapse params (dual-exp COBA family) |
+| `syn_overrides` | `Dict` from projection index to `(; field = vec)`, or a (named) tuple of these in projection order, with length-`B` vectors | synapse parameters |
+
+An unknown field or projection, and an array of another size, are refused at `init`. So is a sweep in
+which the rise and decay times of a dual-exponential synapse become equal.
 
 A parameter sweep is just an override array. To sweep an external current over members:
 
@@ -79,7 +82,9 @@ The shared-connectome design rejects what cannot be tensorised over a single CSR
 - connectivity *structure* and per-synapse *delays* must be identical across the batch;
 - [`MultiModel`](@ref) (several model groups) is not supported; use the block-diagonal batch;
 - [`STDP`](@ref) is not supported, as each member would need its own weights; run `B` sequential
-  solves, or the block batch. [`STD`](@ref) keeps the weights fixed and is supported.
+  solves, or the block batch. [`STD`](@ref) keeps the weights fixed and is supported;
+- a [`Schedule`](@ref) other than the default is not supported; use a multi-run (`mode = :multirun` of
+  [`batch`](@ref)).
 
 A single-group [`Heterogeneous`](@ref) model *is* supported (it resolves per neuron through the same
 megakernel seam).

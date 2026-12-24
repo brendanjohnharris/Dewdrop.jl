@@ -65,6 +65,13 @@ All notable changes to Dewdrop.jl are documented here.
 - A custom stimulus sees the model of its own neuron as `x.m` in a `Heterogeneous` network and in a batch with a
   parameter sweep, where it saw the wrapper.
 - `Timeseries(sol, name)` takes a `Probe` record, as its docstring says.
+- `model_overrides` and `syn_overrides` with an unknown name, a missing projection, or arrays of the wrong size
+  are refused, as are `Heterogeneous` arrays of the wrong length in a batched run. An unknown model field or a
+  missing projection was ignored, and a short array of a model field was read past its end.
+- A sweep in which the rise and decay times of a dual-exponential synapse become equal is refused, naming the
+  member; it gave `NaN`.
+- A run with `batch = B` refuses a schedule other than the default, which it ignored; `mode = :multirun` of a
+  `batch(…)` runs one.
 - `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
   added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
 - `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.

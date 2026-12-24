@@ -191,10 +191,24 @@ function _coeffs_col(m, dt, over, b, ::Type{T}) where {T}
     physk = filter(k -> hasfield(typeof(m), k), keys(over))
     coeffk = filter(k -> !hasfield(typeof(m), k), keys(over))
     mb = isempty(physk) ? m : _rebuild_syn(m, NamedTuple{physk}(map(k -> over[k][b], physk)))
+    mb isa Union{DualExpSynapse, FrozenDualExpSynapse} && mb.τr == mb.τd &&      # `_dualexp_a` is NaN there
+        throw(ArgumentError("$(nameof(typeof(mb))) requires τr ≠ τd (got τr = τd = $(mb.τr) for member $b); use an alpha synapse for equal time constants"))
     c = _syn_coeffs(mb, dt, T)
     all(k -> haskey(c, k), coeffk) ||
         error("syn_overrides key(s) $(filter(k -> !haskey(c, k), coeffk)) are neither a field of $(typeof(m)) nor a coefficient $(keys(c))")
     return isempty(coeffk) ? c : merge(c, NamedTuple{Tuple(coeffk)}(map(k -> T(over[k][b]), coeffk)))
+end
+_check_syn_overrides(::Nothing, nproj::Int, B::Int) = nothing
+function _check_syn_overrides(over, nproj::Int, B::Int)
+    for (j, params) in pairs(over isa NamedTuple ? values(over) : over)     # `get` reads a NamedTuple by position
+        j in 1:nproj ||
+            throw(ArgumentError("syn_overrides: $(repr(j)) is not a projection of the network (its projections: $(nproj == 0 ? "none" : join(1:nproj, ", ")))"))
+        for (k, a) in pairs(params)
+            length(a) == B ||
+                throw(DimensionMismatch("syn_overrides[$j]: `$k` must hold one value per member (B = $B), got $(summary(a))"))
+        end
+    end
+    return nothing
 end
 # Rebuild an isbits synapse model with the named fields overridden (positional; no extra dependency). Each
 # overridden value is converted to the field's type, so a Float64 sweep vector rebuilds a Float32 model
@@ -272,6 +286,19 @@ _leaf_model(::Type{Heterogeneous{M, NT}}) where {M, NT} = M
         base_i = _resolve(bm.base, i)
         $(M)($(args...))
     end
+end
+# The kernel ignores an override whose name matches no field and reads the arrays unchecked, so check both here.
+_check_batched_model(m::AbstractNeuronModel, N::Int, B::Int) = _check_hetero(m, N)
+function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
+    _check_hetero(bm.base, N)
+    M = _leaf_model(typeof(bm.base))
+    for (k, a) in pairs(bm.params)
+        hasfield(M, k) ||
+            throw(ArgumentError("model_overrides: `$k` is not a parameter of $(nameof(M)) (its parameters: $(join(fieldnames(M), ", ")))"))
+        (a isa AbstractMatrix ? size(a) == (N, B) : length(a) == B) ||
+            throw(DimensionMismatch("model_overrides: `$k` must hold one value per member (B = $B) or an N × B = $N × $B matrix, got $(summary(a))"))
+    end
+    return nothing
 end
 @inline _resolve(bm::BatchedModel, i, b) = _resolve_member(bm, i, b)
 @inline _resolve(bm::BatchedModel, i) = bm.base
@@ -546,6 +573,9 @@ function _batched_init(
     N = prob.n
     dt = T(alg.dt)
     _check_drive(prob.drive, dt)
+    # the megakernel runs the phases of the canonical schedule in one pass
+    prob.schedule == default_schedule() ||
+        throw(ArgumentError("a batched run (`batch = B`) requires the canonical schedule; run the members one by one, or with `mode = :multirun` of a `batch([nets…])`"))
     # A single-group `Heterogeneous` model resolves per-neuron through the `_resolve(m,i,b)` seam the
     # batched megakernel already calls per cell, so it runs in one (N,B) launch (the aux/`w` column and
     # `_resolve` both delegate through `Heterogeneous`). Only a `MultiModel` (several groups) needs the
@@ -565,7 +595,8 @@ function _batched_init(
     # as a non-bitstype argument and fail to compile. (`on_architecture` is a no-op on CPU, so a host
     # override only shows up as a failure on a device.)
     model = (model_overrides === nothing || isempty(model_overrides)) ? prob.model :
-        BatchedModel(prob.model, map(a -> on_architecture(arch, a), model_overrides))
+        BatchedModel(prob.model, map(a -> on_architecture(arch, a isa Number ? fill(a, B) : a), model_overrides))
+    _check_batched_model(model, N, B)
     state = batched_population(arch, model, N, B)
     str = on_architecture(arch, collect(Int, streams === nothing ? (0:(B - 1)) : streams))
     # guard the per-column data shapes against B (the kernel reads streams[b]/input[i,b] @inbounds)
@@ -577,6 +608,7 @@ function _batched_init(
     gtot = fill!(allocate(arch, T, N, B), zero(T))      # record real values per (neuron, member)
     # per-projection batched synapse states; `syn_overrides[j]` (a NamedTuple like `(; a = avec)`) makes
     # chosen scalar params of projection j vary per member (the generic synaptic sweep, e.g. `delta`).
+    _check_syn_overrides(syn_overrides, length(prob.projections), B)
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
     foreach(p -> _check_projection(p, N), prob.projections)
     syns = ntuple(length(prob.projections)) do j

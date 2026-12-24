@@ -181,3 +181,52 @@ end
     integ2 = init(prob, FixedStep(0.1); batch = B, model_overrides = (; EL = ELs), v0 = -65.0)
     @test all(==(-65.0), Array(integ2.state.state.V))
 end
+
+# The kernels read the arrays unchecked, and an override under an unknown name would change nothing.
+@testset "the parameter arrays of a batch are checked by name and size" begin
+    N, B = 4, 3
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    conn = fixed_prob(Dewdrop.CPU(), N, N, 0.8; weight = 0.1, delay = steps(1), seed = UInt64(1), allow_self = true)
+    mk(; model = lif, synapse = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)) =
+        DewdropNetwork(model, N; input = 0.3, tspan = (0.0, 50.0), projection = Projection(synapse, conn))
+    run(net; kw...) = solve(net, FixedStep(0.1); batch = B, progress = false, kw...)
+    τ = [10.0, 20.0, 30.0]
+
+    @test_throws ArgumentError run(mk(); model_overrides = (; Vth = [-50.0, -52.0, -54.0]))
+    @test_throws "τ, EL, Vθ, Vr, R, tref" run(mk(); model_overrides = (; Vth = [-50.0, -52.0, -54.0]))
+    for wrong in (τ[1:2], ones(N - 1, B), ones(B, N))
+        @test_throws DimensionMismatch run(mk(); model_overrides = (; τ = wrong))
+        @test_throws DimensionMismatch run(mk(; model = Dewdrop.BatchedModel(lif, (; τ = wrong))))
+    end
+    @test run(mk(); model_overrides = (; τ)).spike_count == run(mk(); model_overrides = (; τ = repeat(τ', N))).spike_count
+    @test_throws ArgumentError run(mk(; model = Heterogeneous(lif; Vθ = fill(-50.0, N - 1))))
+    @test_throws ArgumentError run(mk(; model = Heterogeneous(lif; Vθ = fill(-50.0, N - 1))); model_overrides = (; τ))
+
+    for over in (Dict(2 => (; τd = τ)), Dict(1 => (; τd = τ), 0 => (; τd = τ)), (; E = (; τd = τ), I = (; τd = τ)))
+        @test_throws ArgumentError run(mk(); syn_overrides = over)
+    end
+    for wrong in (τ[1:2], ones(N, B))
+        @test_throws DimensionMismatch run(mk(); syn_overrides = Dict(1 => (; τd = wrong)))
+    end
+    for over in ([(; τd = τ)], ((; τd = τ),), (; E = (; τd = τ)), Dict(1 => (; τd = τ')))       # by position; a row
+        @test run(mk(); syn_overrides = over).spike_count == run(mk(); syn_overrides = Dict(1 => (; τd = τ))).spike_count
+    end
+    @test run(mk(); model_overrides = (; τ = 10.0)).spike_count == run(mk(); model_overrides = (; τ = fill(10.0, B))).spike_count
+end
+
+@testset "a sweep refuses equal rise and decay times" begin
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    conn = fixed_prob(Dewdrop.CPU(), 4, 4, 0.8; weight = 0.1, delay = steps(1), seed = UInt64(1), allow_self = true)
+    for Synapse in (DualExpSynapse, FrozenDualExpSynapse)
+        net = DewdropNetwork(
+            lif, 4; input = 0.3, tspan = (0.0, 50.0),
+            projection = Projection(Synapse(; τr = 1.0, τd = 5.0, Erev = 0.0), conn)
+        )
+        run(over) = solve(net, FixedStep(0.1); batch = 3, syn_overrides = Dict(1 => over), record = (v = Trace(:V),), progress = false)
+        @test all(isfinite, run((; τd = [4.0, 2.0, 5.0])).record.v.data)
+        for over in ((; τd = [4.0, 1.0, 5.0]), (; τr = [1.0, 2.0, 3.0], τd = [4.0, 2.0, 5.0]))
+            @test_throws ArgumentError run(over)
+            @test_throws "for member 2" run(over)
+        end
+    end
+end

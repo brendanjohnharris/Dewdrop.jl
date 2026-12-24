@@ -246,3 +246,11 @@ end
     )
     @test sol.record.m.data == sol.record.s.data ./ N
 end
+
+# The batched step runs the canonical order in one pass, so it could only ignore another schedule.
+@testset "a batched run refuses another schedule" begin
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    mk(schedule) = DewdropNetwork(lif, 4; input = 0.3, tspan = (0.0, 20.0), schedule)
+    @test_throws ArgumentError init(mk(Schedule(:deliver, :integrate, :threshold, :propagate, :record)), FixedStep(0.1); batch = 2)
+    @test init(mk(Schedule(:deliver, :integrate, :threshold, :reset, :propagate, :record)), FixedStep(0.1); batch = 2).nsteps == 200
+end
