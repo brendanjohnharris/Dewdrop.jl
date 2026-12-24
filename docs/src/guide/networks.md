@@ -94,8 +94,9 @@ streaming drive: no precomputed event matrix:
 drive!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0); rate = 8.0, n_ext = 1000, p = 0.02, weight = 0.4)
 ```
 
-Give two synapse drives the same `fire_seed` (different `seed`) to make them a shared common-mode
-source: the same external spikes, independent fan-out.
+Several synapse drives are independent: without a `seed`, each gets its own from its position among the
+drives. Give two the same `fire_seed` and `rate` to make them a shared common-mode source: the same external
+spikes, independent fan-out.
 
 Beyond `drive!`, any input (constant current, time-varying / functional waveforms, tabulated
 [`TimedArray`](@ref)s, [`InhomogeneousPoisson`](@ref), spike replay) is an `AbstractStimulus` passed via

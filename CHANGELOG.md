@@ -56,6 +56,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- Each `drive!` without a `seed` that follows another gets its own wiring and spikes, from its position among the
+  drives. They all shared one default seed, so drives with the same parameters had the same wiring and fired on
+  the same steps. The first drive, and drives with a given `seed`, are unchanged.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
   rate, whose mean reaches 700 events per step, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring

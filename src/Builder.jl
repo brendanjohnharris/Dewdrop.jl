@@ -185,22 +185,24 @@ function drive!(nb::NetworkBuilder, target::Symbol, drive)
 end
 
 """
-    drive!(nb, target, synapse; rate, n_ext, p, weight=1.0, delay=1.0, seed, adjust=nothing) -> nb
+    drive!(nb, target, synapse; rate, n_ext, p, weight=1.0, delay=1.0, seed=nothing, fire_seed=nothing, adjust=nothing) -> nb
 
 Attach a streaming external Poisson drive to the `target` sub-population: `n_ext` virtual Poisson sources
 (rate `rate` Hz) wired to `target` by `fixed_prob(p)`, delivering through any `synapse` model (the
 postsynaptic kinetics). Appended as a drive projection (a [`PoissonSource`](@ref) over an empty outer
 CSR), materialised at [`build`](@ref) once `target`'s global range is known. `adjust` (e.g.
 [`correlate_weights`](@ref)) optionally rescales the external weights.
+
+`seed` keys the wiring and `fire_seed` the firing. A drive without a `seed` gets one from its position among
+the drives of `nb`, so the drives are independent; without a `fire_seed`, `seed` keys the firing too. Drives
+with the same `fire_seed` and `rate` share their external spikes (a common-mode source).
 """
 function drive!(
         nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel;
-        rate, n_ext::Integer, p::Real, weight = 1.0, delay = 1.0, seed = 0x9e3779b97f4a7c15,
+        rate, n_ext::Integer, p::Real, weight = 1.0, delay = 1.0, seed = nothing,
         fire_seed = nothing, adjust = nothing, index_type::Type = Int
     )
-    # `seed` keys the wiring (source→target connectome). `fire_seed` keys the per-step Poisson firing; default
-    # `nothing` → reuse `seed`, which is what a lone drive wants. Give two drives the same `fire_seed` with
-    # different `seed` to make them a shared common-mode source (the same external spikes, independent fan-out).
+    seed === nothing && (seed = _drive_seed(count(s -> s.src === :__poisson__, nb.projspecs)))
     push!(
         nb.projspecs, _ProjSpec(
             :__poisson__, target, synapse,
@@ -214,6 +216,13 @@ function drive!(
     return nb
 end
 export drive!
+
+# The default `seed` of a drive that follows `k` others. Mixed by Philox: `_rng_key` folds the source index in
+# with `⊻`, so simply related seeds would give some sources of one drive the spikes of another's.
+function _drive_seed(k::Integer)
+    seed = 0x9e3779b97f4a7c15                                         # the first drive's
+    return k == 0 ? seed : first(philox((seed,), (k % UInt64, zero(UInt64)), Val(10)))
+end
 
 """
     stimulate!(nb, stimulus) -> nb

@@ -71,6 +71,50 @@ end
     @test solve(build(nb), FixedStep(0.1); progress = false).spike_count == sol.spike_count   # reproducible
 end
 
+# One default seed for every drive gave them all the same external spikes and the same fan-out.
+@testset "drive! without a seed: each drive has its own wiring and spikes" begin
+    function driven(seeds...; assemble = build)           # one drive onto :E per NamedTuple of seeds
+        nb = network(; tspan = (0.0, 20.0))
+        population!(nb, :E, _lif(), 50)
+        for s in seeds
+            drive!(nb, :E, CurrentSynapse(; τ = 5.0); rate = 2000.0, n_ext = 100, p = 0.2, s...)
+        end
+        return assemble(nb)
+    end
+    frozen(nb) = materialize(freeze(nb), FixedStep(0.1))
+    wiring(net) = [p.synapse.extconn.post for p in net.projections]
+    function trains(net)                                  # the spike train of every source, per drive
+        integ = init(net, FixedStep(0.1))
+        fired = [falses(length(s.spiked), 200) for s in integ.syns]
+        for n in 1:200
+            step!(integ)
+            foreach((f, s) -> f[:, n] .= s.spiked, fired, integ.syns)
+        end
+        return [collect.(eachrow(f)) for f in fired]
+    end
+
+    lone = driven((;))
+    given = driven((; seed = 0x9e3779b97f4a7c15))         # the default of the first drive
+    @test wiring(lone) == wiring(given) && trains(lone) == trains(given)
+
+    @testset "$assemble" for assemble in (build, frozen)
+        net = driven((;), (;), (;); assemble)
+        @test wiring(net)[1] == wiring(lone)[1] && trains(net)[1] == trains(lone)[1]
+        @test allunique(wiring(net))
+        @test allunique(reduce(vcat, trains(net)))        # no source repeats another, in any drive
+
+        # given seeds are used as they are, and do not shift the seeds of later drives
+        mixed = driven((;), (; seed = 7), (;); assemble)
+        only7 = driven((; seed = 7); assemble)
+        @test wiring(mixed)[2] == wiring(only7)[1] && trains(mixed)[2] == trains(only7)[1]
+        @test wiring(mixed)[3] == wiring(net)[3] && trains(mixed)[3] == trains(net)[3]
+
+        shared = driven((; fire_seed = 3), (; fire_seed = 3); assemble)
+        @test trains(shared)[1] == trains(shared)[2]      # a common-mode source...
+        @test wiring(shared)[1] != wiring(shared)[2]      # ...with its own fan-out in each drive
+    end
+end
+
 @testset "PoissonSource renders cleanly (no CSR dump)" begin
     arch = Dewdrop.CPU()
     extconn = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, 1), (2, 1, 1.0, 1)]; npre = 3, npost = 2)
