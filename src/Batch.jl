@@ -336,7 +336,7 @@ end
         s = (r ≤ z) & threshold(m_i, v)
         v = ifelse(s, reset_value(m_i), v)
         w_new = _spike_aux(m_i, w_adv, s)
-        r = ifelse(s, _refrac_arm(refractory(m_i), dt), r)
+        r = s ? _refrac_arm(refractory(m_i), dt) : r         # a branch: the division runs for spiking neurons alone
         V[i, b] = v
         refrac[i, b] = r
         _aux_write!(aux, w_new, i, b)
