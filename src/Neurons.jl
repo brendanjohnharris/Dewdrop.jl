@@ -66,10 +66,12 @@ float_type(::LIF{T}) where {T} = T
 Recursively rebuild `x` with every `AbstractFloat` leaf converted to the float type `T`, recursing through
 structs, `Tuple`s, `NamedTuple`s and arrays. Integers, booleans, symbols, strings, ranges, and **functions**
 (distance kernels, weight adjusters; they produce the right element type downstream) pass through
-unchanged. So a whole neuron/synapse model, a `NetworkBuilder`, or a network spec switches precision in one
-call: `convertfloat(Float32, build(...))`. Lets a model be written in convenient `Float64` literals and
-converted to `Float32` afterwards (halving the state / recorded-trace / connectome footprint), instead of
-wrapping every parameter by hand. Reconstructs each struct via its positional constructor (no extra deps).
+unchanged. So a whole neuron/synapse model, a `NetworkBuilder`, or a frozen one switches precision in one call:
+`convertfloat(Float32, build(...))`. Of a spec from [`defer`](@ref), only the captured arguments are converted. Lets
+a model be written in convenient `Float64` literals and converted to `Float32` afterwards (halving the state /
+recorded-trace / connectome footprint), instead of wrapping every parameter by hand. Reconstructs each struct via
+its positional constructor (no extra deps), so a struct with a type parameter that none of its fields carries needs
+its own method.
 """
 convertfloat(::Type{T}, x::AbstractFloat) where {T <: AbstractFloat} = T(x)
 convertfloat(::Type{<:AbstractFloat}, x::Real) = x                      # Integer / Bool / Unsigned: unchanged

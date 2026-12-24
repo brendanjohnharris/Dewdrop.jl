@@ -40,6 +40,8 @@ All notable changes to Dewdrop.jl are documented here.
   shifted. The `tspan` of a solution is the window that its steps cover.
 - `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
   does not cover the step. It read out of bounds or dropped the sample.
+- `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
+  `NetworkBuilder`, and `Unitful` quantities in a builder or spec; both threw a `MethodError`.
 - Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with
   integers failed at `init` with an `InexactError`.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from

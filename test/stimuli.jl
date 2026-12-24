@@ -340,6 +340,23 @@ end
     end
 end
 
+@testset "convertfloat keeps the application point of a TimedArray" begin
+    for as in (:current, :kick), data in (ones(100), ones(4, 100))
+        ta = Dewdrop.convertfloat(Float32, TimedArray(data; as))
+        @test ta isa TimedArray{as}
+        @test eltype(ta.data) === Float32
+    end
+    # through a network specification: a kick of 25 mV per step fires at every step without a refractory period
+    nb = network(; tspan = (0.0, 10.0))
+    population!(nb, :E, LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0), 4; input = 0.0)
+    stimulate!(nb, TimedArray(fill(25.0, 100); as = :kick))
+    sol = solve(Dewdrop.convertfloat(Float32, freeze(nb)), FixedStep(0.1); progress = false)
+    @test eltype(sol.state.state.V) === Float32
+    @test sol.spike_count == fill(100, 4)
+    converted = solve(build(Dewdrop.convertfloat(Float32, nb)), FixedStep(0.1); progress = false)     # and the builder itself
+    @test eltype(converted.state.state.V) === Float32 && converted.spike_count == sol.spike_count
+end
+
 @testset "integer parameters of a stimulus become floats" begin
     @test PoissonDrive(; rate = 2, weight = 1) === PoissonDrive(; rate = 2.0, weight = 1.0)
     @test PoissonDrive(; rate = 2, weight = 0.5f0) isa PoissonDrive{Float32}

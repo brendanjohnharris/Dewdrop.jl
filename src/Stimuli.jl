@@ -297,6 +297,8 @@ function TimedArray(data; as::Symbol = :current)
     return TimedArray{as, typeof(data)}(data)
 end
 Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d))
+convertfloat(::Type{T}, ta::TimedArray{P}) where {T <: AbstractFloat, P} =
+    (d = convertfloat(T, ta.data); TimedArray{P, typeof(d)}(d))      # `P` is no field, so the generic method drops it
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline _timed_read(data::AbstractVector, i, n) = @inbounds data[n + 1]     # step n (0-based) → 1-based slot
 @inline _timed_read(data::AbstractMatrix, i, n) = @inbounds data[i, n + 1]

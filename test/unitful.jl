@@ -63,6 +63,19 @@ using Unitful
         @test_throws Unitful.DimensionError projected(; p = 0.5, delay = 1.5u"mV")
     end
 
+    @testset "convertfloat keeps units" begin
+        @test convertfloat(Float32, 1.5u"ms") === 1.5f0u"ms"
+        @test convertfloat(Float32, 2u"ms") === 2u"ms"
+        nb = network(; tspan = (0.0, 20.0))
+        population!(nb, :E, LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0), 4; input = 25.0u"pA")
+        project!(nb, :E => :E, DeltaSynapse(); p = 0.5, weight = 0.5u"mV", delay = 1.5u"ms", seed = 1)
+        counts = solve(build(nb), FixedStep(0.1); progress = false).spike_count
+        for net in (build(convertfloat(Float32, nb)), convertfloat(Float32, freeze(nb)))
+            sol = solve(net, FixedStep(0.1); progress = false)
+            @test eltype(sol.state.state.V) === Float32 && sol.spike_count == counts
+        end
+    end
+
     @testset "end-to-end: unitful network == bare-canonical network" begin
         function buildnet(unitful)
             m = unitful ? LIF(; τ = 20u"ms", EL = 0u"mV", Vθ = 20u"mV", Vr = 10u"mV", R = 1u"GΩ", tref = 2u"ms") :

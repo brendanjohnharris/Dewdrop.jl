@@ -98,7 +98,8 @@ net32 = convertfloat(Float32, build(...))
 It recurses through structs, `Tuple`s, `NamedTuple`s, and arrays, converting every
 `AbstractFloat` leaf to `T`. Integers, booleans, symbols, strings, ranges, and functions (distance
 kernels, weight adjusters) pass through unchanged. So a single call switches a neuron or synapse
-model, a builder from [building networks](networks.md), or a deferred network spec to `Float32`:
+model, or a builder from [building networks](networks.md), frozen or not, to `Float32` (of a
+[`defer`](@ref)red spec, only the captured arguments):
 
 ```julia
 lif64 = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
