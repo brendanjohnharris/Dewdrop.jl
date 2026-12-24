@@ -19,6 +19,8 @@ All notable changes to Dewdrop.jl are documented here.
 - Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
   biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
   uniform draw next to 1 could return the cap at any mean.
+- The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
+  far above their starting values gave currents of the wrong size and sign, or an `InexactError`.
 - A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a
   `step_input` from `t = 0` could miss its first step, and a window that is not a whole number of steps was
   shifted. The `tspan` of a solution is the window that its steps cover.
@@ -41,6 +43,8 @@ All notable changes to Dewdrop.jl are documented here.
 
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
   rate, whose mean reaches 700 events per step, as it does for `drive =`.
+- `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
+  can hold, at least `2^29` times the larger of `Aplus` and `Aminus`.
 - A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single
   neurons), should set and count down the timer as the updated template in the guide does; a copy of the old
   countdown can still add a step, and no longer matches the engine.

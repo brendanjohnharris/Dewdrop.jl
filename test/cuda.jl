@@ -114,7 +114,7 @@ using CUDA
             @test Array(g.state.state.w) ≈ c.state.state.w            # adaptation column matches (exp ULP)
         end
 
-        @testset "refractory period and Poisson counts in Float32" begin
+        @testset "refractory period, Poisson counts, and growing STDP weights in Float32" begin
             lif(tref) = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref)
             for (tref, k) in ((0.5f0, 5), (2.5f0, 25), (9.5f0, 95))       # fires on its first free step, `k` clamped ones after a spike
                 net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 3 * (tref + 0.1f0)), arch = Dewdrop.GPU())
@@ -128,6 +128,18 @@ using CUDA
                 @test maximum(abs, gpu - cpu) ≤ 1                         # the last bit of `exp` may differ
                 @test abs(mean(gpu) - λ) < 5 * sqrt(λ / 10_000)
             end
+
+            function grown(arch)                                          # every weight reaches 5, from 1e-4
+                conn = fixed_prob(arch, 30, 30, 1.0; weight = 1.0f-4, delay = steps(5), seed = UInt64(1), allow_self = false)
+                rule = STDP(; Aplus = 1.0f0, Aminus = 0.0f0, τplus = 20.0f0, τminus = 20.0f0, wmin = 0.0f0, wmax = 5.0f0)
+                projection = Projection(CurrentSynapse(; τ = 5.0f0), conn; plasticity = rule)
+                net = DewdropNetwork(lif(2.0f0), 30; input = 30.0f0, tspan = (0.0f0, 400.0f0), arch, projection)
+                integ = init(net, FixedStep(0.1f0); record = (V = Trace(:V),))
+                return solve!(integ).record.V.data, Array(integ.syns[1].weight)
+            end
+            (Vg, wg), (Vc, wc) = grown(Dewdrop.GPU()), grown(Dewdrop.CPU())
+            @test all(==(5), wg) && all(==(5), wc)
+            @test Vg ≈ Vc
         end
 
         @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
