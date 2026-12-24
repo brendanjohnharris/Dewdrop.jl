@@ -144,10 +144,13 @@ end
 @inline _has_w(::Type{M}) where {M} = (:w in statevars(M))
 
 # per-neuron heterogeneity hooks (see Heterogeneous.jl). A scalar model resolves to
-# itself per-neuron (bit-identical, zero-cost), is not heterogeneous, and rests at its leak reversal.
+# itself per-neuron (bit-identical, zero-cost), is not heterogeneous, and rests at its leak reversal `EL`,
+# or at its reset voltage if it has no such field.
 @inline _resolve(m::AbstractNeuronModel, i) = m
 @inline _is_hetero(::AbstractNeuronModel) = false
-@inline _resting(m::AbstractNeuronModel) = m.EL
+@inline _resting(m::AbstractNeuronModel) = _resting(m, Val(hasfield(typeof(m), :EL)))
+@inline _resting(m, ::Val{true}) = m.EL
+@inline _resting(m, ::Val{false}) = reset_value(m)
 
 # select the adaptation column for the kernels (or `nothing`); dispatched so `st.w` never compiles
 # for a V-only model.

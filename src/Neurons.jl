@@ -13,7 +13,9 @@
 
 A neuron model is an isbits struct of parameters with methods [`statevars`](@ref),
 [`float_type`](@ref), [`threshold`](@ref), [`reset_value`](@ref), [`refractory`](@ref)
-and a subthreshold propagator. Models broadcast as scalars.
+and a subthreshold propagator. Models broadcast as scalars. By default a run starts at the field `EL`, or at
+the reset value of a model without one; [`FNSNeuron`](@ref) starts at `VL`, and an [`@neuron`](@ref) model at its
+asymptote for zero input.
 """
 abstract type AbstractNeuronModel end
 Base.Broadcast.broadcastable(m::AbstractNeuronModel) = Ref(m)

@@ -76,6 +76,11 @@ All notable changes to Dewdrop.jl are documented here.
   integers failed at `init` with an `InexactError`.
 - The arrays of a `Heterogeneous` or `MultiModel` given to `DewdropNetwork` move to `arch`; on a GPU the kernel
   failed to compile.
+- `@resistance` and `@timeconstant` in `@neuron` take any expression of the parameters, such as `1 / g`; one that
+  uses `V` or `I` is refused when the macro expands. Only a parameter name worked before.
+- A model without a field `EL` runs. It starts at its reset voltage unless `v0` or a method of
+  `Dewdrop._resting` says otherwise.
+- The worked example in the neuron macro guide spikes, and its `QuadIF` model is simulated.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.

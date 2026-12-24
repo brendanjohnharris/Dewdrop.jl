@@ -36,14 +36,15 @@ potential) are left alone, as are functions and literals.
 | `@parameters` | parameter names; `name=value` gives a constructor default |
 | `@state` | per-unit state column names (must include `V`, plus `refrac` for the refractory clock) |
 | `@asymptote` | steady-state `V∞` as a function of total input `I` (linear in `I`) |
-| `@resistance` | `dV∞/dI`; couples conductance (COBA) synapses |
-| `@timeconstant` | the membrane time constant for the exponential decay |
+| `@resistance` | `dV∞/dI`, e.g. `R` or `1 / g`; couples conductance (COBA) synapses |
+| `@timeconstant` | the membrane time constant for the exponential decay, e.g. `τ` or `C / g` |
 | `@threshold` | spike predicate over `V`, e.g. `V ≥ Vθ` |
 | `@reset` | the post-spike membrane value |
 | `@refractory` | absolute refractory duration, rounded up to whole steps |
 
 All of `@asymptote`, `@resistance`, `@timeconstant`, `@threshold`, `@reset` and `@refractory` are
-required; omitting one errors at macro expansion.
+required; omitting one errors at macro expansion. So does `V` or `I` in `@resistance` or `@timeconstant`:
+the exact propagator holds both constant over a step, so they may depend on the parameters alone.
 
 ## A worked example
 
@@ -77,13 +78,14 @@ It now behaves like any built-in model: pass it to [`DewdropNetwork`](@ref) (or 
 [builder](networks.md)) and [`solve`](@ref):
 
 ```julia
-net = DewdropNetwork(model, 64; input = 0.5, tspan = (0.0, 500.0))
+net = DewdropNetwork(model, 64; input = 15.0, tspan = (0.0, 500.0))   # V∞ = -44.8, above Vθ
 sol = solve(net, FixedStep(0.1))
-firing_rate(sol)
+firing_rate(sol)                                                     # about 0.05 spikes per ms in each neuron
 ```
 
-`@neuron` models run on every backend except [`Turbo`](@ref), which needs a per-model SIMD kernel;
-see [adding a Turbo specialization](#Turbo-for-a-custom-model).
+`@neuron` models run on every backend except [`Turbo`](@ref), which needs a per-model SIMD kernel
+(see [adding a Turbo specialization](#Turbo-for-a-custom-model)), and [`Differentiable`](@ref), which needs a
+method of `Dewdrop.threshold_voltage`.
 
 ## The hand-written path
 
@@ -115,11 +117,19 @@ float_type(::QuadIF{T}) where {T} = T
 @inline threshold(m::QuadIF, V)  = V ≥ m.Vθ
 @inline reset_value(m::QuadIF)   = m.Vr
 @inline refractory(m::QuadIF)    = m.tref
+
+quad = QuadIF(10.0, 0.0, 5.0, -1.0, 1.0, 1.0)      # τ, Vc, Vθ, Vr, R, tref
+sol = solve(DewdropNetwork(quad, 64; input = 1.0, tspan = (0.0, 500.0)), FixedStep(0.1))
+firing_rate(sol)                                   # about 0.04 spikes per ms in each neuron
 ```
 
 The step must be pure and allocation-free; it runs per neuron on CPU and per thread on GPU
 unchanged. `gtot` is the summed synaptic conductance (use it if you support COBA input; ignore it
 for a pure current-based model).
+
+Two further methods are optional. `Dewdrop._resting(m)` returns the voltage at which a run starts: by default
+the field `EL`, or `reset_value(m)` for a model without one, such as `QuadIF` (`v0 = …` in [`solve`](@ref)
+overrides both). `Dewdrop._tau(m)` returns the membrane time constant, which [`WhiteNoise`](@ref) requires.
 
 Models that carry an auxiliary state variable (a spike-triggered adaptation current or conductance,
 like the built-in [`AdaptLIF`](@ref), [`AdEx`](@ref) and [`FNSNeuron`](@ref)) add a third state column
