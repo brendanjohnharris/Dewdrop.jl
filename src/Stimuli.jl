@@ -73,6 +73,14 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
     return (g + gr, i + ir)
 end
 
+# The unrolls recurse through pairs of functions. Inference gives up on such recursion once a tuple holds
+# several wrapped stimuli (a batch member's drive and noise), and the step then dispatches at run time.
+if hasfield(Method, :recursion_relation)                    # internal to Julia: without it the step is slower, not wrong
+    for f in (_stim_kick, _kick1, _stim_noise, _noise1, _stim_itot, _cur0, _curΣ, _cur1, _stim_gtot, _cond1)
+        foreach(m -> m.recursion_relation = Returns(true), methods(f))
+    end
+end
+
 # * serial (broadcast) drivers
 # The Serial backend is CPU-only (GPU always uses the megakernel). Multiple same-point stimuli sum
 # left-to-right. `m` is the scalar
