@@ -527,7 +527,7 @@ end
 
 function _batched_init(
         prob::DewdropNetwork, alg::FixedStep, B::Int;
-        record = nothing, v0 = nothing, v0_seed::Unsigned = 0x05eed00d % UInt64,
+        record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :edge, progress = :auto, syn_overrides = nothing, model_overrides = nothing
     )

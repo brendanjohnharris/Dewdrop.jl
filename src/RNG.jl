@@ -30,7 +30,7 @@ Identical for identical arguments regardless of thread or iteration order.
 # first `UInt64` draw (verified over 10^5 inputs) and is a pure, allocation-free, side-effect-
 # free function of (seed, step, entity): strictly better on GPU than the mutable generator.
 @inline function draw_uniform(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer
     ) where {T <: AbstractFloat}
     return draw_uniform(T, seed, step, entity, 0)
 end
@@ -46,7 +46,7 @@ by `(seed, step, entity, batch)` on CPU and GPU. `batch = 0` reproduces the 4-ar
 (the golden-ratio key mix aliases there).
 """
 @inline function draw_uniform(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer, batch::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer, batch::Integer
     ) where {T <: AbstractFloat}
     key = _rng_key(seed, entity)
     x1, _ = philox((key,), (step % UInt64, batch % UInt64), Val(10))
@@ -96,7 +96,7 @@ end
 A Poisson(λ) draw keyed by `(seed, step, entity)`: a pure function (one counter-based
 uniform), identical across threads and iteration order. For per-neuron external drive.
 """
-@inline draw_poisson(λ::Real, seed::Unsigned, step::Integer, entity::Integer) =
+@inline draw_poisson(λ::Real, seed::Integer, step::Integer, entity::Integer) =
     poisson_count(λ, draw_uniform(Float64, seed, step, entity, 0))
 
 """
@@ -105,7 +105,7 @@ uniform), identical across threads and iteration order. For per-neuron external 
 The ensemble-batched Poisson draw: an independent reproducible stream per `batch` (see the
 5-arg [`draw_uniform`](@ref)). `batch = 0` reproduces the 4-arg bits.
 """
-@inline draw_poisson(λ::Real, seed::Unsigned, step::Integer, entity::Integer, batch::Integer) =
+@inline draw_poisson(λ::Real, seed::Integer, step::Integer, entity::Integer, batch::Integer) =
     poisson_count(λ, draw_uniform(Float64, seed, step, entity, batch))
 
 """
@@ -120,7 +120,7 @@ stream; for the SDE noise term, use a `seed` distinct from any Poisson drive. Th
 only (one normal per call), matching the one-draw-per-neuron-per-step shape of the drive.
 """
 @inline function draw_normal(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer
     ) where {T <: AbstractFloat}
     return draw_normal(T, seed, step, entity, 0)
 end
@@ -133,7 +133,7 @@ Philox counter word, as in the 5-arg [`draw_uniform`](@ref)). `batch = 0` reprod
 bits exactly.
 """
 @inline function draw_normal(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer, batch::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer, batch::Integer
     ) where {T <: AbstractFloat}
     key = _rng_key(seed, entity)
     x1, x2 = philox((key,), (step % UInt64, batch % UInt64), Val(10))   # both words (x2 unused by draw_uniform)

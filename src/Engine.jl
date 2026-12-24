@@ -222,7 +222,7 @@ Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`so
 """
 function CommonSolve.init(
         prob::DewdropNetwork, alg::FixedStep;
-        record = nothing, v0 = nothing, v0_seed::Unsigned = 0x05eed00d % UInt64,
+        record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
         progress = :auto, syn_overrides = nothing, model_overrides = nothing

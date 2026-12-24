@@ -193,7 +193,7 @@ for a GPU one), and the result is written back in one bulk `copyto!`, so it work
 """
 function correlate_weights!(
         conn::SparseCSR, J::Real; targets = 1:npost(conn),
-        jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Unsigned, count_empty::Bool = true
+        jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true
     )
     dist in (:gaussian, :lognormal) ||
         throw(ArgumentError("correlate_weights!: dist must be :gaussian or :lognormal (got :$dist)"))
@@ -252,7 +252,7 @@ destination range, so the in-degree normalisation is taken over the actual post 
 `count_empty` selects the zero-in-degree convention (default `true` = BrainPy's `√max(k,1)`; see
 [`correlate_weights!`](@ref)).
 """
-correlate_weights(J::Real; jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Unsigned, count_empty::Bool = true) =
+correlate_weights(J::Real; jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true) =
     (conn, ctx) -> correlate_weights!(conn, J; targets = ctx.targets, jitter = jitter, dist = dist, seed = seed, count_empty = count_empty)
 export correlate_weights
 
@@ -274,7 +274,7 @@ absolute (`1:npre` / `1:npost`). Returns a [`SparseCSR`](@ref).
 """
 function fixed_prob(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, p::Real;
-        weight, delay, seed::Unsigned, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
+        weight, delay, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
         index_type::Type = Int,
     )
     # An empty source or target set admits no edges, and leaves no real index to probe the weight/delay

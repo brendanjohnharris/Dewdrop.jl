@@ -90,7 +90,7 @@ distance-kernel, ring and grid topologies.
 """
 function distance_prob(
         arch::AbstractArchitecture, positions; kernel, weight, delay,
-        seed::Unsigned, allow_self::Bool = false, period = nothing,
+        seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     npost = length(positions)
@@ -125,7 +125,7 @@ with [`distance_prob`](@ref)/[`distance_fixed_count`](@ref) for the random-place
 spatial network (e.g. a randomly placed inhibitory population). `sort=true` lexicographically sorts the
 points.
 """
-function random_positions(N::Integer, domain::Tuple; seed::Unsigned, sort::Bool = false)
+function random_positions(N::Integer, domain::Tuple; seed::Integer, sort::Bool = false)
     D = length(domain)
     pseed = domain_seed(seed, DOMAIN_POSITIONS)   # independent of the connectivity builders' streams
     pts = [ntuple(d -> Float64(domain[d]) * draw_uniform(Float64, pseed, i, d), D) for i in 1:Int(N)]
@@ -194,7 +194,7 @@ with zero kernel probability are never selected. O(|sources|·|targets|) time, O
 """
 function distance_fixed_count(
         arch::AbstractArchitecture, positions; kernel, count, weight, delay,
-        seed::Unsigned, allow_self::Bool = false, period = nothing,
+        seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     cnt = Int(count)

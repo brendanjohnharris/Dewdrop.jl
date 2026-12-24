@@ -6,6 +6,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- Any integer is accepted as a seed in `project!`, the connectome builders, `random_positions`,
+  `correlate_weights`, and `v0_seed`, which took unsigned integers only. Unsigned seeds give the same streams as
+  before.
 - The guide defines the windows of `Fano`.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
