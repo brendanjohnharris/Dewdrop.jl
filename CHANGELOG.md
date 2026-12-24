@@ -14,7 +14,8 @@ All notable changes to Dewdrop.jl are documented here.
 - Synaptic delays may be `Unitful` times in `project!`, `drive!`, and the connectome builders.
 - `stimuli =` takes a lone `WhiteNoise` or `PoissonDrive`, without a tuple around it, and `init` accepts
   `advise`, which has no effect there.
-- The guide defines the windows of `Fano`.
+- The guide states how synaptic variables are held during a step, and how the response differs from Brian2 and
+  from the exact solution. It defines the windows of `Fano`.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.

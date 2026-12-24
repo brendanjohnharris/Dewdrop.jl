@@ -36,6 +36,10 @@ Current-based (CUBA) exponential synapse: a delivered spike of weight `w` adds `
 postsynaptic synaptic current, which decays with time constant `τ` (`τ dI/dt = -I`) and
 feeds the neuron's input current directly. The simplest synapse; conductance-based (COBA)
 synapses, which couple to `V` via a reversal potential, are defined below.
+
+The synaptic current is held during a step at its value after delivery. The response to a spike therefore
+begins one step earlier than in Brian2, and its charge is larger than the exact value `w·τ` by the factor
+`(dt/τ) / (1 - exp(-dt/τ))`: 1.01 for `dt = 0.1` and `τ = 5`, and 1.10 for `dt = 1`.
 """
 struct CurrentSynapse{T} <: AbstractSynapseModel
     τ::T
@@ -68,6 +72,10 @@ Conductance-based (COBA) exponential synapse: a delivered spike of weight `w` in
 postsynaptic conductance that decays with time constant `τ`; the resulting synaptic current
 is voltage-dependent, `g·(Erev − V)`, with reversal potential `Erev` (e.g. 0 mV for
 excitation, −80 mV for inhibition).
+
+The conductance is held during a step at its value after delivery, so the response to a spike begins one step
+earlier than in Brian2, and the time integral of the conductance is larger than `w·τ` by the factor given for
+[`CurrentSynapse`](@ref).
 """
 struct ConductanceSynapse{T} <: AbstractSynapseModel
     τ::T
@@ -89,6 +97,9 @@ spike of weight `w` kicks two accumulators `g_rise`/`g_decay`, which decay with 
 decay time `τd`; the conductance is `g(t) = a·(g_decay − g_rise)` (a difference of exponentials,
 rise then decay) normalised by `a` so the peak conductance equals the delivered weight `w`. The
 synaptic current is voltage-dependent, `g·(Erev − V)`. Requires `τr ≠ τd`.
+
+Both accumulators are held during a step at their values after delivery, so a spike adds no conductance in the
+step of its delivery.
 """
 struct DualExpSynapse{T} <: AbstractSynapseModel
     τr::T
@@ -115,6 +126,8 @@ its pre-update value and injected as an ordinary current; it does not enter the 
 does not shunt the membrane time constant. This reproduces the BrainPy `sum_current_inputs`/`COBA`
 integration. Exact COBA ([`DualExpSynapse`](@ref)) is the more accurate scheme (the conductance shunts);
 use this only to reproduce frozen-current dynamics. A drop-in for `DualExpSynapse`. Requires `τr ≠ τd`.
+
+As in [`DualExpSynapse`](@ref), both accumulators are held during a step at their values after delivery.
 """
 struct FrozenDualExpSynapse{T} <: AbstractSynapseModel
     τr::T
