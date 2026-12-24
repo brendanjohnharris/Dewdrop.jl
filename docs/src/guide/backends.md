@@ -34,11 +34,10 @@ occasion you need to name it; being the default, you usually do not.
 
 [`Auto`](@ref) (the default) resolves to:
 
-- `Fused` on a **GPU** (the megakernel is the GPU path);
-- `Fused` for a **`Heterogeneous`/`MultiModel`** model (per-neuron / per-group resolution needs it);
-- `Fused` for a **large multithreaded CPU** network (`N ≥ 10_000`, `Threads.nthreads() > 1`, canonical
-  schedule): the threaded fused step is ~2× the per-phase `Serial` baseline and bit-identical;
-- `Serial` otherwise (small / single-threaded CPU nets, where the per-phase path's low overhead wins).
+- `Fused` for the default [`Schedule`](@ref), on the CPU and the GPU and at every network size. On the CPU it
+  threads over the neurons from 256 neurons per thread; on a single thread it takes about as long as `Serial`, or
+  up to 5 times as long if noise is combined with a Poisson drive or another kick;
+- `Serial` for any other schedule on the CPU. On a GPU, too, such a schedule runs phase by phase.
 
 `Turbo` is never chosen automatically (it is not bit-identical); request it explicitly.
 
@@ -60,11 +59,13 @@ the per-neuron compute dominates the sparse scatter.
 
 ## Reproducibility
 
-- `Serial` and `Fused` are **bit-identical** to each other at any fixed thread count (the dense update
-  is per-neuron-independent, so even threaded it is order-free). The one order-dependent operation is
-  the *threaded* atomic synaptic scatter: identical across backends, but not bit-reproducible across
-  thread counts (run single-threaded for byte-exact reproducibility; the dynamics are statistically
-  identical otherwise).
+- `Serial` and `Fused` are **bit-identical** to each other, at any thread count: the dense update treats every
+  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. In two
+  cases the last digit of `V` can differ and, in a long run, some of the spikes. Several voltage jumps in one
+  step (from delta synapses or kicks), several noises, or several conductance stimuli on one neuron are added
+  in different orders. Stimuli in another float type than the network, such as `Float64` kicks in a `Float32`
+  network, are rounded at different points; [`convertfloat`](@ref) converts all of them but functions and
+  ranges, so give [`sinusoid`](@ref) and the like `Float32` parameters.
 - `Turbo` is **spike-identical** but not bit-identical: SIMD `exp` (SLEEF) differs from scalar `libm`
   `exp` at the ULP level (`max|ΔV|` ~ 1e-5 to 1e-1 over a run).
 

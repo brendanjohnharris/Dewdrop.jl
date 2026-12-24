@@ -41,8 +41,8 @@ end
 """
     STDP(; Aplus, Aminus, τplus, τminus, wmin=-Inf, wmax=Inf)
 
-Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-Δt/τplus)`, a
-pre-after-post pairing depresses by `Aminus·exp(-Δt/τminus)`; weights are clamped to `[wmin, wmax]`.
+Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-|Δt|/τplus)`, a
+pre-after-post pairing depresses by `Aminus·exp(-|Δt|/τminus)`; weights are clamped to `[wmin, wmax]`.
 
 The delay ring of the projection has a fixed range. `init` therefore narrows wider bounds, such as the infinite
 defaults, to the largest weight that the ring can hold on all synapses of a neuron at once: at least `2^29` (5e8)

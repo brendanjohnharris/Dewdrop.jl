@@ -16,9 +16,8 @@ abstract type SimBackend end
 """
     Auto()
 
-The default backend: the advisor picks the best available for the architecture, network size, and
-loaded extensions: `Fused` on a GPU, `Fused` for a large multithreaded CPU network or a
-heterogeneous/multi-type model, otherwise `Serial`. Override explicitly with `Serial`/`Fused`/`Turbo`.
+The default backend: [`Fused`](@ref) at every network size, or [`Serial`](@ref) on the CPU for a [`Schedule`](@ref)
+other than the default. Override explicitly with `Serial`/`Fused`/`Turbo`.
 """
 struct Auto <: SimBackend end
 
@@ -35,10 +34,11 @@ struct Serial <: SimBackend end
     Fused()
 
 One fused pass per step: on the CPU a tight, threaded plain-Julia loop over neurons; on a GPU the
-KernelAbstractions megakernel. **Bit-identical** to `Serial` (same hooks, same order, same `libm`),
-and faster at scale (it collapses the ~10 dense phases into a single pass and threads it). The
-recommended performance backend; required for heterogeneous (`Heterogeneous`) and multi-type
-(`MultiModel`) models.
+KernelAbstractions megakernel. **Bit-identical** to `Serial` (same hooks, same order, same `libm`), except that
+several jumps on one neuron in one step (delta synapses or kicks), several noises, or several conductance stimuli
+add up in another order, and stimuli in another float type than the network are rounded at other points. Faster at
+scale (it collapses the ~10 dense phases into a single pass and threads it). The recommended performance backend;
+required for heterogeneous (`Heterogeneous`) and multi-type (`MultiModel`) models.
 """
 struct Fused <: SimBackend end
 

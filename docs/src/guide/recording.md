@@ -11,8 +11,8 @@ monitor:
 
 ```julia
 sol = solve(prob, FixedStep(0.1); record = (V = Trace(:V), spikes = Spikes()))
-sol.record.V        # a Neuron × Time matrix of membrane potentials
-sol.record.spikes   # a Neuron × Time boolean raster
+sol.record.V.data        # a Neuron × Time matrix of membrane potentials
+sol.record.spikes.data   # a Neuron × Time boolean raster
 ```
 
 Each monitor stages into an architecture-resident window buffer that flushes to a host store in
@@ -22,10 +22,10 @@ network's [architecture](backends.md) without you copying anything by hand.
 
 ## The four monitors
 
-| monitor | records | shape of `sol.record.<name>` |
+| monitor | records | shape of `sol.record.<name>.data` |
 |---|---|---|
 | [`Trace`](@ref)`(var; of, projection, every)` | a per-unit state, synaptic, or accumulator variable | `Neuron × Time` |
-| [`Spikes`](@ref)`(; of, every)` | the spike mask | `Neuron × Time` (`Bool`) |
+| [`Spikes`](@ref)`(; of, bin)` | the spike mask, or spike counts if `bin > 1` | `Neuron × Time` (`Bool` or `UInt16`) |
 | [`Aggregate`](@ref)`(inner, reducer; every)` | an inner monitor reduced over its units, one scalar per step | `1 × Time` |
 | [`Probe`](@ref)`(f; n, every)` | an arbitrary `f(integrator)` returning a length-`n` vector | `n × Time` |
 
@@ -49,13 +49,17 @@ indexing).
 
 ## Selecting units and stride
 
-Per-unit monitors take an `of` selector and every monitor takes an `every` stride:
+Per-unit monitors take an `of` selector, and every monitor takes an `every` stride or a `bin` width:
 
 - `of = :all` (the default) records every unit.
 - `of = [1, 5, 9]` records an explicit vector of indices in `1:N` (for a Boolean mask, `findall(mask)`).
 - `of = :E` records a named subpopulation; the symbol resolves against the registry built by the
   [network builder](networks.md), and an unknown name errors with the available names listed.
-- `every = k` samples once every `k` steps, so the recorded array has `cld(nsteps, k)` columns.
+- `every = k` samples once every `k` steps, so the recorded array has `cld(nsteps, k)` columns. A stride
+  drops spikes, so [`Spikes`](@ref) and an [`Aggregate`](@ref) of spikes refuse `every > 1`; a [`Probe`](@ref)
+  that reads `spiked` sees the spikes of the sampled steps alone.
+- `bin = k` reduces each complete window of `k` steps to one of `fld(nsteps, k)` columns: spikes are summed
+  by [`Spikes`](@ref) and [`Aggregate`](@ref), and all other quantities are averaged.
 
 ```julia
 sol = solve(prob, FixedStep(0.1);
@@ -82,7 +86,7 @@ Helpers read these without you indexing the raw arrays:
 ```julia
 firing_rate(sol)            # spike_count ./ duration(sol), per unit
 firing_rate(sol, :E)        # restricted to a named subpopulation
-duration(sol)               # nsteps · dt
+Dewdrop.duration(sol)       # nsteps · dt
 times, ids = raster(sol)    # spike events from a Spikes() monitor
 times, ids = raster(sol; of = :E)   # restricted to :E, ids rebased into 1:|E|
 ```
@@ -100,7 +104,7 @@ Indexing a solution by a subpopulation symbol returns a [`SubSolution`](@ref), a
 ```julia
 sub = sol[:E]               # SubSolution over the E range
 firing_rate(sub)            # per-unit rate of E
-duration(sub)               # same window as the parent
+Dewdrop.duration(sub)       # same window as the parent
 ```
 
 [`SubSolution`](@ref) carries the subpopulation's `state` and `spike_count` views and works with

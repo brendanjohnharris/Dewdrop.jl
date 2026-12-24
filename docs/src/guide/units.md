@@ -17,6 +17,9 @@ plain number understood to already be in these units:
 | resistance | GΩ |
 | rate | kHz |
 
+The one exception is the rate of a [`PoissonSource`](@ref), and so of the synapse form of [`drive!`](@ref), which
+is in Hz.
+
 The system is *coherent*: the units combine with no stray numerical factors, so the dynamics
 equations are written exactly as the maths. With `R` in GΩ and `I` in pA,
 

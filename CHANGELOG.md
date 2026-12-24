@@ -15,7 +15,9 @@ All notable changes to Dewdrop.jl are documented here.
 - `stimuli =` takes a lone `WhiteNoise` or `PoissonDrive`, without a tuple around it, and `init` accepts
   `advise`, which has no effect there.
 - The guide states how synaptic variables are held during a step, and how the response differs from Brian2 and
-  from the exact solution. It defines the windows of `Fano`.
+  from the exact solution. It describes `bin`, defines the windows of `Fano`, and says when `Serial` and `Fused`
+  agree to the last bit: at any number of threads, except where one neuron receives several voltage jumps,
+  noises, or conductance stimuli in a step, or where the stimuli have another float type than the network.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.

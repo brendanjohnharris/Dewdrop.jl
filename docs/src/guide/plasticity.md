@@ -26,8 +26,8 @@ Two per-neuron eligibility traces decay exponentially between spikes: a presynap
 - a *post-after-pre* event potentiates the edge by `Aplus·x_pre[pre]`;
 - a *pre-after-post* event depresses it by `Aminus·x_post[post]`.
 
-Because the traces decay at `τplus`/`τminus`, the effective increments are `Aplus·exp(-Δt/τplus)`
-and `Aminus·exp(-Δt/τminus)` in the spike-time difference `Δt`. Every weight is clamped to
+Because the traces decay at `τplus`/`τminus`, the effective increments are `Aplus·exp(-|Δt|/τplus)`
+and `Aminus·exp(-|Δt|/τminus)` in the spike-time difference `Δt`. Every weight is clamped to
 `[wmin, wmax]` after each update. `τplus`/`τminus` accept `Unitful` times.
 
 The bounds are infinite by default, but the delay ring of the projection has a fixed range. [`init`](@ref)
@@ -71,7 +71,7 @@ With the [builder](networks.md), pass `plasticity =` to [`project!`](@ref):
 nb = network(; arch = CPU(), tspan = (0.0, 1000.0))
 population!(nb, :E, LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0), 800)
 project!(nb, :E => :E, ConductanceSynapse(; τ = 5.0, Erev = 0.0);
-         p = 0.1, weight = 0.01, delay = 1.5,
+         p = 0.1, weight = 0.01, delay = 1.5, seed = 1,
          plasticity = STDP(Aplus = 0.005, Aminus = 0.006, τplus = 20.0, τminus = 20.0,
                            wmin = 0.0, wmax = 0.05))
 prob = build(nb)
@@ -151,7 +151,8 @@ member has its own resources. After a scalar run, `integ.syns[1].x_pre` holds th
 
 ## Backends and reproducibility
 
-Plasticity works on every architecture and execution [backend](backends.md). The trace decay folds
+Plasticity works on every architecture and execution [backend](backends.md) except
+[`Differentiable`](@ref). The trace decay folds
 into the per-step synaptic update (the same code on the [`Serial`](@ref) per-phase path and the
 [`Fused`](@ref) tight loop / GPU megakernel), and the weight update is the edge scatter, so the
 decay → update → bump ordering falls out of the existing phase order. On the CPU the scatter walks

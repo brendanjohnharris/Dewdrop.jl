@@ -22,7 +22,7 @@ target, the weight, and the delay. You rarely build it by hand; the rules below 
 
 | field | meaning |
 |---|---|
-| weight | per-synapse weight (sign sets excitatory/inhibitory) |
+| weight | per-synapse weight (its sign sets excitatory/inhibitory; for a conductance synapse, `Erev` does) |
 | delay | per-synapse conduction delay; ms (Float) or integer steps (Int) until resolved |
 
 (The other fields are bookkeeping for the CSR layout: `rowptr`, `post`, `src`, `maxdeg`, `npre`,
@@ -99,7 +99,7 @@ already encodes its wraparound, so a ring needs no `period`.
 
 [`distance_fixed_count`](@ref) instead samples an *exact* total `count` of edges without replacement,
 each chosen with probability proportional to `kernel(distance)`, via a Gumbel-max top-k draw. Use it
-for fixed-degree wiring, where a per-pair Bernoulli's random count would not do.
+where a per-pair Bernoulli's random count would not do; the degrees of the neurons still vary.
 
 ```julia
 conn = distance_fixed_count(CPU(), pos;
@@ -138,8 +138,9 @@ buffer, so arbitrarily distinct per-synapse delays cost the same O(1) delivery a
 ## Adjusting weights after building
 
 [`correlate_weights!`](@ref) rescales a connectome's weights in place to in-degree-normalised values,
-the standard balanced-network `1/√k` scaling: each edge into a target with in-degree `k` gets mean
-weight `≈ J/√k` plus a reproducible relative Gaussian `jitter`. `targets` selects the post
+the standard balanced-network `1/√k` scaling: each edge into a target with in-degree `k` gets a mean
+weight proportional to `1/√k` plus a reproducible relative Gaussian `jitter`. If every target has an input, the
+mean weight over all edges is `J`, and equal in-degrees give every edge the mean weight `J`. `targets` selects the post
 sub-population the in-degrees are counted over, so a sub-population projection normalises against the
 right set.
 
@@ -151,7 +152,7 @@ correlate_weights!(conn, 0.05; seed = 0xABCD, jitter = 0.05)
 projection's resolved destination range automatically:
 
 ```julia
-project!(net, :E => :I; ..., adjust = correlate_weights(0.05; seed = 0xABCD))
+project!(net, :E => :I, synapse; ..., adjust = correlate_weights(0.05; seed = 0xABCD))
 ```
 
 `count_empty` selects the zero-in-degree convention (default `true` reproduces BrainPy's `√max(k,1)`;

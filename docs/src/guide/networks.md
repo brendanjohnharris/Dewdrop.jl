@@ -21,8 +21,8 @@ adex = AdEx(; C = 281.0, gL = 30.0, EL = -70.6, VT = -50.4, ΔT = 2.0, Vr = -70.
             Vpeak = -40.0, a = 4.0, b = 0.0805, τw = 144.0)
 population!(nb, :E, adex, 8000)
 population!(nb, :I, adex, 2000)
-project!(nb, :E => :I, ConductanceSynapse(τ = 5.0, Erev = 0.0); p = 0.02, weight = 0.3, delay = 1.5)
-project!(nb, :I => :E, ConductanceSynapse(τ = 5.0, Erev = -80.0); p = 0.02, weight = 1.2, delay = 1.5)
+project!(nb, :E => :I, ConductanceSynapse(τ = 5.0, Erev = 0.0); p = 0.02, weight = 0.3, delay = 1.5, seed = 1)
+project!(nb, :I => :E, ConductanceSynapse(τ = 5.0, Erev = -80.0); p = 0.02, weight = 1.2, delay = 1.5, seed = 2)
 prob = build(nb)
 sol = solve(prob, FixedStep(0.1))
 ```
@@ -43,13 +43,15 @@ nb = network(AdEx(; C = 281.0, gL = 30.0, EL = -70.6, VT = -50.4, ΔT = 2.0, Vr 
 
 [`population!`](@ref) takes a `name`, a neuron `model` (see [neuron models](models.md)), and a count
 `N`. `input` is a per-population constant current (a scalar, or a length-`N` vector); `positions`
-(optional) are consumed by distance-kernel projections (see [connectivity & space](connectivity.md)). The
+(optional, but for all populations or none) are consumed by distance-kernel projections (see
+[connectivity & space](connectivity.md)). The
 name `:all` is reserved: it always denotes the whole network.
 
 ```julia
+nb = network(; tspan = (0.0, 1000.0))
 lif = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
-population!(nb, :E, lif, 4000; input = 0.2)
-population!(nb, :I, lif, 1000; positions = random_positions(1000, (1.0, 1.0); seed = 0x01))
+population!(nb, :E, lif, 4000; input = 0.2, positions = random_positions(4000, (1.0, 1.0); seed = 1))
+population!(nb, :I, lif, 1000; positions = random_positions(1000, (1.0, 1.0); seed = 2))
 ```
 
 ### Projections
@@ -62,7 +64,7 @@ targets the whole network (`src => :all`). Connectivity is chosen by which keywo
 |---|---|---|
 | `p` | [`fixed_prob`](@ref) | each source--target pair connected with probability `p` |
 | `kernel` | [`distance_prob`](@ref) | distance-dependent probability; needs population `positions` |
-| `kernel` + `count` | [`distance_fixed_count`](@ref) | exactly `count` distance-weighted targets per source |
+| `kernel` + `count` | [`distance_fixed_count`](@ref) | exactly `count` distance-weighted edges in total |
 | `connectivity` | prebuilt | a [`SparseCSR`](@ref) over the flat indices of the whole network, every edge from `src` to `dst` |
 
 `weight` and `delay` are scalars or per-source functions of the presynaptic index. `delay` is a
@@ -86,7 +88,7 @@ background drive (every neuron receives independent external spikes each step):
 drive!(nb, PoissonDrive(rate = 10.0, weight = 0.1))
 ```
 
-The synapse form wires `n_ext` virtual Poisson sources (rate `rate`) onto a `target` subpopulation by
+The synapse form wires `n_ext` virtual Poisson sources (rate `rate`, here in Hz) onto a `target` subpopulation by
 [`fixed_prob`](@ref), delivering through any synapse model (the postsynaptic kinetics). This is a
 streaming drive: no precomputed event matrix:
 
@@ -99,7 +101,7 @@ drives. Give two the same `fire_seed` and `rate` to make them a shared common-mo
 spikes, independent fan-out.
 
 Beyond `drive!`, any input (constant current, time-varying / functional waveforms, tabulated
-[`TimedArray`](@ref)s, [`InhomogeneousPoisson`](@ref), spike replay) is an `AbstractStimulus` passed via
+[`TimedArray`](@ref)s, [`InhomogeneousPoisson`](@ref)) is an `AbstractStimulus` passed via
 `stimuli =` on [`DewdropNetwork`](@ref). See the [Inputs & stimuli](@ref) guide.
 
 ### Assembling

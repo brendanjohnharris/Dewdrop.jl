@@ -349,7 +349,8 @@ _reducer_sym(f) = throw(
 
 Record an arbitrary derived quantity: `f(integrator)` must return a length-`n` vector each step
 (must be GPU-kernel-safe, i.e. broadcast/reduction, no scalar indexing, when run on a device).
-`bin = k` averages each window of `k` steps; `every = k` strides.
+`bin = k` averages each window of `k` steps; `every = k` calls `f` once every `k` steps, so an `f` that reads
+`spiked` then sees the spikes of those steps alone.
 """
 struct Probe{F}
     f::F

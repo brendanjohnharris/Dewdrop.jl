@@ -234,7 +234,7 @@ end
 """
     stimulate!(nb, stimulus) -> nb
 
-Attach an external [`AbstractStimulus`](@ref) (a [`FunctionalCurrent`](@ref), [`TimedArray`](@ref),
+Attach an external stimulus (a [`FunctionalCurrent`](@ref), [`TimedArray`](@ref),
 [`InhomogeneousPoisson`](@ref), analytic shape, …) to the whole network. Repeatable; the stimuli compose
 with each other and with the populations' `input`, and are folded in at [`build`](@ref). Target a
 subpopulation by using a per-neuron form that is zero elsewhere (e.g. an `InhomogeneousPoisson` vector rate).

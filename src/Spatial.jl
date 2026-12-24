@@ -190,7 +190,7 @@ Distance-dependent connectivity with an exact total edge `count`: samples `count
 without replacement, with probability ∝ `kernel(distance(positions[pre], positions[post]))`, via the
 Gumbel-max top-k trick (`score = log p + Gumbel`, keep the top `count`), reproducibly from the
 counter-based RNG. Unlike per-pair Bernoulli [`distance_prob`](@ref) (random edge count), this fixes
-the count exactly: a fixed-degree connectivity. `sources`/`targets` restrict the pair set; pairs
+the total exactly; the degrees of the neurons still vary. `sources`/`targets` restrict the pair set; pairs
 with zero kernel probability are never selected. O(|sources|·|targets|) time, O(count) memory.
 """
 function distance_fixed_count(

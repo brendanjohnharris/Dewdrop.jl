@@ -55,7 +55,7 @@ using LoopVectorization
 import Dewdrop: turbo_kernel, _refrac_arm
 
 # register it
-turbo_kernel(::Type{MyLIF}) = _turbo_mylif!
+turbo_kernel(::Type{<:MyLIF}) = _turbo_mylif!
 
 function _turbo_mylif!(integ)
     st = integ.state.state
