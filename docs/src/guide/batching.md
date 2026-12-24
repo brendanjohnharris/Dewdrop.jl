@@ -145,6 +145,10 @@ the forms above, `v0` may be one vector over the neurons of all members in a row
 The members must have the same drive, noise, stimuli, schedule, and time window (`tspan` sets it for all
 of them). A forced mode refuses members that it cannot hold, such as different connectomes in `:shared`.
 
+In the block network, equal neuron models stay one model, and models of one type merge into one
+[`Heterogeneous`](@ref), so the neurons of all members advance in one kernel launch. If the types differ, as
+in a [`MultiModel`](@ref), each group keeps its own launch.
+
 ## When to use which
 
 - **Parameter sweeps** over a fixed connectome: ensemble batch (or `batch(base; param = values)`).

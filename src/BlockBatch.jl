@@ -240,7 +240,7 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
     offs = [0; cumsum(Ns)[1:(end - 1)]]   # exclusive prefix sum of member sizes (member b's base offset)
     Ntot = sum(Ns)
     foreach(_check_member_sizes, nets)
-    model = B == 1 ? first(nets).model : MultiModel([net.model for net in nets], Ns)
+    model = _combine_models([net.model for net in nets], Ns, arch)
     input = reduce(vcat, [_expand_input(net.input, net.n) for net in nets])
     # Stacked projections: members share one projection over their concatenated, offset edges when they agree in
     # everything the projection holds once. That is the synapse and the learning rule (otherwise members

@@ -351,6 +351,15 @@ using CUDA
             @test twice(:shared).record.V.data[:, 1, :] == own
             @test twice(:multirun)[1].record.V.data == own
             @test twice(:block).record.V.data[1:500, :] == own
+
+            # per-neuron parameters held on the device, in two float types
+            Vθ = collect(range(16.0, 24.0, N))
+            faster = LIF(; τ = 10.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+            differ(arch) = [
+                net(arch, Heterogeneous(m; Vθ = Dewdrop.on_architecture(arch, Vθ))),
+                net(arch, Heterogeneous(faster; Vθ = Dewdrop.on_architecture(arch, Float32.(Vθ)))), net(arch, faster),
+            ]
+            @test counts(differ(gpu), :block) == counts(differ(cpu), :multirun)
         end
     end
 end

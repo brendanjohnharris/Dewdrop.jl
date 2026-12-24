@@ -100,6 +100,34 @@ end
         @test sum(sol.spike_count[1:50]) < sum(sol.spike_count[51:100])
     end
 
+    @testset "populations with per-neuron parameters" begin
+        lif(; τ = 20.0, Vθ = -50.0) = LIF(; τ, EL = -70.0, Vθ, Vr = -60.0, R = 100.0, tref = 2.0)
+        function mk(E, I; input = 0.3)
+            nb = network(; tspan = (0.0, 200.0))
+            population!(nb, :E, E, 3; input = 0.3)
+            population!(nb, :I, I, 2; input)
+            return build(nb)
+        end
+        counts(net) = solve(net, FixedStep(0.1); progress = false).spike_count
+        alone(model, n; input = 0.3) = counts(DewdropNetwork(model, n; input, tspan = (0.0, 200.0)))
+        E = Heterogeneous(lif(); Vθ = [-50.0, -52.0, -54.0])
+        I = Heterogeneous(lif(; τ = 10.0); Vθ = Float32[-56, -58])       # another float type than the model's
+        for (e, i) in ((E, I), (E, lif()), (lif(), I))
+            net = mk(e, i)
+            @test net.model isa Heterogeneous{LIF{Float64}}              # one group, so one launch
+            @test counts(net) == [alone(e, 3); alone(i, 2)]
+        end
+
+        # arrays over the whole network are read at the population's range
+        @test counts(mk(Heterogeneous(lif(); Vθ = [-50.0, -52.0, -54.0, 0.0, 0.0]), I)) == counts(mk(E, I))
+        @test_throws ArgumentError mk(Heterogeneous(lif(); Vθ = [-50.0, -52.0]), lif())
+
+        adex = AdEx(; C = 281.0, gL = 30.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -60.0, Vpeak = -40.0, a = 4.0, b = 80.0, τw = 144.0, tref = 2.0)
+        mixed = mk(E, Heterogeneous(adex; b = [0.0, 80.0]); input = 800.0)
+        @test mixed.model isa MultiModel
+        @test counts(mixed) == [alone(E, 3); alone(Heterogeneous(adex; b = [0.0, 80.0]), 2; input = 800.0)]
+    end
+
     @testset "different model TYPES → MultiModel (AdEx-E + LIF-I)" begin
         nb = network(; arch = Dewdrop.CPU(), tspan = (0.0, 300.0))
         population!(

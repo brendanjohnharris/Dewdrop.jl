@@ -140,7 +140,8 @@ that fits (see [neuron models](models.md)):
 So an `:E`/`:I` pair built from one shared model stays the homogeneous fast path (byte-identical to a
 hand-built [`DewdropNetwork`](@ref)); giving `:E` and `:I` different parameters collapses them to a
 [`Heterogeneous`](@ref); giving them different model types ([`AdEx`](@ref) vs [`LIF`](@ref)) produces a
-[`MultiModel`](@ref). The merge is automatic; you build with whatever models you declared.
+[`MultiModel`](@ref). The merge is automatic; you build with whatever models you declared. A population may
+itself be [`Heterogeneous`](@ref), with one value per neuron of that population.
 
 ## Deferred network specs
 

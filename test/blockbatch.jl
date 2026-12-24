@@ -533,6 +533,43 @@ end
     @test_throws ArgumentError run(batch(DewdropNetwork[]))
 end
 
+@testset "members' neuron models merge into as few groups as possible" begin
+    alg = FixedStep(0.1)
+    lif(; τ = 20.0, Vθ = -50.0) = LIF(; τ, EL = -70.0, Vθ, Vr = -60.0, R = 100.0, tref = 2.0)
+    adex = AdEx(; C = 281.0, gL = 30.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -60.0, Vpeak = -40.0, a = 4.0, b = 80.0, τw = 144.0, tref = 2.0)
+    net(model; input = 0.3) = DewdropNetwork(model, 4; input, tspan = (0.0, 200.0))
+    merged(models...) = Dewdrop._block_diagonal(map(net, collect(models))).model
+
+    @test merged(lif(), lif(), lif()) === lif()
+    h = merged(lif(), lif(; τ = 10.0))
+    @test h isa Heterogeneous && keys(h.params) == (:τ,)
+
+    per_neuron = [
+        Heterogeneous(lif(); Vθ = [-50.0, -52.0, -54.0, -56.0]),
+        Heterogeneous(lif(); Vθ = Float32[-51, -53, -55, -57]),
+        lif(; τ = 10.0),
+    ]
+    h = merged(per_neuron...)
+    @test h isa Heterogeneous{LIF{Float64}} && keys(h.params) == (:τ, :Vθ) && h.params.Vθ isa Vector{Float64}
+    @test h.params.Vθ == [-50.0, -52.0, -54.0, -56.0, -51.0, -53.0, -55.0, -57.0, -50.0, -50.0, -50.0, -50.0]
+    @test_throws ArgumentError merged(lif(), Heterogeneous(lif(); Vθ = [-50.0, -52.0]))
+
+    grouped = [
+        Dewdrop.MultiModel([lif(), adex], [2, 2]),
+        Dewdrop.MultiModel([Heterogeneous(lif(); Vθ = [-50.0, -52.0, -54.0, -56.0]), adex], [2, 2]),
+    ]
+    mm = merged(grouped...)
+    @test mm isa MultiModel && mm.ranges == (1:2, 3:4, 5:6, 7:8)
+
+    for nets in (map(net, per_neuron), [net(m; input = [0.3, 0.3, 800.0, 900.0]) for m in grouped])
+        own = [_solve(n).spike_count for n in nets]
+        @test allunique(own)
+        for mode in (:auto, :multirun, :block), threads in (false, true)
+            @test solve(batch(nets), alg; mode, threads, progress = false).spike_counts == own
+        end
+    end
+end
+
 @testset "parameter sweeps over each kind of base" begin
     alg = FixedStep(0.1)
     lif(τ, Vθ = -50.0) = LIF(; τ, EL = -70.0, Vθ, Vr = -60.0, R = 100.0, tref = 2.0)

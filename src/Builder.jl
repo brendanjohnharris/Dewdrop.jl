@@ -81,6 +81,7 @@ float_type_of_tspan(tspan) = typeof(float(to_time(tspan[1]) + to_time(tspan[2]))
 
 Add a named population of `N` `model` neurons. Populations are concatenated in declaration order;
 `name` (e.g. `:E`) addresses the population in `project!` and on the solution (`sol[name]`).
+The arrays of a [`Heterogeneous`](@ref) `model` hold one value per neuron of the population.
 `input` is a per-population constant current (scalar or length-`N` vector); `positions` (optional)
 are consumed by distance-kernel projections.
 """
@@ -246,25 +247,58 @@ end
 export stimulate!
 
 # model merge
-# Merge the per-group models into one engine model. A single group, or several groups with the
-# identical model, stays a bare model (homogeneous fast path). Same-type groups that differ in some
-# field values collapse to a `Heterogeneous` whose overridden fields are block per-neuron arrays.
-# Different model types become a `MultiModel` (per-group launches over the union SoA).
+# Merge the models of consecutive groups (the populations of a builder, the members of a block batch)
+# into one engine model. A single group, or several groups with the identical model, stays a bare model
+# (homogeneous fast path). Groups of one model type that differ in some field values collapse to a
+# `Heterogeneous` whose overridden fields are block per-neuron arrays, hence one launch. Different model
+# types become a `MultiModel` (per-group launches over the union SoA).
 function _combine_models(models::Vector, sizes::Vector{Int}, arch::AbstractArchitecture)
-    M = typeof(first(models))
-    all(m -> typeof(m) === M, models) || return on_architecture(arch, MultiModel(models, sizes))   # different types → MultiModel
-    length(models) == 1 && return first(models)
-    overrides = Pair{Symbol, Any}[]
-    for f in fieldnames(M)
-        vals = [getfield(m, f) for m in models]
-        all(==(first(vals)), vals) && continue                  # identical across groups → stays scalar
-        arr = reduce(vcat, [fill(getfield(models[g], f), sizes[g]) for g in eachindex(models)])
-        push!(overrides, f => arr)
-    end
-    isempty(overrides) && return first(models)                  # all fields identical → homogeneous
+    length(models) == 1 && return on_architecture(arch, first(models))
+    ends = cumsum(sizes)
+    groups = reduce(vcat, [_model_groups(m, (e - n + 1):e, last(ends)) for (m, e, n) in zip(models, ends, sizes)])
+    base = first(groups).base
+    all(g -> typeof(g.base) === typeof(base), groups) || return _multi_model(groups, arch)
+    varies(f) = any(g -> haskey(g.params, f) || getfield(g.base, f) != getfield(base, f), groups)
+    fields = filter(varies, fieldnames(typeof(base)))           # identical across groups → stays scalar
+    isempty(fields) && return base                              # all fields identical → homogeneous
+    arrays = map(f -> reduce(vcat, [get(() -> fill(getfield(g.base, f), g.n), g.params, f) for g in groups]), fields)
     # the per-neuron override arrays are read on-device by the fused kernel, so move the assembled model onto
     # `arch` (`Heterogeneous` is `@adapt_structure`d → override arrays become device arrays; a no-op on CPU).
-    return on_architecture(arch, Heterogeneous(first(models); NamedTuple(overrides)...))
+    return on_architecture(arch, Heterogeneous(base, NamedTuple{fields}(arrays)))
+end
+
+# The scalar models of the group at `r` of `1:N`, each with its per-neuron arrays cut to its own neurons:
+# one entry, or one per group of a `MultiModel`. The arrays are gathered on the host, in the field's type.
+_model_groups(m::AbstractNeuronModel, r::UnitRange{Int}, N::Int) = [(; base = m, params = (;), n = length(r))]
+function _model_groups(h::Heterogeneous{M}, r::UnitRange{Int}, N::Int) where {M}
+    params = map(keys(h.params)) do k
+        a = Array(h.params[k])
+        length(a) in (length(r), N) ||                          # length `N`: indexed by the flat neuron index
+            throw(ArgumentError("Heterogeneous override `$k` has length $(length(a)), but its population has $(length(r)) neurons"))
+        return convert(Vector{fieldtype(M, k)}, length(a) == length(r) ? a : a[r])
+    end
+    return [(; base = h.base, params = NamedTuple{keys(h.params)}(params), n = length(r))]
+end
+function _model_groups(mm::MultiModel, r::UnitRange{Int}, N::Int)
+    _check_hetero(mm, length(r))
+    return reduce(vcat, [_model_groups(m, g, length(r)) for (m, g) in zip(mm.models, mm.ranges)])
+end
+
+# A `MultiModel` reads per-neuron arrays at the flat index, so they span all neurons. Groups of one model
+# type share one array per field; one per group would need (groups × neurons) values.
+function _multi_model(groups, arch::AbstractArchitecture)
+    sizes = [g.n for g in groups]
+    offs = cumsum(sizes) .- sizes
+    full = Dict{Tuple{Type, Symbol}, Any}()
+    for (g, off) in zip(groups, offs), (k, a) in pairs(g.params)
+        copyto!(get!(() -> fill(getfield(g.base, k), sum(sizes)), full, (typeof(g.base), k)), off + 1, a, 1, g.n)
+    end
+    full = Dict(k => on_architecture(arch, a) for (k, a) in full)
+    models = map(groups) do g
+        isempty(g.params) && return g.base
+        return Heterogeneous(g.base, NamedTuple{keys(g.params)}(map(k -> full[typeof(g.base), k], keys(g.params))))
+    end
+    return on_architecture(arch, MultiModel(models, sizes))
 end
 
 # input merge
