@@ -125,6 +125,8 @@ delay = 1.5          # 1.5 ms; becomes 15 steps at dt = 0.1, 3 steps at dt = 0.5
 delay = steps(5)     # exactly 5 steps regardless of dt
 ```
 
+With `Unitful` loaded, a delay may also be a quantity, such as `1500u"μs"` (see [units](units.md)).
+
 [`steps`](@ref) requires `n ≥ 1`: the fixed-step engine delivers no earlier than the next step, so it
 cannot represent a within-step delay. Internally the connectome holds the delay as given (Float ms or
 Int steps) and the scatter always reads resolved integer steps; the delivery uses a ring

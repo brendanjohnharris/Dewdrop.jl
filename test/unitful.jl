@@ -45,6 +45,24 @@ using Unitful
         @test all(≈(6.0), fixed_prob(Dewdrop.CPU(), 10, 10, 0.5; weight = 6u"nS", delay = steps(1), seed = UInt64(1)).weight)
     end
 
+    @testset "synaptic delays convert to ms" begin
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+        nb() = population!(network(; tspan = (0.0, 10.0)), :E, m, 10; positions = line_positions(10))
+        projected(; kw...) =
+            only(build(project!(nb(), :E => :E, DeltaSynapse(); weight = 1.0, seed = 0x01, kw...)).projections).conn.delay
+        driven(; kw...) =
+            only(build(drive!(nb(), :E, DeltaSynapse(); rate = 10.0, n_ext = 10, p = 0.5, kw...)).projections).synapse.extconn.delay
+        kernel = exponential_kernel(3.0)
+        for rule in ((; p = 0.5), (; kernel), (; kernel, count = 20))
+            plain = projected(; rule..., delay = 1.5)
+            @test all(==(1.5), plain) && !isempty(plain)
+            @test projected(; rule..., delay = 1.5u"ms") == projected(; rule..., delay = 1500u"μs") == plain
+            @test projected(; rule..., delay = pre -> pre * 100u"μs") ≈ projected(; rule..., delay = pre -> pre * 0.1)
+        end
+        @test driven(; delay = 1500u"μs") == driven(; delay = 1.5)
+        @test_throws Unitful.DimensionError projected(; p = 0.5, delay = 1.5u"mV")
+    end
+
     @testset "end-to-end: unitful network == bare-canonical network" begin
         function buildnet(unitful)
             m = unitful ? LIF(; τ = 20u"ms", EL = 0u"mV", Vθ = 20u"mV", Vr = 10u"mV", R = 1u"GΩ", tref = 2u"ms") :

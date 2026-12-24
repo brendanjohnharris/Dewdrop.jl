@@ -76,8 +76,10 @@ dimension to decide. A `Quantity` in mV, pA, or nS is accepted; anything else is
 
 ```julia
 # COBA conductance weight, given in nS; CUBA would use pA, a delta synapse mV
-conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 0.0, seed = 0x1)
+conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 1500u"μs", seed = 0x1)
 ```
+
+A synaptic delay converts to ms (here 1.5), in [`project!`](@ref) and [`drive!`](@ref) as well.
 
 Mixing styles is fine: a unitful `τ` and a plain-float `R` in the same constructor both end up as
 canonical floats.

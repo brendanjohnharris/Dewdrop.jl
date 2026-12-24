@@ -22,6 +22,7 @@ using Unitful: Unitful, Quantity, ustrip, dimension, @u_str
 @inline Dewdrop.to_resistance(x::Quantity) = float(ustrip(u"GΩ", x))
 @inline Dewdrop.to_capacitance(x::Quantity) = float(ustrip(u"pF", x))
 @inline Dewdrop.to_rate(x::Quantity) = float(ustrip(u"kHz", x))
+@inline Dewdrop._delayval(d::Quantity) = Dewdrop._delayval(Dewdrop.to_time(d))   # a synaptic delay
 
 # Per-neuron input may be a unitful array.
 @inline Dewdrop.to_current(x::AbstractArray{<:Quantity}) = float.(ustrip.(u"pA", x))
