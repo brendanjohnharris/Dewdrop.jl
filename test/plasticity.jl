@@ -229,3 +229,16 @@ end
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted)
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted, batch = 2)
 end
+
+@testset "integer parameters of a plasticity rule become floats" begin
+    p = (; Aplus = 1, Aminus = 2, τplus = 20, τminus = 30)
+    @test STDP(; p...) === STDP(; map(Float64, p)...)
+    @test STDP(; p..., wmin = 0, wmax = 5) === STDP(; p..., wmin = 0.0, wmax = 5.0)
+    @test STDP(; map(Float32, p)...) isa STDP{Float32}         # the default bounds are no `Float64`
+    @test STDP(; p..., Aplus = 1.0f0, wmin = 0, wmax = 5) isa STDP{Float32}
+    @test STDP(; p..., wmax = 5.0f0) isa STDP{Float32}
+    @test STD(; U = 1, τD = 100) === STD(; U = 1.0, τD = 100.0)
+    @test STD(; U = 0.5f0) isa STD{Float32}
+    @test STD(; τD = 100.0f0) === STD(; U = 0.2f0, τD = 100.0f0)    # both defaults take the type of the other
+    @test STD() isa STD{Float64}
+end

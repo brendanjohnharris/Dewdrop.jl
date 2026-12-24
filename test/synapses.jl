@@ -29,3 +29,18 @@ using Test
         @test trace[11 + k] ≈ exp(-k * dt / 5.0) # exact exponential decay afterwards
     end
 end
+
+@testset "integer parameters of a synapse become floats" begin
+    dual = (; τr = 1, τd = 5, Erev = 0)
+    synapses = (
+        (CurrentSynapse, (; τ = 5)), (ConductanceSynapse, (; τ = 5, Erev = 0)),
+        (DualExpSynapse, dual), (FrozenDualExpSynapse, dual),
+    )
+    @testset "$synapse" for (synapse, p) in synapses
+        @test synapse(; p...) === synapse(; map(Float64, p)...)
+        @test synapse(; map(Float32, p)...) isa synapse{Float32}
+        for name in keys(p)
+            @test synapse(; p..., name => Float32(p[name])) === synapse(; map(Float32, p)...)
+        end
+    end
+end

@@ -271,7 +271,7 @@ struct FunctionalConductance{F, T} <: AbstractStimulus
     f::F
     Erev::T
 end
-FunctionalConductance(f; Erev) = (g = _lift_it(f); FunctionalConductance{typeof(g), typeof(Erev)}(g, Erev))
+FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(Erev))
 Adapt.@adapt_structure FunctionalConductance
 stim_point(::Type{<:FunctionalConductance}) = Val(:conductance)
 @inline stim_conductance(c::FunctionalConductance, x) = (g = c.f(x.i, x.t); (g, g * c.Erev))
@@ -341,8 +341,8 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     seed::UInt64
 end
 function InhomogeneousPoisson(rate; weight, seed = 0)
-    r = rate isa Union{Number, AbstractArray} ? rate : _lift_it(rate)   # lift a function rate to (i,t)
-    return InhomogeneousPoisson{typeof(r), typeof(weight)}(r, weight, domain_seed(seed, DOMAIN_INHOMPOISSON))
+    r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)   # lift a function rate to (i,t)
+    return InhomogeneousPoisson(r, float(weight), domain_seed(seed, DOMAIN_INHOMPOISSON))
 end
 Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
@@ -368,8 +368,8 @@ export InhomogeneousPoisson
 
 A linear ramp from `from` (at `t0`) to `to` (at `t1`), flat outside `[t0, t1]`.
 """
-function ramp(; t1, to, t0 = 0.0, from = 0.0)
-    t0, t1, from, to = promote(float(t0), float(t1), float(from), float(to))
+function ramp(; t1, to, t0 = 0, from = 0)
+    t0, t1, from, to = _promote_float(t0, t1, from, to)
     t1 == t0 && return FunctionalCurrent(t -> ifelse(t < t0, from, to))   # zero width: a step, not 0/0
     return FunctionalCurrent(t -> from + (to - from) * clamp((t - t0) / (t1 - t0), zero(t), oneunit(t)))
 end
@@ -379,8 +379,8 @@ end
 
 A step from `base` to `amplitude` at time `t0`.
 """
-function step_input(; amplitude, t0 = 0.0, base = 0.0)
-    amplitude, t0, base = promote(float(amplitude), float(t0), float(base))
+function step_input(; amplitude, t0 = 0, base = 0)
+    amplitude, t0, base = _promote_float(amplitude, t0, base)
     return FunctionalCurrent(t -> ifelse(t < t0, base, amplitude))
 end
 
@@ -389,8 +389,8 @@ end
 
 A sinusoid `offset + amplitude·sin(2π·freq·t + phase)` (`freq` in Hz when `t` is in seconds).
 """
-function sinusoid(; amplitude, freq, phase = 0.0, offset = 0.0)
-    amplitude, freq, phase, offset = promote(float(amplitude), float(freq), float(phase), float(offset))
+function sinusoid(; amplitude, freq, phase = 0, offset = 0)
+    amplitude, freq, phase, offset = _promote_float(amplitude, freq, phase, offset)
     return FunctionalCurrent(t -> offset + amplitude * sin(2 * oftype(t, π) * freq * t + phase))
 end
 
@@ -400,8 +400,8 @@ end
 A periodic train of rectangular pulses of height `amplitude` and duration `width`, one per `period`, starting
 at `t0` (value `base` between pulses).
 """
-function pulses(; amplitude, period, width, t0 = 0.0, base = 0.0)
-    amplitude, period, width, t0, base = promote(float(amplitude), float(period), float(width), float(t0), float(base))
+function pulses(; amplitude, period, width, t0 = 0, base = 0)
+    amplitude, period, width, t0, base = _promote_float(amplitude, period, width, t0, base)
     return FunctionalCurrent(t -> ifelse(t ≥ t0 && mod(t - t0, period) < width, amplitude, base))
 end
 export ramp, step_input, sinusoid, pulses

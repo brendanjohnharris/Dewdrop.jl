@@ -68,8 +68,8 @@ struct STDP{T} <: AbstractPlasticityRule
     wmin::T
     wmax::T
 end
-function STDP(; Aplus, Aminus, τplus, τminus, wmin = -Inf, wmax = Inf)
-    return STDP(promote(Aplus, Aminus, to_time(τplus), to_time(τminus), float(wmin), float(wmax))...)
+function STDP(; Aplus, Aminus, τplus, τminus, wmin = -1 // 0, wmax = 1 // 0)   # infinite bounds that take the type of the others
+    return STDP(_promote_float(Aplus, Aminus, to_time(τplus), to_time(τminus), wmin, wmax)...)
 end
 export STDP
 
@@ -252,7 +252,7 @@ struct STD{T} <: AbstractPlasticityRule
     U::T
     τD::T
 end
-STD(; U = 0.2, τD = 400.0) = STD(promote(float(U), to_time(τD))...)
+STD(; U = 1 // 5, τD = 400) = STD(_promote_float(U, to_time(τD))...)   # defaults that take the type of the other
 export STD
 
 const STDState = PlasticState{<:AbstractSynapseState, <:Any, <:Any, <:Any, <:STD}

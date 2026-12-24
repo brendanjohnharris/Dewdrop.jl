@@ -108,9 +108,9 @@ macro neuron(name, block)
             struct $name{T} <: $D.AbstractNeuronModel
                 $(fields...)
             end
-            # `float` first: all-integer defaults would otherwise give a `{Int}` model, hence integer
+            # floats: all-integer defaults would otherwise give a `{Int}` model, hence integer
             # state columns, hence an InexactError on the first membrane store.
-            $name(; $(kwargs...)) = $name(Base.promote(Base.map(Base.float, ($(params...),))...)...)
+            $name(; $(kwargs...)) = $name($D._promote_float($(params...))...)
             $D.statevars(::Type{<:$name}) = $statetuple
             $D.float_type(::$name{T}) where {T} = T
             @inline $D.asymptote(m::$name, I) = $sa

@@ -51,7 +51,7 @@ struct LIF{T} <: AbstractNeuronModel
     tref::T
 end
 LIF(; τ, EL, Vθ, Vr, R, tref) = LIF(
-    promote(
+    _promote_float(
         to_time(τ), to_voltage(EL), to_voltage(Vθ), to_voltage(Vr), to_resistance(R), to_time(tref)
     )...
 )

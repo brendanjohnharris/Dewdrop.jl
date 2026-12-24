@@ -40,7 +40,7 @@ synapses, which couple to `V` via a reversal potential, are defined below.
 struct CurrentSynapse{T} <: AbstractSynapseModel
     τ::T
 end
-CurrentSynapse(; τ) = CurrentSynapse(to_time(τ))
+CurrentSynapse(; τ) = CurrentSynapse(float(to_time(τ)))
 export CurrentSynapse
 
 """
@@ -74,7 +74,7 @@ struct ConductanceSynapse{T} <: AbstractSynapseModel
     Erev::T
 end
 function ConductanceSynapse(; τ, Erev)
-    t, e = promote(to_time(τ), to_voltage(Erev))
+    t, e = _promote_float(to_time(τ), to_voltage(Erev))
     return ConductanceSynapse(t, e)
 end
 export ConductanceSynapse
@@ -96,7 +96,7 @@ struct DualExpSynapse{T} <: AbstractSynapseModel
     Erev::T
 end
 function DualExpSynapse(; τr, τd, Erev)
-    r, d, e = promote(to_time(τr), to_time(τd), to_voltage(Erev))
+    r, d, e = _promote_float(to_time(τr), to_time(τd), to_voltage(Erev))
     r == d && throw(ArgumentError("DualExpSynapse requires τr ≠ τd (got τr = τd = $r); use an alpha synapse for equal time constants"))
     return DualExpSynapse(r, d, e)
 end
@@ -122,7 +122,7 @@ struct FrozenDualExpSynapse{T} <: AbstractSynapseModel
     Erev::T
 end
 function FrozenDualExpSynapse(; τr, τd, Erev)
-    r, d, e = promote(to_time(τr), to_time(τd), to_voltage(Erev))
+    r, d, e = _promote_float(to_time(τr), to_time(τd), to_voltage(Erev))
     r == d && throw(ArgumentError("FrozenDualExpSynapse requires τr ≠ τd (got τr = τd = $r); use an alpha synapse for equal time constants"))
     return FrozenDualExpSynapse(r, d, e)
 end

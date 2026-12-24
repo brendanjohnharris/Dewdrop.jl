@@ -67,6 +67,7 @@ end
     sol = solve(DewdropNetwork(m, 8; input = 1.5, tspan = (0.0, 50.0)), FixedStep(0.1); progress = false)
     @test eltype(sol.state.state.V) <: AbstractFloat
     @test all(v -> isapprox(v, 1.5 * (1 - exp(-50 / 20)); atol = 1.0e-8), sol.state.state.V)
+    @test IntDefaultLIF(; τ = 20.0f0) isa IntDefaultLIF{Float32}      # the integers take the type of the float
 
     # a non-zero leak reversal is what the default v0 uses, per neuron
     m2 = IntDefaultLIF(; VL = -55)

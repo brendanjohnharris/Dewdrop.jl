@@ -29,7 +29,8 @@ step is `τ dV/dt = -(V - EL) + R·I` with no `1e-3` or `1e9` anywhere.
 
 ## Writing a model in plain floats
 
-The canonical system is the default. Pass numbers and they pass through untouched:
+The canonical system is the default. Pass numbers and they pass through untouched, except that integer
+parameters become floats:
 
 ```julia
 using Dewdrop

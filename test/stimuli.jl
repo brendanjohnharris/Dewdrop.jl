@@ -339,3 +339,19 @@ end
         @test i == [zeros(50); fill(2, 50)]
     end
 end
+
+@testset "integer parameters of a stimulus become floats" begin
+    @test PoissonDrive(; rate = 2, weight = 1) === PoissonDrive(; rate = 2.0, weight = 1.0)
+    @test PoissonDrive(; rate = 2, weight = 0.5f0) isa PoissonDrive{Float32}
+    @test WhiteNoise(3) === WhiteNoise(3.0)
+    @test InhomogeneousPoisson(2; weight = 1) === InhomogeneousPoisson(2.0; weight = 1.0)
+    @test FunctionalConductance(t -> t; Erev = 0).Erev === 0.0
+    shapes(x) = (
+        ramp(; t1 = x(10), to = x(5)), step_input(; amplitude = x(3)), sinusoid(; amplitude = x(2), freq = x(1)),
+        pulses(; amplitude = x(1), period = x(10), width = x(2)),
+    )
+    for (ints, floats, singles) in zip(shapes(Int), shapes(Float64), shapes(Float32))
+        @test all(t -> ints.f(1, t) === floats.f(1, t), (0.0, 0.3, 5.0))
+        @test singles.f(1, 0.3f0) isa Float32                # the default `t0`, `base`, … are no `Float64`
+    end
+end

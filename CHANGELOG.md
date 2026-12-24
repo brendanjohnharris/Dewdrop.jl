@@ -36,6 +36,8 @@ All notable changes to Dewdrop.jl are documented here.
   shifted. The `tspan` of a solution is the window that its steps cover.
 - `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
   does not cover the step. It read out of bounds or dropped the sample.
+- Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with
+  integers failed at `init` with an `InexactError`.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
@@ -55,6 +57,8 @@ All notable changes to Dewdrop.jl are documented here.
   rate, whose mean reaches 700 events per step, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
   can hold, at least `2^29` times the larger of `Aplus` and `Aminus`.
+- `Float32` parameters of `AdEx`, `STD`, `STDP`, and the input shapes stay `Float32` beside integers and defaults,
+  and those of `@neuron` models beside integers; they became `Float64`.
 - A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single
   neurons), should set and count down the timer as the updated template in the guide does; a copy of the old
   countdown can still add a step, and no longer matches the engine.

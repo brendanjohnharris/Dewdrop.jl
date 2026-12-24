@@ -76,7 +76,7 @@ struct PoissonDrive{T}
     seed::UInt64
 end
 function PoissonDrive(; rate, weight, seed = 0)
-    r, w = promote(to_rate(rate), to_voltage(weight))   # weight is a voltage kick
+    r, w = _promote_float(to_rate(rate), to_voltage(weight))   # weight is a voltage kick
     return PoissonDrive(r, w, domain_seed(seed, DOMAIN_DRIVE))
 end
 export PoissonDrive
