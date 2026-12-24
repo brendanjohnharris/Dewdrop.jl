@@ -295,6 +295,13 @@ end
             @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(sz))), FixedStep(dt); batch = 2)
         end
         @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))
+        for sz in ((N, 2), (N, 0)), prob in (net(ones(sz), nothing), net(0.0, ConstantCurrent(ones(sz))))
+            @test_throws "pass `batch = $(sz[2])`" solve(prob, FixedStep(dt))         # a column per member
+        end
+        @test solve(net(ones(N, 1), nothing), FixedStep(dt)).nsteps == solve(net(1.0, nothing), FixedStep(dt)).nsteps
+        odd = DewdropNetwork(m, N; input = 0.0, noise = ConstantCurrent(ones(N, 1)), tspan = (0.0, 100.0))
+        @test_throws ArgumentError solve(odd, FixedStep(dt); batch = 2)               # `noise` takes any stimulus
+        @test_throws ArgumentError solve(batch([odd, odd]), FixedStep(dt))
     end
 end
 

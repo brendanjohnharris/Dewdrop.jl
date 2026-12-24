@@ -240,6 +240,25 @@ end
     @test Aggregate(Spikes(), :sum) isa Aggregate
 end
 
+# A monitor reads the state at the indices `of`, in a batch without a bounds check.
+@testset "a monitor selects neurons of the network" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 100.0))
+    start(spec; kw...) = init(prob, FixedStep(0.1); record = (r = spec,), kw...)
+    for of in ([5], [0, 1], 3:5)
+        for spec in (Trace(:V; of), Spikes(; of), Aggregate(Trace(:V; of), :mean)), kw in ((;), (; batch = 2))
+            @test_throws "must lie in 1:4" start(spec; kw...)
+        end
+        for spec in (Welch(:V; f_min = 20.0, of), MADev(:V; lags = [1, 2], of), SpikeRate(; of), Fano(; taus = [1.0], of))
+            @test_throws "must lie in 1:4" start(spec; batch = 2)
+        end
+    end
+    for kw in ((;), (; batch = 2))
+        @test_throws "not a mask" start(Trace(:V; of = trues(4)); kw...)      # read as indices: neuron 1, four times
+        @test start(Trace(:V; of = [4, 1]); kw...).n == 0
+    end
+end
+
 # The stores are sized for the run at `init`. A step past its end is refused if one of them has no column for it.
 @testset "a step past the end needs room in the monitors" begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)

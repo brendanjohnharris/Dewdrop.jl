@@ -269,7 +269,8 @@ end
     Trace(var; of=:all, projection=nothing, every=1, bin=1)
 
 Record the per-unit values of a state variable (`:V`, `:refrac`, …), a synaptic variable
-(`:Isyn`/`:g` with `projection=i`), or an accumulator (`:gtot`/`:itot`), for the selected units.
+(`:Isyn`/`:g` with `projection=i`), or an accumulator (`:gtot`/`:itot`), for the units selected by `of`: `:all`,
+the name of a subpopulation, or a vector of indices in `1:N`.
 
 `every = k` keeps one step in `k` (a stride: no filtering, so everything above the new Nyquist
 folds into the band). `bin = k` instead averages each window of `k` steps, which is a box filter
@@ -365,6 +366,8 @@ end
 _resolve_idx(arch, ::Colon) = Colon()
 _resolve_idx(arch, of::Symbol) = of === :all ? Colon() : error("unknown selector $of (use :all or an index vector)")
 _resolve_idx(arch, of::AbstractVector{<:Integer}) = on_architecture(arch, collect(Int, of))
+_resolve_idx(arch, of::AbstractVector{Bool}) =        # read as indices, every `true` would be neuron 1
+    throw(ArgumentError("a monitor's `of` takes neuron indices, not a mask: use `findall(mask)`"))
 
 # Resolve a monitor's `of` selector, additionally honouring named-subpopulation symbols against the
 # registry (`of = :E`). `:all` and index vectors keep their meaning; a registered subpop resolves to
@@ -378,7 +381,7 @@ function _resolve_of(arch, of::Symbol, subpops)
     error("unknown subpopulation/selector :$of (available: $avail, or an index vector)")
 end
 _nsel(N, ::Colon) = N
-_nsel(N, idx) = length(idx)
+_nsel(N, idx) = (_check_indices(idx, N, "the neurons that a monitor records (`of`)"); length(idx))
 # Columns of the store. A stride keeps `cld` (the first step is always recorded); a bin keeps only
 # complete windows, so the trailing remainder is discarded, matching `coarsegrain`.
 function _ncols(nsteps, every, bin = 1)

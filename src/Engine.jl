@@ -298,6 +298,7 @@ function CommonSolve.init(
     compaction = _make_compaction(scatter, arch, N)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
+    foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
@@ -371,7 +372,10 @@ end
 # balanced asynchronous-irregular state); an explicit vector => copied verbatim.
 _init_voltage!(V, EL, ::Nothing, ::Type{T}, seed) where {T} = (fill!(V, EL); V)
 _init_voltage!(V, EL, v0::Real, ::Type{T}, seed) where {T} = (fill!(V, T(v0)); V)
-_init_voltage!(V, EL, v0::AbstractVector, ::Type{T}, seed) where {T} = (copyto!(V, v0); V)
+function _init_voltage!(V, EL, v0::AbstractVector, ::Type{T}, seed) where {T}
+    length(V) == length(v0) || throw(DimensionMismatch("v0 length $(length(v0)) ≠ N = $(length(V))"))
+    return copyto!(V, v0)
+end
 function _init_voltage!(V, EL, v0::Tuple{<:Real, <:Real}, ::Type{T}, seed) where {T}
     lo, hi = T(v0[1]), T(v0[2])
     idx = eachindex(V)

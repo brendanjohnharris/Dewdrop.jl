@@ -199,6 +199,11 @@ stim_upload(s, arch) = s
 stim_validate(s, N, nsteps, dt) = nothing
 @inline _upload_stimuli(stimuli::Tuple, arch) = map(s -> stim_upload(_check_stimulus(s), arch), stimuli)
 _validate_stimuli(stimuli::Tuple, N, nsteps, dt) = foreach(s -> stim_validate(s, N, nsteps, dt), stimuli)
+# a single run would read the first column of a matrix that holds one column per batch member
+_check_single(s) = nothing
+_check_single(c::ConstantCurrent) = size(c.input, 2) == 1 || throw(
+    ArgumentError("input is a $(size(c.input)) matrix, one column per batch member: pass `batch = $(size(c.input, 2))`")
+)
 
 # Membership is `stim_point`, not the abstract type: `WhiteNoise` and `PoissonDrive` are defined before
 # `AbstractStimulus` and take part through the trait alone, so hooks keyed on the abstract type would

@@ -155,3 +155,24 @@ end
     @test PoissonSource(DeltaSynapse(), ec; rate = 20.0, seed = 3).seed ==
         PoissonSource(DeltaSynapse(), ec; rate = 20.0, seed = UInt64(3)).seed
 end
+
+@testset "SpikeSourceArray needs one row per source" begin
+    N, next, nsteps = 6, 4, 10
+    ext = Dewdrop.SparseCSR(
+        Dewdrop.CPU(), [(i, j, 0.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N
+    )
+    start(rows; kw...) = init(
+        DewdropNetwork(
+            _lif(), N; input = 0.0, tspan = (0.0, 1.0),
+            projection = Projection(
+                SpikeSourceArray(CurrentSynapse(; τ = 5.0), ext, trues(rows, nsteps)), Dewdrop._empty_csr(Dewdrop.CPU(), N)
+            )
+        ), FixedStep(0.1); kw...
+    )
+    for kw in ((;), (; batch = 2))
+        for rows in (1, 3, 5)                              # a single row would drive all four sources
+            @test_throws "has $rows rows but `extconn` has 4 sources" start(rows; kw...)
+        end
+        @test start(next; kw...).n == 0
+    end
+end

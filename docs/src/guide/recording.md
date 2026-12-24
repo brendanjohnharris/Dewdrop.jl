@@ -51,7 +51,7 @@ indexing).
 Per-unit monitors take an `of` selector and every monitor takes an `every` stride:
 
 - `of = :all` (the default) records every unit.
-- `of = [1, 5, 9]` records an explicit index vector.
+- `of = [1, 5, 9]` records an explicit vector of indices in `1:N` (for a Boolean mask, `findall(mask)`).
 - `of = :E` records a named subpopulation; the symbol resolves against the registry built by the
   [network builder](networks.md), and an unknown name errors with the available names listed.
 - `every = k` samples once every `k` steps, so the recorded array has `cld(nsteps, k)` columns.

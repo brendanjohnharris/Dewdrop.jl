@@ -28,6 +28,8 @@ using Statistics
     # explicit vector copied verbatim
     vv = collect(range(0.0, 19.0; length = 200))
     @test init(prob, FixedStep(0.1); v0 = vv).state.state.V == vv
+    @test_throws DimensionMismatch init(prob, FixedStep(0.1); v0 = vv[1:3])          # the others would start at 0
+    @test_throws DimensionMismatch init(prob, FixedStep(0.1); v0 = [vv; 0.0])
 
     # forwards through `solve` and the run still completes
     sol = solve(prob, FixedStep(0.1); v0 = (10.0, 20.0))

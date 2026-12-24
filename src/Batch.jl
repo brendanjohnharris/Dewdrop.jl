@@ -574,7 +574,8 @@ function _batched_init(
         _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
     end
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
-    for c in (inp, (s.input for s in prob.stimuli if s isa ConstantCurrent)...)
+    extras = (_opt_stim(prob.noise)..., prob.stimuli...)
+    for c in (inp, (s.input for s in extras if s isa ConstantCurrent)...)
         c isa AbstractMatrix && size(c) != (N, B) && throw(ArgumentError("input matrix $(size(c)) ≠ (N, B) = ($N, $B)"))
         c isa AbstractVector && length(c) != N && throw(ArgumentError("input vector length $(length(c)) ≠ N = $N"))
     end
@@ -586,7 +587,7 @@ function _batched_init(
     compaction = scatter === :compacted ? BatchedCompactionScratch(arch, N, B) :
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
-    _validate_stimuli(prob.stimuli, N, nsteps, dt)             # shape-check the `stimuli =` extras vs (N, nsteps, dt)
+    _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
     foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(

@@ -53,6 +53,11 @@ All notable changes to Dewdrop.jl are documented here.
   shifted. The `tspan` of a solution is the window that its steps cover.
 - `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
   does not cover the step. It read out of bounds or dropped the sample.
+- A monitor refuses `of` indices outside `1:N`, and a Boolean mask, whose entries it read as the indices 0 and 1.
+- A `v0` vector of the wrong length is refused; a short one left the other neurons at 0.
+- A single run refuses an `N × B` input matrix, of which it used the first column, and a batched run checks the
+  size of a stimulus given as `noise`, as it does for `stimuli`.
+- A `SpikeSourceArray` needs one row per source; a single row drove every source.
 - `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
   `NetworkBuilder`, and `Unitful` quantities in a builder or spec; both threw a `MethodError`.
 - Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with
