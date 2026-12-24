@@ -297,3 +297,45 @@ end
         @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))
     end
 end
+
+# Tabulated inputs hold one value per step and are read without a bounds check.
+@testset "a step past the end needs data in the input tables" begin
+    ext = Dewdrop.SparseCSR(SARCH, [(1, 1, 1.0, 1)]; npre = 1, npost = 3)
+    inputs(L) = (
+        (; stimuli = TimedArray(ones(L))), (; stimuli = TimedArray(ones(3, L); as = :kick)),
+        (; stimuli = InhomogeneousPoisson(ones(3, L); weight = 0.1)),
+        (; projection = Projection(SpikeSourceArray(DeltaSynapse(), ext, trues(1, L)), Dewdrop._empty_csr(SARCH, 3))),
+    )
+    for L in (10, 12), input in inputs(L), kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+        integ = init(DewdropNetwork(_slif(), 3; input = 0.0, tspan = (0.0, 1.0), input...), FixedStep(0.1); kw...)
+        foreach(_ -> step!(integ), 1:L)                      # a table may be longer than the run
+        @test_throws "cannot take step $(L + 1): the run was set up for 10 steps" step!(integ)
+        @test integ.n == L
+    end
+end
+
+# The time of step `n` is `tspan[1] + n*dt`, whichever backend takes the step.
+@testset "a stimulus sees the time from the start of the run" begin
+    function input_at(stimuli, tspan; kw...)
+        prob = DewdropNetwork(_slif(), 1; input = 0.0, tspan, stimuli)
+        return vec(solve(prob, FixedStep(0.1); record = (i = Trace(:itot),), kw...).record.i.data)
+    end
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
+        clock(tspan) = input_at(FunctionalCurrent(t -> t), tspan; kw...)
+        @test clock((0.0, 10.04)) ≈ 0.1 .* (0:99)
+        @test clock((5.0, 15.0)) ≈ 5.0 .+ 0.1 .* (0:99)
+        for tspan in ((0.0, 0.3), (0.0, 10.04), (0.1, 0.7), (5.0, 15.04))
+            @test first(clock(tspan)) == tspan[1]
+        end
+        @test input_at(step_input(; amplitude = 2.0), (0.0, 0.3); kw...) == [2.0, 2.0, 2.0]      # on from the first step
+        @test input_at(pulses(; amplitude = 2.0, period = 0.3, width = 0.15), (0.0, 0.6); kw...) == [2.0, 2.0, 0.0, 2.0, 2.0, 0.0]
+
+        # 0.01f0 is a little less than 0.01, but step 50 of a run from -0.5 starts at 0
+        prob = DewdropNetwork(
+            Dewdrop.convertfloat(Float32, _slif()), 1;
+            input = 0.0f0, tspan = (-0.5f0, 0.5f0), stimuli = step_input(; amplitude = 2.0f0)
+        )
+        i = vec(solve(prob, FixedStep(0.01f0); record = (i = Trace(:itot),), kw...).record.i.data)
+        @test i == [zeros(50); fill(2, 50)]
+    end
+end

@@ -121,3 +121,11 @@ end
     end
     @test a < 4096
 end
+
+@testset "StreamingFano refuses a step past the end of its windows" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 5.0))
+    integ = init(prob, FixedStep(0.1); batch = 2, record = (f = Fano(; taus = [1.0]),))
+    foreach(_ -> step!(integ), 1:50)
+    @test_throws "cannot take step 51: the run was set up for 50 steps" step!(integ)
+end

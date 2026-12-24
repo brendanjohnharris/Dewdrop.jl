@@ -14,12 +14,13 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 
 # Per-(neuron, step) context, isbits, rebuilt inside every kernel. The only scalar-vs-batched delta is
 # `b`/`stream` (scalar: b=1, stream=0, matching the 4-arg RNG; batched: b, streams[b]). `m` is the
-# resolved per-neuron model (`:noise` needs `_tau`); `v` the membrane; `t = muladd(n,dt,t0)` the current time.
+# resolved per-neuron model (`:noise` needs `_tau`); `v` the membrane; `t = t0 + n * dt` the current time.
 @inline stim_ctx(m, v, i, b, n, t, dt, stream) = (; m, v, i, b, n, t, dt, stream)
 
-# The current step's simulation time, drift-free (`t0 = tend - nsteps*dt`, so no accumulated-float drift under
-# Float32). Generic over the integrator (scalar and batched both carry n/dt/tend/nsteps).
-@inline _step_time(integ) = muladd(integ.n, integ.dt, integ.tend - integ.nsteps * integ.dt)
+# The current step's simulation time, from the step count (so no accumulated-float drift under Float32).
+# Generic over the integrator (scalar and batched both carry n/dt/t0). No `muladd`: the product must be rounded
+# (`50 * 0.01f0 == 0.5f0`), or a run from -0.5 passes 0 one step late.
+@inline _step_time(integ) = integ.t0 + integ.n * integ.dt
 
 # Per-neuron input reader: a shared scalar, a per-neuron vector, or a per-(neuron,member) matrix (b ignored by
 # the first two). Shared by `ConstantCurrent` and the batched megakernel.
@@ -309,6 +310,7 @@ function stim_validate(ta::TimedArray, N, nsteps, dt)
         throw(ArgumentError("TimedArray is $(size(ta.data)) but N = $N (a matrix must be N × nsteps)"))
     return nothing
 end
+_step_limit(ta::TimedArray, nsteps) = size(ta.data)[end]
 export TimedArray
 
 # * InhomogeneousPoisson (:kick, per-neuron / time-varying rate)
@@ -357,6 +359,7 @@ function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
         _check_poisson_mean("InhomogeneousPoisson", maximum(d.rate; init = zero(dt)), dt)
     return nothing
 end
+_step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
 
 # * analytic input shapes (live, → FunctionalCurrent)

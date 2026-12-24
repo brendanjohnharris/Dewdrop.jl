@@ -62,6 +62,16 @@ using Test
         @test st.spike_count == ss.spike_count
     end
 
+    @testset "Turbo with an input from the first step on" begin
+        prob = DewdropNetwork(
+            LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0), 1;
+            input = 0.0, tspan = (0.0, 0.3), stimuli = step_input(; amplitude = 2.0)
+        )
+        sol = solve(prob, FixedStep(0.1); backend = Turbo(), record = (i = Trace(:itot),))
+        @test vec(sol.record.i.data) == [2.0, 2.0, 2.0]
+        @test sol.tspan == (0.0, 0.3)
+    end
+
     @testset "with-extension error paths" begin
         m = AdEx(;
             C = 200.0f0, gL = 10.0f0, EL = -70.0f0, VT = -50.0f0, ΔT = 2.0f0, Vr = -58.0f0,

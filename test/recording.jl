@@ -239,3 +239,32 @@ end
     @test Aggregate(Trace(:V), :mean) isa Aggregate          # the supported inners still construct
     @test Aggregate(Spikes(), :sum) isa Aggregate
 end
+
+# The stores are sized for the run at `init`. A step past its end is refused if one of them has no column for it.
+@testset "a step past the end needs room in the monitors" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob(tend) = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, tend))
+    function take(k; kw...)                                  # `k` steps of a run of 10
+        integ = init(prob(1.0), FixedStep(0.1); kw...)
+        foreach(_ -> step!(integ), 1:k)
+        return integ
+    end
+    for kw in ((;), (; batch = 2))
+        for spec in (Trace(:V), Spikes(), Aggregate(Spikes(), sum), Trace(:V; bin = 3), Spikes(; bin = 5))
+            full = take(10; record = (r = spec,), kw...)
+            @test_throws "cannot take step 11: the run was set up for 10 steps" step!(full)
+            @test full.n == 10
+        end
+        strided = take(12; record = (r = Trace(:V; every = 3),), kw...)        # columns for steps 1, 4, 7 and 10
+        @test_throws "cannot take step 13" step!(strided)
+
+        integ = take(12; kw...)                              # nothing is recorded: the run goes on
+        longer = solve(prob(1.2), FixedStep(0.1); kw...)
+        @test integ.state.state.V == longer.state.state.V
+        sol = solve!(integ)
+        @test sol.nsteps == 12
+        @test sol.tspan[1] == 0.0 && sol.tspan[2] ≈ 1.2
+    end
+    probe = take(10; record = (r = Probe(integ -> integ.itot; n = 4),))
+    @test_throws "cannot take step 11" step!(probe)
+end

@@ -133,6 +133,7 @@ struct BatchedSpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV,
     spikes::SP        # n_ext × nsteps shared replay pattern
 end
 Adapt.@adapt_structure BatchedSpikeSourceArrayState
+_step_limit(s::BatchedSpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 # `_make_batched_synstate(::SpikeSourceArray)` lives in PoissonSource.jl (which defines the model type, included
 # after this file); it constructs this state, exactly as the Poisson-source builder does.
 
@@ -454,6 +455,7 @@ mutable struct BatchedIntegrator{M, ST, SM, A, T, BL, C, IT, GT, SY, MO, STR, CO
     const dt::T
     n::Int
     t::T
+    const t0::T                  # start of the run and end of the last step; see DewdropIntegrator
     const tend::T
     const nsteps::Int            # fixed total step count: the loop bound (== monitor buffer width); see DewdropIntegrator
     const arch::A
@@ -587,7 +589,7 @@ function _batched_init(
     foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(
-        model, state, stimuli, dt, 0, prob.tspan[1], prob.tspan[2], nsteps, arch,
+        model, state, stimuli, dt, 0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch,
         spiked, spike_count, itot, gtot, syns, monitors, str, B, Int(sync_every), compaction, progress,
         prob.subpops,
     )
@@ -610,9 +612,10 @@ function _batched_step!(integ::BatchedIntegrator)
 end
 
 function CommonSolve.step!(integ::BatchedIntegrator)
+    integ.n < integ.nsteps || _check_extra_step(integ)
     _batched_step!(integ)
     integ.n += 1
-    integ.t += integ.dt
+    integ.t = _step_time(integ)
     _maybe_sync!(integ)
     return integ
 end
@@ -650,8 +653,7 @@ end
 function BatchedSolution(integ::BatchedIntegrator)
     return BatchedSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        # tspan from the fixed window (tend, nsteps), not the drifted Float32 `integ.t` (see DewdropSolution).
-        (integ.tend - integ.nsteps * integ.dt, integ.tend), integ.batch, map(_result, integ.monitors),
+        _covered_tspan(integ), integ.batch, map(_result, integ.monitors),
         integ.subpops,
     )
 end
@@ -746,6 +748,7 @@ function Adapt.adapt_structure(to, m::BatchedAgg{S, I, W, R}) where {S, I, W, R}
 end
 
 @inline _broom(m) = m.buf.flushed + m.buf.filled < size(m.buf.store)[end]
+_step_limit(m::Union{BatchedPerUnit, BatchedAgg}, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
 
 @inline function record!(m::BatchedPerUnit, integ)
     m.bin > 1 && return _brecord_binned!(m, integ)
@@ -898,6 +901,7 @@ end
     return nothing
 end
 @inline _finalize!(::BatchedTemporalMonitor) = nothing      # streaming reducer: nothing to flush
+_step_limit(::BatchedTemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # its window edges are tabulated for the run
 
 function _result(m::BatchedTemporalMonitor)
     r = result(m.reducer, m.k)

@@ -157,6 +157,7 @@ struct SpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV, SP} <:
     spikes::SP       # device n_ext × nsteps replay pattern
 end
 Adapt.@adapt_structure SpikeSourceArrayState
+_step_limit(s::SpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 
 function _make_synstate(arch, syn::SpikeSourceArray, conn, ::Type{T}, N, dt) where {T}
     ext = _resolve_delays(syn.extconn, dt)

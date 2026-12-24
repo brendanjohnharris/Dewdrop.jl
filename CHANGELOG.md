@@ -19,6 +19,11 @@ All notable changes to Dewdrop.jl are documented here.
 - Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
   biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
   uniform draw next to 1 could return the cap at any mean.
+- A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a
+  `step_input` from `t = 0` could miss its first step, and a window that is not a whole number of steps was
+  shifted. The `tspan` of a solution is the window that its steps cover.
+- `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
+  does not cover the step. It read out of bounds or dropped the sample.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.

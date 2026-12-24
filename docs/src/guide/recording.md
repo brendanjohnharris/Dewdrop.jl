@@ -71,7 +71,7 @@ sol = solve(prob, FixedStep(0.1);
 |---|---|
 | `state` | the final SoA state (a `Population`) |
 | `spike_count` | per-unit spike total (always recorded) |
-| `nsteps`, `dt`, `tspan` | the fixed-step window |
+| `nsteps`, `dt`, `tspan` | the fixed-step window: `tspan` runs from `t0` to `t0 + nsteps · dt` |
 | `record` | a NamedTuple of the requested monitors' results, keyed by your names |
 | `subpops` | the named-subpopulation registry |
 | `positions` | per-neuron positions, or `nothing` |

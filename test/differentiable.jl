@@ -124,6 +124,14 @@ using ForwardDiff
         @test driven(300.0, Differentiable()) > driven(200.0, Differentiable())
     end
 
+    @testset "an input from the start of the run includes the first step" begin
+        function trace(; kw...)
+            prob = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0), 2; tspan = (0.0, 0.3), kw...)
+            return solve(prob, FixedStep(0.1); backend = Differentiable(), record = (V = Trace(:V),)).record.V.data
+        end
+        @test trace(; input = 0.0, stimuli = step_input(; amplitude = 30.0)) == trace(; input = 30.0)
+    end
+
     @testset "error paths (CPU-only, no plastic projections, canonical for now)" begin
         conn = fixed_prob(Dewdrop.CPU(), 8, 8, 0.2; weight = 0.5, delay = steps(1), seed = UInt64(1))
         plastic = DewdropNetwork(

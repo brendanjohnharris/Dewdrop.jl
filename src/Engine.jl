@@ -91,7 +91,8 @@ stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 A simulation problem: `N` units of neuron `model` driven by external `input` (a scalar
 constant current, or a per-unit array) over `tspan`. An optional recurrent [`Projection`](@ref)
-adds synaptic coupling.
+adds synaptic coupling. A run starts at `tspan[1]` and takes the whole number of steps nearest to the length of
+`tspan`.
 """
 struct DewdropNetwork{M <: AbstractNeuronModel, In, A <: AbstractArchitecture, S <: Schedule, T, P <: Tuple, DR, NO, SP <: NamedTuple, PO, PG, SM <: Tuple}
     model::M
@@ -156,7 +157,8 @@ mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, MO, CO, BK, S
     const dt::T
     n::Int
     t::T
-    const tend::T
+    const t0::T                  # the start of the run, `tspan[1]`: step `n` begins at `t0 + n*dt`
+    const tend::T                # the end of the last step (see `_window_end`)
     const nsteps::Int            # fixed total step count: the loop bound (== monitor buffer width). A
     # FixedStep run iterates this integer, never an accumulated-float time
     # comparison (which drifts under a Float32 `t` and truncates the run).
@@ -179,7 +181,7 @@ end
 # `subpops`/`positions` metadata (a custom rule keeps `positions` host-resident even on a GPU run).
 Adapt.adapt_structure(to, integ::DewdropIntegrator) = DewdropIntegrator(
     adapt(to, integ.model), adapt(to, integ.state), adapt(to, integ.stimuli), integ.dt,
-    integ.n, integ.t, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
+    integ.n, integ.t, integ.t0, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
     adapt(to, integ.spike_count), adapt(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
     adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
     integ.backend, integ.subpops, integ.positions, integ.progress,
@@ -280,7 +282,7 @@ function CommonSolve.init(
     foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
-        0, prob.tspan[1], prob.tspan[2], nsteps, arch, prob.schedule, spiked, spike_count, syns,
+        0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
         gtot, itot, monitors, Int(sync_every), compaction, bk,
         prob.subpops, prob.positions, progress,
     )
@@ -528,16 +530,40 @@ end
 # is the broadcast-per-phase execution used on the CPU and for any non-canonical schedule.
 _run_step!(sched::Schedule, integ::DewdropIntegrator) = run_phases!(sched, integ)
 
+# The end of the last step: the given end, if the window is a whole number of steps up to rounding.
+function _window_end((t0, t1), nsteps, dt)
+    t = t0 + nsteps * dt
+    return abs(t - t1) ≤ nsteps * eps(dt) + 2 * eps(max(abs(t0), abs(t1))) ? t1 : t
+end
+_covered_tspan(integ) = (integ.t0, integ.n == integ.nsteps ? integ.tend : integ.t)   # stepped by hand, a run may end elsewhere
+
+# The number of steps for which `x` (a stimulus, synapse state or monitor) holds data or has room.
+_step_limit(x, nsteps) = typemax(Int)
+_check_room(x, integ) = integ.n < _step_limit(x, integ.nsteps) || throw(
+    ArgumentError(
+        "cannot take step $(integ.n + 1): the run was set up for $(integ.nsteps) steps, and an input or monitor of it " *
+            "($(nameof(typeof(x)))) covers only $(_step_limit(x, integ.nsteps)). Give the network a longer `tspan`."
+    )
+)
+@noinline function _check_extra_step(integ)
+    _foreach_tuple!(_check_room, integ.stimuli, integ)
+    _foreach_tuple!(_check_room, integ.syns, integ)
+    _foreach_tuple!(_check_room, values(integ.monitors), integ)
+    return nothing
+end
+
 """
     step!(integ::DewdropIntegrator) -> integ
 
 Advance the integrator by one fixed time step: run the schedule's phases, then update the time and
-step count. Returns `integ`.
+step count. Returns `integ`. A step past the end of the run throws if a per-step input or a monitor does not
+cover it.
 """
 function CommonSolve.step!(integ::DewdropIntegrator)
+    integ.n < integ.nsteps || _check_extra_step(integ)
     _run_step!(integ.schedule, integ)
     integ.n += 1
-    integ.t += integ.dt
+    integ.t = _step_time(integ)
     _maybe_sync!(integ)            # bound the device queue depth on long runs (no-op on CPU / B=0)
     return integ
 end
@@ -563,8 +589,8 @@ end
 """
     DewdropSolution
 
-The result of a run: final SoA `state`, per-unit `spike_count`, number of steps, `dt`, `tspan`,
-and `record`: a NamedTuple of the requested monitors' results (see [`firing_rate`](@ref),
+The result of a run: final SoA `state`, per-unit `spike_count`, number of steps, `dt`, the `tspan` that these
+steps cover, and `record`: a NamedTuple of the requested monitors' results (see [`firing_rate`](@ref),
 [`raster`](@ref), and the `record` kwarg to `solve`).
 """
 struct DewdropSolution{ST, C, T, R, SP, PO}
@@ -580,9 +606,7 @@ end
 function DewdropSolution(integ::DewdropIntegrator)
     return DewdropSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        # tspan from the fixed window (tend, nsteps), not the accumulated `integ.t`: under a Float32 `t`
-        # the running sum drifts past `tend`, so `integ.t` would report a spurious nonzero start.
-        (integ.tend - integ.nsteps * integ.dt, integ.tend), map(_result, integ.monitors), integ.subpops, integ.positions,
+        _covered_tspan(integ), map(_result, integ.monitors), integ.subpops, integ.positions,
     )
 end
 export DewdropSolution

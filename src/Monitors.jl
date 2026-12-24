@@ -121,6 +121,8 @@ end
 
 @inline _due(m, integ) = (integ.n % m.every == 0) && _room(m)
 @inline _room(m) = m.buf.flushed + m.buf.filled < size(m.buf.store, 2)
+# the remainder that a bin discards is still part of the run, hence `max`
+_step_limit(m::Union{PerUnitMonitor, AggMonitor}, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
 
 # Closing a bin: events sum (the column already holds the count), signals average (a box filter).
 # Dispatched on the source, so a count buffer never meets a division.
