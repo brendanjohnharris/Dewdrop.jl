@@ -208,9 +208,12 @@ end # testset
     @test run(mk(stimuli = (wn,))) == run(mk(noise = wn))            # same physics either route
     pd = PoissonDrive(; rate = 0.5, weight = 0.4)
     @test run(mk(stimuli = (pd,))) == run(mk(drive = pd))
+    @test run(mk(stimuli = wn)) == run(mk(stimuli = [wn])) == run(mk(noise = wn)) > 0   # alone or in any collection
+    @test run(mk(stimuli = pd)) == run(mk(drive = pd))
 
-    # a non-stimulus in the tuple says so, at construction
+    # a non-stimulus says so, at construction
     @test_throws ArgumentError mk(stimuli = (1.0,))
+    @test_throws ArgumentError mk(stimuli = m)
 end
 
 # A custom stimulus that reads the parameters of its neuron. Merged and swept models hand it their wrapper otherwise.
@@ -325,6 +328,13 @@ end
         odd = DewdropNetwork(m, N; input = 0.0, noise = ConstantCurrent(ones(N, 1)), tspan = (0.0, 100.0))
         @test_throws ArgumentError solve(odd, FixedStep(dt); batch = 2)               # `noise` takes any stimulus
         @test_throws ArgumentError solve(batch([odd, odd]), FixedStep(dt))
+    end
+
+    @testset "`drive` takes a PoissonDrive alone" begin
+        prob = DewdropNetwork(m, N; input = 0.0, drive = ConstantCurrent(1.0), tspan = (0.0, 100.0))
+        for kw in ((;), (; batch = 2))
+            @test_throws "give a ConstantCurrent through `stimuli =`" solve(prob, FixedStep(dt); kw...)
+        end
     end
 end
 

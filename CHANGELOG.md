@@ -10,6 +10,8 @@ All notable changes to Dewdrop.jl are documented here.
   `correlate_weights`, and `v0_seed`, which took unsigned integers only. Unsigned seeds give the same streams as
   before.
 - Synaptic delays may be `Unitful` times in `project!`, `drive!`, and the connectome builders.
+- `stimuli =` takes a lone `WhiteNoise` or `PoissonDrive`, without a tuple around it, and `init` accepts
+  `advise`, which has no effect there.
 - The guide defines the windows of `Fano`.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.

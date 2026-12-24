@@ -214,8 +214,8 @@ function _check_stimulus(s)
         ArgumentError(
             "$(typeof(s)) is not a stimulus: it defines no `stim_point` (one of " *
                 ":current / :conductance / :kick / :noise). Pass an AbstractStimulus (ConstantCurrent, " *
-                "FunctionalCurrent, TimedArray, InhomogeneousPoisson, SpikeSourceArray, …), a WhiteNoise, " *
-                "or a PoissonDrive."
+                "FunctionalCurrent, TimedArray, InhomogeneousPoisson, …), a WhiteNoise, or a PoissonDrive; " *
+                "a SpikeSourceArray or PoissonSource is the synapse of a Projection."
         )
     )
     return s
@@ -422,6 +422,7 @@ export ramp, step_input, sinusoid, pulses
     (ConstantCurrent(input), _opt_stim(drive)..., _opt_stim(noise)..., _stimtuple(extra)...)
 @inline _stimtuple(::Nothing) = ()
 @inline _stimtuple(s::AbstractStimulus) = (s,)
-@inline _stimtuple(t) = Tuple(t)
+@inline _stimtuple(t::Tuple) = t
+@inline _stimtuple(t) = applicable(iterate, t) ? Tuple(t) : (t,)   # a lone `WhiteNoise` or `PoissonDrive`
 
 export AbstractStimulus, stim_point

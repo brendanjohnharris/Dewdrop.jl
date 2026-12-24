@@ -236,14 +236,15 @@ end
 Build the integrator cache for `prob` under fixed-step `alg` without running it: allocate state on the
 problem's architecture, resolve the scatter mode and backend, and wire the `record = (...)` monitors.
 Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`solve`](@ref) is
-`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`.
+`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. `advise` is accepted, so
+that `init` takes every keyword of `solve`, but has no effect: the advisor runs after a `solve`.
 """
 function CommonSolve.init(
         prob::DewdropNetwork, alg::FixedStep;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
-        progress = :auto, syn_overrides = nothing, model_overrides = nothing
+        progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
     )
     # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size
     # (the L2-spill crossover, see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
@@ -354,6 +355,7 @@ end
 # time matching `dt`: passing a per-second rate with a per-millisecond `dt` overshoots 1000×.
 _check_drive(::Nothing, dt) = nothing
 _check_drive(d::PoissonDrive, dt) = _check_poisson_mean("PoissonDrive", d.rate, dt)
+_check_drive(d, dt) = throw(ArgumentError("`drive` takes a PoissonDrive; give a $(nameof(typeof(d))) through `stimuli =`"))
 function _check_poisson_mean(name, rate, dt)
     λ = rate * dt
     λ < 700 || throw(
