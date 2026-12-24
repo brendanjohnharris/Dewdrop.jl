@@ -329,6 +329,9 @@ may be a shared scalar, a per-neuron vector `rate[i]`, an `N × nsteps` matrix `
 live function `rate(t)` / `rate(i, t)`; each step every neuron draws `weight · Poisson(rate · dt)` from the
 counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). A per-neuron vector
 that is zero outside a subpopulation targets the drive to that subpopulation.
+
+`init` refuses a scalar or an array whose largest mean, `rate · dt`, is 700 or more events per step. The rates of a
+function are not checked: from a mean of about 745, each draw is the rounded mean, without fluctuations.
 """
 struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     rate::R
@@ -350,6 +353,8 @@ function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
         throw(ArgumentError("InhomogeneousPoisson rate vector length $(length(d.rate)) ≠ N = $N"))
     d.rate isa AbstractMatrix && (size(d.rate, 1) != N || size(d.rate, 2) < nsteps) &&
         throw(ArgumentError("InhomogeneousPoisson rate matrix $(size(d.rate)) must be N × ≥nsteps = $N × $nsteps"))
+    d.rate isa Union{Number, AbstractArray} &&                    # a function's rates are only known as the run goes
+        _check_poisson_mean("InhomogeneousPoisson", maximum(d.rate; init = zero(dt)), dt)
     return nothing
 end
 export InhomogeneousPoisson

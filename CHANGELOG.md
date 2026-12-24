@@ -16,6 +16,9 @@ All notable changes to Dewdrop.jl are documented here.
   Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half of those
   up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or 0.5 no
   step was added.
+- Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
+  biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
+  uniform draw next to 1 could return the cap at any mean.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
@@ -31,6 +34,8 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
+  rate, whose mean reaches 700 events per step, as it does for `drive =`.
 - A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single
   neurons), should set and count down the timer as the updated template in the guide does; a copy of the old
   countdown can still add a step, and no longer matches the engine.

@@ -1,6 +1,7 @@
 using Dewdrop
 using Test
 using Statistics
+using ForwardDiff
 
 # Counter-based RNG keyed by (step, entity): a *pure* function,
 # so draws are identical regardless of thread count or iteration order. This fixes
@@ -73,6 +74,23 @@ end
     @test abs(mean - λ) < 0.05
     var = sum(x -> (x - mean)^2, s) / N
     @test abs(var - λ) < 0.1
+
+    @testset "distribution at a mean of $λ ($T)" for T in (Float32, Float64), λ in (0.5, 2, 5, 20, 60, 100, 150, 500)
+        n = 200_000
+        s = [Dewdrop.draw_poisson(T(λ), seed, 2, i) for i in 1:n]
+        m = sum(s) / n
+        v = sum(x -> (x - m)^2, s) / (n - 1)
+        @test abs(m - λ) < 5 * sqrt(λ / n)                              # five standard errors
+        @test abs(v - λ) < 5 * sqrt((λ + 2λ^2) / n)
+        # rounding leaves the sum of the probabilities short of 1, and the largest uniform above it
+        @test λ < Dewdrop.poisson_count(T(λ), prevfloat(1.0)) < λ + 12 * sqrt(λ) + 10
+    end
+    for λ in (0.5, 60.0, 90.0, 300.0, 2000.0)       # 2000: `exp(-λ)` underflows, which leaves the mean
+        k = Dewdrop.poisson_count(λ, 0.5)
+        @test abs(k - λ) ≤ 1
+        @test Dewdrop.poisson_count(Float32(λ), 0.5) == k
+        @test Dewdrop.poisson_count(ForwardDiff.Dual(Float32(λ), 1.0f0), 0.5) == k
+    end
 
     # zero allocation in the inner loop
     Dewdrop.draw_poisson(2.0, UInt64(1), 1, 1)

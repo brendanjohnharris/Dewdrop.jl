@@ -104,6 +104,20 @@ const SARCH = Dewdrop.CPU()
             solve(pf, FixedStep(dt); backend = Fused()).spike_count
     end
 
+    @testset "a Poisson mean of 700 events per step is refused (batch = $batch)" for batch in (nothing, 2)
+        start(s) = init(DewdropNetwork(_slif(), 3; input = 0.0, tspan = (0.0, 1.0), stimuli = (s,)), FixedStep(0.1); batch)
+        for stimulus in (
+                r -> PoissonDrive(; rate = r, weight = 0.1),
+                r -> InhomogeneousPoisson(r; weight = 0.1),
+                r -> InhomogeneousPoisson([0.0, 0.0, r]; weight = 0.1),
+                r -> InhomogeneousPoisson([zeros(3, 9) fill(r, 3)]; weight = 0.1),
+            )
+            @test_throws ArgumentError start(stimulus(7000.0))
+            @test start(stimulus(6999.0)).nsteps == 10
+        end
+        @test start(InhomogeneousPoisson(Any[1, 2.0, 3.0f0]; weight = 0.1)).nsteps == 10
+    end
+
     @testset "SpikeSourceArray: replay, deterministic, generic synapse, batched" begin
         N = 4; dt = 0.1; tspan = (0.0, 200.0); nsteps = 2000
         extconn = Dewdrop.SparseCSR(SARCH, [(1, 1, 25.0, 1)]; npre = 1, npost = N)   # 1 source → neuron 1

@@ -67,16 +67,25 @@ end
 
 Number of events of a Poisson(λ) variate, by inverse-CDF inversion of a single uniform
 `u ∈ [0, 1)`. One uniform per sample (no rejection loop over multiple draws), so it is pure
-and GPU-kernel-safe. A guard caps the search for pathological inputs.
+and GPU-kernel-safe. The search ends when the sum of the probabilities stops growing, so a `u` above the final
+sum gives the count reached. From `λ ≈ 745`, where `exp(-λ)` underflows, the count is `λ` itself, rounded.
 """
-@inline function poisson_count(λ::Real, u::Real)
+@inline poisson_count(λ::Real, u::Real) = _poisson_search(1.0 * λ, u)      # Float64, also inside a dual number
+# Above 80 `exp(-λ)` approaches the smallest normal Float32 (λ ≈ 87). Below, Float32 sums are within 2e-6 (total
+# variation) of the distribution, at a third of the cost of Float64 on a consumer GPU.
+@inline poisson_count(λ::Float32, u::Real) = λ < 80 ? _poisson_search(λ, u) : _poisson_search(Float64(λ), u)
+@inline function _poisson_search(λ, u)
     p = exp(-λ)            # P(0)
+    # underflow (λ ≳ 745) leaves nothing to sum: the mean, by a conversion that cannot throw in a kernel
+    iszero(p) && return λ isa Base.IEEEFloat ? unsafe_trunc(Int, λ + 0.5) : round(Int, λ)
     cdf = p
     k = 0
-    while u > cdf && k < 1000
+    while u > cdf
         k += 1
         p *= λ / k          # P(k) = P(k-1)·λ/k
-        cdf += p
+        next = cdf + p
+        next > cdf || break    # rounding leaves the sum short of 1, so `u` can lie above it
+        cdf = next
     end
     return k
 end

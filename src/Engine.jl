@@ -66,8 +66,9 @@ end
 
 External Poisson drive: each step every neuron receives `n ~ Poisson(rate·dt)` independent
 external spikes, each an instantaneous voltage kick of `weight`. `rate` is the total external
-rate per neuron (per unit time). Drawn reproducibly from the counter-based RNG keyed by
-`(seed, step, neuron)`, so the drive is identical across runs, threads and devices.
+rate per neuron (per unit time); `init` refuses a mean of 700 or more spikes per step, `rate·dt`.
+Drawn reproducibly from the counter-based RNG keyed by `(seed, step, neuron)`, so the drive is
+identical across runs, threads and devices.
 """
 struct PoissonDrive{T}
     rate::T
@@ -83,6 +84,7 @@ export PoissonDrive
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
 @inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(d.rate * x.dt, d.seed, x.n, x.i, x.stream)
+stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """
     DewdropNetwork(model, N; input, tspan, arch=CPU(), schedule=default_schedule(), projection=nothing)
@@ -324,17 +326,18 @@ function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projectio
     return src_bytes > _l2_cache_bytes(arch) ÷ 2 ? :compacted : :edge
 end
 
-# Guard the Poisson drive against the sampler's underflow cliff: `poisson_count` inverts the
-# CDF from `exp(-λ)`, which underflows to 0 for λ ≳ 745 and then silently returns the iteration
-# cap every step. λ = rate·dt is the mean events per step, so `rate` must be in events per unit
+# Guard the Poisson stimuli against the sampler's underflow cliff: `poisson_count` inverts the
+# CDF from `exp(-λ)`, which underflows to 0 for λ ≳ 745 and then returns the mean without its
+# fluctuations. λ = rate·dt is the mean events per step, so `rate` must be in events per unit
 # time matching `dt`: passing a per-second rate with a per-millisecond `dt` overshoots 1000×.
 _check_drive(::Nothing, dt) = nothing
-function _check_drive(d::PoissonDrive, dt)
-    λ = d.rate * dt
+_check_drive(d::PoissonDrive, dt) = _check_poisson_mean("PoissonDrive", d.rate, dt)
+function _check_poisson_mean(name, rate, dt)
+    λ = rate * dt
     λ < 700 || throw(
         ArgumentError(
-            "PoissonDrive mean events/step λ = rate*dt = $λ is too large (≥ 700): the Poisson " *
-                "sampler underflows and saturates. `rate` is in events per unit time matching `dt` " *
+            "$name mean events/step λ = rate*dt = $λ is too large (≥ 700): the Poisson " *
+                "sampler underflows. `rate` is in events per unit time matching `dt` " *
                 "(here dt = $dt); did you pass a per-second rate with a per-millisecond dt (1000× too big)?"
         )
     )

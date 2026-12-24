@@ -114,12 +114,19 @@ using CUDA
             @test Array(g.state.state.w) ≈ c.state.state.w            # adaptation column matches (exp ULP)
         end
 
-        @testset "refractory period in Float32" begin
+        @testset "refractory period and Poisson counts in Float32" begin
             lif(tref) = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref)
             for (tref, k) in ((0.5f0, 5), (2.5f0, 25), (9.5f0, 95))       # fires on its first free step, `k` clamped ones after a spike
                 net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 3 * (tref + 0.1f0)), arch = Dewdrop.GPU())
                 fired = solve(net, FixedStep(0.1f0); record = (spikes = Spikes(),)).record.spikes.data
                 @test diff(findall(vec(fired))) == [k + 1, k + 1]
+            end
+
+            for λ in (2.0f0, 60.0f0, 150.0f0, 500.0f0)
+                cpu = [Dewdrop.draw_poisson(λ, UInt64(7), 5, i) for i in 1:10_000]
+                gpu = Array(Dewdrop.draw_poisson.(λ, UInt64(7), 5, CuArray(1:10_000)))
+                @test maximum(abs, gpu - cpu) ≤ 1                         # the last bit of `exp` may differ
+                @test abs(mean(gpu) - λ) < 5 * sqrt(λ / 10_000)
             end
         end
 
