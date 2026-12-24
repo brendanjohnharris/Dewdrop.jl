@@ -1,6 +1,7 @@
 using Dewdrop
 using Test
 using Random
+using Statistics
 
 # StreamingFano is the on-device (batched) Fano-factor reducer (TemporalReducers.jl). Its window-boundary
 # schedule is precomputed once per (τ, step) and folded per neuron/member; this checks it against the
@@ -48,6 +49,58 @@ end
     fin = isfinite.(ref)
     @test Float64.(got[fin]) ≈ ref[fin] rtol = 1.0e-4       # Float32 reducer vs Float64 reference
     @test count(fin) > 0.5 * length(ref)                  # sanity: most entries are real Fano factors
+end
+
+# An edge that falls on a step is decided by the last digit, so the reference lays the windows out in rational
+# arithmetic: window j holds the recorded steps k with jτ ≤ k·dt < (j+1)τ. `w = τ/dt` is the width in steps.
+function fano_exact(spikes::AbstractVector{Bool}, w::Rational)
+    edges = [ceil(Int, j * w) for j in 0:fld(length(spikes) - 1, w)]     # the trailing window never closes
+    counts = [sum(@view spikes[(edges[j] + 1):edges[j + 1]]) for j in 1:(length(edges) - 1)]
+    n, s = length(counts), sum(counts)
+    return (n * sum(abs2, counts) - s^2) / ((n - 1) * s)                # var / mean, exact but for the division
+end
+
+@testset "Fano windows hold the steps that start in them" begin
+    ks = [1, 2, 3, 5, 7, 25, 100, 333]                    # multiples of dt, in steps
+    transient = 37
+    for T in (Float32, Float64), D in (Float32, Float64), dt in (1 // 20, 1 // 10, 1 // 8, 1 // 5)
+        m = LIF(; τ = T(20), EL = T(0), Vθ = T(1), Vr = T(0), R = T(1), tref = T(0))
+        prob = DewdropNetwork(
+            m, 2; input = T(0), tspan = (T(0), T(4000 * dt)),
+            drive = PoissonDrive(; rate = T(0.35 / dt), weight = T(2), seed = 1)      # a spike on 3 steps in 10
+        )
+        spaced = collect(logrange(Float64(3 * dt), Float64(300 * dt); length = 200))
+        widths = [ks .// 1; ks .// 1; rationalize.(BigInt, spaced; tol = 0) ./ dt]
+        taus = [Float64.(ks .* dt); ks .* D(dt); spaced]  # 333 * 0.1 is not 33.3
+        rec = (s = Spikes(), f = Fano(; taus, transient))
+        r = solve(prob, FixedStep(D(dt)); batch = 2, record = rec).record
+        ref = [fano_exact(r.s.data[i, b, (transient + 1):end], w) for i in 1:2, b in 1:2, w in widths]
+        @test maximum(abs, r.f.data ./ ref .- 1) < 8 * eps(T)
+    end
+end
+
+@testset "Fano refuses a window shorter than a step" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 50.0))
+    for τ in (0.05, 0.0, -1.0, NaN)
+        @test_throws ArgumentError init(prob, FixedStep(0.1); batch = 1, record = (f = Fano(; taus = [1.0, τ]),))
+    end
+end
+
+# Neither result has a time axis, so a stride could only drop spikes.
+@testset "SpikeRate and Fano refuse a stride" begin
+    @test_throws ArgumentError SpikeRate(every = 5)
+    @test_throws ArgumentError Fano(taus = [1.0], every = 5)
+end
+
+@testset "MADev keeps the order of its lags" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob = DewdropNetwork(m, 2; input = [0.3, 0.5], tspan = (0.0, 50.0))
+    lags = [20, 1, 5, 1]
+    r = solve(prob, FixedStep(0.1); batch = 2, record = (V = Trace(:V), d = MADev(:V; lags))).record
+    V = r.V.data
+    ref = [mean(abs, V[i, b, (k + 1):end] .- V[i, b, 1:(end - k)]) for i in 1:2, b in 1:2, k in lags]
+    @test r.d.data ≈ ref
 end
 
 # StreamingWelch accumulates raw moments (Σr, Σr²) so the global mean can be removed analytically in one

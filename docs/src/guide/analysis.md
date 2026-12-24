@@ -101,9 +101,10 @@ reading `sol.positions`.
 
 The reducers ([`MADev`](@ref), [`Welch`](@ref), [`SpikeRate`](@ref), [`Fano`](@ref)) are temporal
 statistics computed *during* the run. Each consumes one sample per recorded step and accumulates a
-reduced result on-device; the only memory that scales with run length is a fixed ring/segment buffer
-(`O(maxlag)` or `O(nfft)`), never `O(nsteps)`. They are the on-device analogues of the corresponding
-`TimeseriesTools` estimators, and run on CPU or GPU through the same code.
+reduced result on-device in a fixed ring or segment buffer (`O(maxlag)` or `O(nfft)`). The samples are never
+stored; only [`Fano`](@ref) keeps a table that grows with the run, of the steps at which its windows close (at most
+one integer per step and timescale, and one more per step, for all neurons together). They are the on-device
+analogues of the corresponding `TimeseriesTools` estimators, and run on CPU or GPU through the same code.
 
 Use them when the trace itself is too large to store (a long run over many (neuron, member) cells)
 and you only want the temporal statistic. They are available on the batched solve path (see
@@ -112,7 +113,7 @@ members, with a trailing axis for the per-lag / per-frequency / per-timescale pa
 
 | reducer | computes | result |
 |---|---|---|
-| [`MADev`](@ref) | `p=1` mean-absolute-displacement of `var` at integer step `lags` | `(n_out, B, nlags)` |
+| [`MADev`](@ref) | `p=1` mean-absolute-displacement of `var` at integer step `lags`, in the order given | `(n_out, B, nlags)` |
 | [`Welch`](@ref) | Hann-windowed, 50%-overlap Welch power spectrum of `var` (mean removed), minimum frequency `f_min` | `(n_out, B, nfreq)` |
 | [`SpikeRate`](@ref) | per-(neuron, member) mean firing rate (total spikes / observation time) | `(n_out, B)` |
 | [`Fano`](@ref) | per-(neuron, member) Fano factor curve (variance/mean of spike counts in width-`τ` windows) at `taus` | `(n_out, B, ntau)` |
@@ -126,10 +127,15 @@ record = (
 )
 ```
 
-Common keywords: `of` restricts to a subpopulation; `transient` skips the first N recorded steps;
-`every` records every Nth step (so the effective rate is `fs = 1/(every·dt)`, which sets `Welch`'s
-`nfft = ceil(fs/f_min)`). `MADev` lags are in recorded-step counts; `Fano` `taus` are in the same
-time units as `dt`.
+Common keywords: `of` restricts to a subpopulation; `transient` skips the first N steps of the run.
+`MADev` and `Welch` also take `every`, which records every Nth step (so the effective rate is
+`fs = 1/(every·dt)`, which sets `Welch`'s `nfft`: `ceil(fs/f_min)`, rounded up to an even number).
+`SpikeRate` and `Fano` refuse `every > 1`, since a stride drops spikes. `MADev` lags are in recorded-step counts.
+
+`Fano` `taus` are in the same time units as `dt`, and each must be at least `dt`. Window `j = 0, 1, …`
+of width `τ` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
+that is a multiple of `dt` gives windows of `τ/dt` steps. A window counts once a step after its end is recorded,
+so the last one is left out even if the run ends where it does.
 
 The two groups answer different questions. Reach for the host observables when you have the trace and
 want a spatial or population summary after the fact; reach for the reducers when storing the trace is

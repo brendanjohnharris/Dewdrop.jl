@@ -6,6 +6,7 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- The guide defines the windows of `Fano`.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.
@@ -19,6 +20,15 @@ All notable changes to Dewdrop.jl are documented here.
 - Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
   biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
   uniform draw next to 1 could return the cap at any mean.
+- The windows of `Fano` hold the steps that start in `[jτ, (j+1)τ)`, laid out from `taus` and `dt` as given, and
+  the variance is normalized by the number of windows that closed. Rounding moved or skipped window edges in both
+  float types: over 1000 steps of 0.1, a neuron that spikes on every step had a Fano factor of 0.026 (`Float64`)
+  or -0.046 (`Float32`) in windows of 0.2 instead of 0, and a `τ` written as `333 * 0.1` could give a value 33
+  times too large. A `τ` shorter than `dt` is refused.
+- `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
+  fifth of the firing rate.
+- `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
+  unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
   far above their starting values gave currents of the wrong size and sign, or an `InexactError`.
 - A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a

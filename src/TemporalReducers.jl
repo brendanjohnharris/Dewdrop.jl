@@ -1,8 +1,8 @@
 # * Streaming temporal reducers (M-stream).
 # Consume one (n_out × B) sample per step and accumulate a reduced temporal statistic on-device, so a
 # long per-(neuron, member) trace is never materialised: not on the host, not on the device. This is
-# the streaming analogue of running a windowed/lag estimator over a fully recorded trace; the only memory
-# that scales with the run is a fixed ring/segment buffer (O(max lag) or O(nfft)), not O(nsteps). The
+# the streaming analogue of running a windowed/lag estimator over a fully recorded trace; it needs a fixed
+# ring/segment buffer (O(max lag) or O(nfft)), and only `Fano` a table of its window edges for the run. The
 # `update!`/`result` pair is backend-generic (KernelAbstractions + AbstractFFTs), so the same code runs on
 # CPU and GPU; only the small reduced result is brought to the host.
 
@@ -17,7 +17,7 @@ using LinearAlgebra: mul!
 struct StreamingMADev{RB, AC, LV}
     ring::RB     # (n_out, B, Lring), Lring = maxlag + 1: the last Lring samples, ring-indexed by step
     acc::AC      # (n_out, B, nlags): running Σ |x(s) − x(s−k)|
-    lags::LV     # device vector of sorted positive Int lags
+    lags::LV     # device vector of positive Int lags, in the order given (the order of the result)
     Lring::Int
 end
 Adapt.@adapt_structure StreamingMADev
@@ -25,7 +25,6 @@ Adapt.@adapt_structure StreamingMADev
 function StreamingMADev(arch, ::Type{T}, n_out::Integer, B::Integer, lags) where {T}
     lagv = collect(Int, lags)
     all(>(0), lagv) || throw(ArgumentError("madev lags must be positive integers (got $lagv)"))
-    issorted(lagv) || sort!(lagv)
     Lring = maximum(lagv) + 1
     ring = fill!(allocate(arch, T, Int(n_out), Int(B), Lring), zero(T))
     acc = fill!(allocate(arch, T, Int(n_out), Int(B), length(lagv)), zero(T))
@@ -219,42 +218,45 @@ result(m::StreamingRate, nseen::Integer) = Array(m.count) ./ (nseen * m.dt)   # 
 # sample's time crosses into a new window for τ (`floor(t/τ)` increments, ≤ 1 crossing/step since τ ≥ dt), the
 # just-completed window's count `cum − cum_last` folds into Σcount / Σcount², and `cum_last ← cum`. Only
 # complete windows are counted (the trailing partial is dropped), and `result` forms `(nb·Σc² − (Σc)²)/((nb−1)·Σc)`
-# with `nb = floor(t_max/τ)`. (Origin 0 vs TimeseriesTools' per-neuron min-spike origin → agrees up to bin
+# with `nb` the number of windows folded. (Origin 0 vs TimeseriesTools' per-neuron min-spike origin → agrees up to bin
 # alignment, not bit-identical.)
-struct StreamingFano{CU, AC, TV, KV, T}
+struct StreamingFano{CU, AC, KV}
     cum::CU      # (n_out, B): cumulative Σ spike(t) up to (not incl.) the current step
     cum_last::AC # (n_out, B, ntau): cum at each τ's last window boundary
     sumc::AC     # (n_out, B, ntau): Σ window counts
     sumc2::AC    # (n_out, B, ntau): Σ window counts²
-    taus::TV     # device vector of timescales (same time units as dt); used only by `result`
     close_k::KV  # device Int32 vector: the closing-τ indices for every recorded step, concatenated
     close_off::Vector{Int}  # host offsets (nrec+1): step s closes `close_k[close_off[s]+1 : close_off[s+1]]`
-    dt::T
 end
 # Device arrays follow the run architecture; `close_off` stays a host Vector (it sizes each step's launch).
 Adapt.adapt_structure(to, m::StreamingFano) = StreamingFano(
     adapt(to, m.cum), adapt(to, m.cum_last), adapt(to, m.sumc), adapt(to, m.sumc2),
-    adapt(to, m.taus), adapt(to, m.close_k), m.close_off, m.dt,
+    adapt(to, m.close_k), m.close_off,
 )
 
-# `nrec` upper-bounds the number of recorded samples (the `update!` step index `s ∈ 1:nrec`). The window-close
-# test `floor(t/τ) > floor((t−dt)/τ)` depends only on `(τ, s)`, not on the neuron or member, so we precompute,
-# per step, exactly which timescales close a window (in the same Float32 arithmetic the kernel used). Each step
-# then folds only its few closing τ's instead of launching a thread per (i,b,τ) that re-derives the identical
-# test and mostly exits. Byte-identical result; the per-(i,b) redundancy and the idle threads are removed.
+# `nrec` upper-bounds the number of recorded samples (the `update!` step index `s ∈ 1:nrec`). Whether a window
+# closes depends only on `(τ, s)`, not on the neuron or member, so we precompute, per step, exactly which
+# timescales close a window. Each step then folds only its few closing τ's instead of launching a thread per
+# (i,b,τ) that re-derives the identical test and mostly exits. An edge that falls on a step is decided by the
+# last digit, so the windows are laid out in Float64, from `taus` and `dt` as given, whatever the state type `T`.
 function StreamingFano(arch, ::Type{T}, n_out::Integer, B::Integer, taus, dt::Real, nrec::Integer) where {T}
-    tv = collect(T, taus)
-    all(>(0), tv) || throw(ArgumentError("Fano timescales must be positive"))
-    ntau = length(tv)
-    dtT = T(dt)
+    step = dt isa Union{Float16, Float32} ? Float64(rationalize(dt)) : Float64(dt)   # `0.1f0` stands for 0.1
+    widths = map(taus) do τ                                  # in steps
+        w = Float64(τ) / step
+        isapprox(w, round(w); rtol = 2 * eps(Float32)) ? round(w) : w   # `taus` may have been Float32
+    end
+    all(≥(1), widths) || throw(
+        ArgumentError("Fano timescales must be at least dt = $step (got $(taus[.!(widths .≥ 1)]))")
+    )
+    ntau = length(widths)
+    nclosed = zeros(Int, ntau)
     close_k = Int32[]
-    close_off = Vector{Int}(undef, Int(nrec) + 1)
-    close_off[1] = 0
-    @inbounds for s in 1:Int(nrec)
-        if s >= 2                                            # s = 1 completes no window
-            t = T(s - 1) * dtT
-            for k in 1:ntau
-                (floor(t / tv[k]) > floor((t - dtT) / tv[k])) && push!(close_k, Int32(k))
+    close_off = zeros(Int, Int(nrec) + 1)
+    @inbounds for s in 1:Int(nrec)                           # step s starts at (s - 1)·dt
+        for k in 1:ntau
+            if s - 1 ≥ (nclosed[k] + 1) * widths[k] * (1 - 1.0e-12)   # tolerance: the product is rounded
+                push!(close_k, Int32(k))
+                nclosed[k] += 1
             end
         end
         close_off[s + 1] = length(close_k)
@@ -262,7 +264,7 @@ function StreamingFano(arch, ::Type{T}, n_out::Integer, B::Integer, taus, dt::Re
     z3() = fill!(allocate(arch, T, Int(n_out), Int(B), ntau), zero(T))
     return StreamingFano(
         fill!(allocate(arch, T, Int(n_out), Int(B)), zero(T)), z3(), z3(), z3(),
-        on_architecture(arch, tv), on_architecture(arch, close_k), close_off, dtT
+        on_architecture(arch, close_k), close_off
     )
 end
 
@@ -298,14 +300,14 @@ function update!(m::StreamingFano, xt::AbstractMatrix, s::Integer)
 end
 
 function result(m::StreamingFano, nseen::Integer)
-    taus = Array(m.taus); dt = m.dt
     sumc = Array(m.sumc); sumc2 = Array(m.sumc2)
     n_out, B, ntau = size(sumc)
-    tmax = (nseen - 1) * dt
+    nbs = zeros(Int, ntau)                                    # complete windows, counted as they were folded
+    foreach(k -> nbs[k] += 1, @view Array(m.close_k)[1:m.close_off[min(nseen + 1, end)]])
     out = Array{eltype(sumc)}(undef, n_out, B, ntau)
     nan = eltype(out)(NaN)
     @inbounds for k in 1:ntau
-        nb = floor(Int, tmax / taus[k])                       # number of complete windows
+        nb = nbs[k]
         for b in 1:B, i in 1:n_out
             sc = sumc[i, b, k]; sc2 = sumc2[i, b, k]
             out[i, b, k] = (nb < 2 || sc == 0) ? nan : (nb * sc2 - sc^2) / ((nb - 1) * sc)
@@ -316,13 +318,14 @@ end
 
 # User-facing temporal-monitor specs (materialised into batched monitors; batched solve path only)
 # These hook the per-step recording loop and fold each sample into a streaming reducer, so the long trace is
-# never stored. Parameters are in recorded-sample units (lags, transient = step counts; the caller converts
-# physical time → steps), except `Welch.f_min`, a frequency resolved against the recorded rate fs = 1/(every·dt).
+# never stored. `lags` count recorded samples and `transient` steps of the run (the caller converts physical
+# time); `Welch.f_min` is a frequency resolved against the recorded rate fs = 1/(every·dt).
 """
     MADev(var; of=:all, lags, transient=0, every=1)
 
 Stream the p=1 mean-absolute-displacement of `var` (`:itot`, `:V`, …) at integer step `lags`, skipping the
-first `transient` recorded steps. On-device analogue of `TimeseriesTools.madev`; result is `(n_out, B, nlags)`.
+first `transient` steps of the run. On-device analogue of `TimeseriesTools.madev`; result is `(n_out, B, nlags)`,
+with the lags in the order given.
 """
 struct MADev
     var::Symbol
@@ -339,7 +342,7 @@ MADev(var::Symbol; of = :all, lags, transient::Integer = 0, every::Integer = 1) 
 
 Stream the Hann-windowed, 50%-overlap Welch power spectrum of `var` (mean removed), with minimum resolved
 frequency `f_min` (window `nfft = ceil(fs/f_min)`, `fs = 1/(every·dt)`), skipping the first `transient`
-recorded steps. On-device analogue of `TimeseriesTools.spectrum(x .- mean(x), f_min)`; result is `(n_out, B, nfreq)`.
+steps of the run. On-device analogue of `TimeseriesTools.spectrum(x .- mean(x), f_min)`; result is `(n_out, B, nfreq)`.
 """
 struct Welch
     var::Symbol
@@ -351,25 +354,35 @@ end
 Welch(var::Symbol; of = :all, f_min, transient::Integer = 0, every::Integer = 1) =
     Welch(var, of, Float64(f_min), Int(transient), Int(every))
 
+const _NO_STRIDE = "Omit `every`: the result has no time axis, so a stride saves no memory."
+
 """
-    SpikeRate(; of=:all, transient=0, every=1)
+    SpikeRate(; of=:all, transient=0)
 
 Stream the per-(neuron, member) mean firing rate (total spikes / observation time) of the selected units,
-skipping the first `transient` recorded steps. Result is `(n_out, B)`.
+skipping the first `transient` steps of the run. Result is `(n_out, B)`. `every > 1` is refused: a stride drops
+spikes.
 """
 struct SpikeRate
     of::Any
     transient::Int
     every::Int
 end
-SpikeRate(; of = :all, transient::Integer = 0, every::Integer = 1) = SpikeRate(of, Int(transient), Int(every))
+function SpikeRate(; of = :all, transient::Integer = 0, every::Integer = 1)
+    _check_reduction(Int(every), 1, true, "SpikeRate", _NO_STRIDE)
+    return SpikeRate(of, Int(transient), Int(every))
+end
 
 """
-    Fano(; of=:all, taus, transient=0, every=1)
+    Fano(; of=:all, taus, transient=0)
 
 Stream the per-(neuron, member) Fano factor curve (variance/mean of spike counts in width-`τ` windows) at
-timescales `taus` (same time units as `dt`), skipping the first `transient` recorded steps. On-device analogue
-of `TimeseriesTools.fano_factor(spikes, taus)` (fixed grid aligned to the recording start). Result is `(n_out, B, ntau)`.
+timescales `taus` (same time units as `dt`, each at least `dt`), skipping the first `transient` steps of the run.
+On-device analogue of `TimeseriesTools.fano_factor(spikes, taus)` (fixed grid aligned to the recording start).
+Result is `(n_out, B, ntau)`. `every > 1` is refused: a stride drops spikes.
+
+Window `j = 0, 1, …` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
+that is a multiple of `dt` gives windows of `τ/dt` steps. A window counts once a later step is recorded.
 """
 struct Fano
     of::Any
@@ -377,8 +390,10 @@ struct Fano
     transient::Int
     every::Int
 end
-Fano(; of = :all, taus, transient::Integer = 0, every::Integer = 1) =
-    Fano(of, collect(Float64, taus), Int(transient), Int(every))
+function Fano(; of = :all, taus, transient::Integer = 0, every::Integer = 1)
+    _check_reduction(Int(every), 1, true, "Fano", _NO_STRIDE)
+    return Fano(of, collect(Float64, taus), Int(transient), Int(every))
+end
 
 export MADev, Welch, SpikeRate, Fano
 

@@ -230,7 +230,10 @@ end
 # `bin =` reduces them as `Aggregate` does. They are alternatives, never combined. Striding an event
 # record is refused outright: it thins spikes rather than coarse-graining them, and binning costs the
 # same while keeping `sum(record) == sum(spike_count)`.
-function _check_reduction(every::Int, bin::Int, isevent::Bool, what::AbstractString)
+function _check_reduction(
+        every::Int, bin::Int, isevent::Bool, what::AbstractString,
+        advice = "Use `bin = $every` instead: same memory, every spike counted."
+    )
     (every ≥ 1 && bin ≥ 1) || throw(ArgumentError("$what: `every` and `bin` must be ≥ 1"))
     (every > 1 && bin > 1) && throw(
         ArgumentError(
@@ -240,8 +243,7 @@ function _check_reduction(every::Int, bin::Int, isevent::Bool, what::AbstractStr
     (isevent && every > 1) && throw(
         ArgumentError(
             "$what: `every = $every` would stride a spike record, keeping the spike bit at one step in " *
-                "$every and discarding roughly $(round(100 * (1 - 1 / every); digits = 1))% of the spikes. " *
-                "Use `bin = $every` instead: same memory, every spike counted."
+                "$every and discarding roughly $(round(100 * (1 - 1 / every); digits = 1))% of the spikes. $advice"
         )
     )
     return nothing

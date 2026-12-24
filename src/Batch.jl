@@ -578,7 +578,7 @@ function _batched_init(
         c isa AbstractVector && length(c) != N && throw(ArgumentError("input vector length $(length(c)) ≠ N = $N"))
     end
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
-    monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, dt, prob.subpops)
+    monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, alg.dt, prob.subpops)
     # fail at init, not mid-solve: the compacted scatter has no plastic variant (STD deposits w·x)
     scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
         throw(ArgumentError("scatter = :compacted is not supported with plasticity (STD); use scatter = :edge (the default)"))
@@ -815,8 +815,8 @@ end
 end
 
 # spec → batched monitor (mirrors scalar `_materialize`, reusing _srcof/_resolve_idx/_nsel/_ncols). `dt`
-# (the solve step, ms) is threaded so time-aware monitors (Welch) can resolve a sampling rate; the
-# per-unit/aggregate monitors ignore it.
+# (the solve step as given, ms) is threaded so time-aware monitors can resolve a sampling rate (Welch) and
+# window edges (Fano, which `T(dt)` would misplace); the per-unit/aggregate monitors ignore it.
 function _bmaterialize(spec::Trace, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)   # :itot/:gtot are materialised per (neuron, member) in the batched kernel
     buf = BatchedWindow(arch, T, (_nsel(N, idx), Int(B)), _ncols(nsteps, spec.every, spec.bin))
@@ -847,8 +847,9 @@ _result(m::BatchedPerUnit) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin
 _result(m::BatchedAgg) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
 
 # Batched streaming temporal monitors (MADev / Welch). Fold each step's selected (n_out, B) slice into a
-# streaming reducer (TemporalReducers.jl): no window/store, so memory is O(maxlag)/O(nfft), not O(nsteps).
-# Skip the first `start` recorded steps (transient), then record every `every`-th step, indexing recorded
+# streaming reducer (TemporalReducers.jl): no window/store, so memory is O(maxlag)/O(nfft), not O(nsteps), but
+# for the table of window edges of `Fano`.
+# Skip the first `start` steps of the run (transient), then record every `every`-th step, indexing recorded
 # samples 1, 2, …. `update!`/`result` run host-orchestrated (kernel launch / batched rfft + broadcasts), so
 # the monitor is never passed into a kernel; its reducer arrays are already arch-resident (adapt is identity).
 _srcof_var(var::Symbol) = var in (:gtot, :itot) ? AccumSrc{var}() : StateSrc{var}()
@@ -857,7 +858,7 @@ mutable struct BatchedTemporalMonitor{R, S, I}
     reducer::R
     src::S
     idx::I
-    start::Int       # transient: ignore steps with integ.n ≤ start
+    start::Int       # transient: ignore steps with integ.n < start
     every::Int
     k::Int           # recorded-sample counter (1-based index handed to the reducer)
     kind::Symbol     # :madev | :welch
@@ -876,7 +877,7 @@ function _bmaterialize(spec::MADev, arch, ::Type{T}, N, B, nsteps, dt, subpops) 
 end
 function _bmaterialize(spec::Welch, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)
-    fs = 1 / (float(dt) * spec.every)        # recorded sampling rate
+    fs = 1 / (T(dt) * spec.every)            # recorded sampling rate
     red = StreamingWelch(arch, T, _nsel(N, idx), Int(B), fs, spec.f_min)
     return BatchedTemporalMonitor(red, _srcof_var(spec.var), idx, spec.transient, spec.every, 0, :welch)
 end
@@ -894,7 +895,7 @@ end
 
 @inline function record!(m::BatchedTemporalMonitor, integ)
     # `integ.n` is 0-based here (incremented after `_record_all!`), matching the Trace monitor's `_bdue`:
-    # record n = start, start+every, … (`start` = transient samples skipped; start = 0 records every sample).
+    # record n = start, start+every, … (`start` = transient steps skipped; start = 0 skips none).
     (integ.n >= m.start && (integ.n - m.start) % m.every == 0) || return nothing
     m.k += 1
     update!(m.reducer, _bselect(_read(m.src, integ), m.idx), m.k)
