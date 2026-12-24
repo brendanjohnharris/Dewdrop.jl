@@ -213,6 +213,29 @@ end # testset
     @test_throws ArgumentError mk(stimuli = (1.0,))
 end
 
+# A custom stimulus that reads the parameters of its neuron. Merged and swept models hand it their wrapper otherwise.
+struct LeakPull{P} <: Dewdrop.AbstractStimulus end
+Dewdrop.stim_point(::Type{LeakPull{P}}) where {P} = Val(P)
+Dewdrop.stim_current(::LeakPull, x) = 0.5 * (x.m.EL - x.v)
+Dewdrop.stim_kick(::LeakPull, x) = 0.01 * (x.m.EL - x.v)
+Dewdrop.stim_conductance(::LeakPull, x) = (0.5, 0.5 * x.m.EL)
+
+@testset "a :$P stimulus sees the model of its own neuron" for P in (:current, :kick, :conductance)
+    N = 5; EL = collect(range(-68.0, -60.0; length = N)); alg = FixedStep(0.1)
+    model(; τ = 20.0, EL = -65.0) = LIF(; τ, EL, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
+    mk(m) = DewdropNetwork(m, N; input = 40.0, tspan = (0.0, 100.0), stimuli = LeakPull{P}())
+    run(m; kw...) = solve(mk(m), alg; v0 = -65.0, record = (; V = Trace(:V)), progress = false, kw...)
+    V = run(Heterogeneous(model(); EL)).record.V.data
+    @test all(i -> V[i, :] == run(model(; EL = EL[i])).record.V.data[i, :], 1:N)
+    τs = [10.0, 20.0]
+    own = [run(model(; τ)).spike_count for τ in τs]
+    @test own[1] != own[2]
+    for mode in (:fused, :multirun, :block)
+        bs = solve(batch([mk(model(; τ)) for τ in τs]), alg; mode, v0 = -65.0, progress = false)
+        @test bs[1] == own[1] && bs[2] == own[2]
+    end
+end
+
 @testset "TimedArray `as` is validated" begin
     d = fill(30.0, 2001)
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)

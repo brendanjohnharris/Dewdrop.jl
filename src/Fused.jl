@@ -96,7 +96,10 @@ end
         r = refrac[i]
         z = zero(r)
         gtot = zero(eltype(V))
-        x0 = stim_ctx(m, v0, i, 1, n, t, dt, 0)                      # :current/:kick/:conductance ctx (b=1, stream=0)
+        # the per-neuron model: `_resolve(m, i) = m` for a scalar model (bit-identical), the i-th override values
+        # for a Heterogeneous one.
+        m_i = _resolve(m, i)
+        x0 = stim_ctx(m_i, v0, i, 1, n, t, dt, 0)                    # :current/:kick/:conductance ctx (b=1, stream=0)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))           # itot base: first :current assigns
         # synaptic deliver + accumulate + decay, all against the frozen `v0`; jumps land below
         vj, gtot, itot = _syn_contribute(syns, i, n, v0, false, gtot, itot)
@@ -110,14 +113,11 @@ end
         _store_accum!(itotarr, i, itot)
         _store_accum!(gtotarr, i, gtot)
         v = (v0 + vj) + _stim_kick(stimuli, x0)                       # :jump synapses, then :kick stimuli → v
-        # resolve the per-neuron model: `_resolve(m, i) = m` for a scalar model (bit-identical),
-        # the i-th override values for a Heterogeneous one.
-        m_i = _resolve(m, i)
         # subthreshold (V, aux) advance + SDE noise (refractory clamps V to reset, no noise). For a
         # V-only model `aux` is `nothing`, which reduces to a plain `membrane_step`.
         w0 = _aux_read(aux, i)
         v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
-        # :noise under the refractory gate; ctx carries the resolved model (for `_tau`) and the advanced v
+        # :noise under the refractory gate; ctx carries the advanced v
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
         r = _refrac_tick(r, dt)
         # threshold (respecting refractory), then reset + arm refractory + spike-triggered adaptation

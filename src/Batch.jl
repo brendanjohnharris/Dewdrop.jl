@@ -280,7 +280,8 @@ end
         z = zero(r)
         gtot = zero(eltype(V))
         str = streams[b]                            # this column's counter-RNG stream (batch axis)
-        x0 = stim_ctx(m, v0, i, b, n, t, dt, str)   # :current/:kick/:conductance ctx for cell (i,b)
+        m_i = _resolve(m, i, b)                     # per-(neuron, member) model; `= m` for a scalar model
+        x0 = stim_ctx(m_i, v0, i, b, n, t, dt, str) # :current/:kick/:conductance ctx for cell (i,b)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))          # itot base: first :current assigns
         vj, gtot, itot = _bsyn_contribute(syns, i, b, n, v0, false, gtot, itot)   # accumulate against frozen v0
         Δg, Δi = _stim_gtot(stimuli, x0)            # prescribed :conductance g(t); a strong-zero identity when absent
@@ -289,7 +290,6 @@ end
         _store_accum!(itotarr, i, b, itot)   # materialised only when a monitor reads them back
         _store_accum!(gtotarr, i, b, gtot)   # (`_accum_sinks`, Fused.jl); register-only otherwise
         v = (v0 + vj) + _stim_kick(stimuli, x0)      # :jump synapses, then :kick stimuli → v
-        m_i = _resolve(m, i, b)              # per-(neuron, member) model; `= m` for a scalar model
         # subthreshold (V, aux) advance + per-column SDE noise (refractory clamps V, no noise);
         # `aux` is `nothing` for a V-only model, which then reduces to a plain `membrane_step`.
         w0 = _aux_read(aux, i, b)

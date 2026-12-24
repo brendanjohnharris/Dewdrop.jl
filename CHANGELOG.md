@@ -58,6 +58,8 @@ All notable changes to Dewdrop.jl are documented here.
 - A single run refuses an `N × B` input matrix, of which it used the first column, and a batched run checks the
   size of a stimulus given as `noise`, as it does for `stimuli`.
 - A `SpikeSourceArray` needs one row per source; a single row drove every source.
+- A custom stimulus sees the model of its own neuron as `x.m` in a `Heterogeneous` network and in a batch with a
+  parameter sweep, where it saw the wrapper.
 - `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
   `NetworkBuilder`, and `Unitful` quantities in a builder or spec; both threw a `MethodError`.
 - Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with
