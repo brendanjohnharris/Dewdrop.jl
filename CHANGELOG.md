@@ -68,10 +68,14 @@ All notable changes to Dewdrop.jl are documented here.
 - `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
   added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
 - `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.
+- `Adapt.adapt` of an integrator with a `PoissonSource` or `SpikeSourceArray` keeps the drive connected to its
+  synapse.
 - `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
   `NetworkBuilder`, and `Unitful` quantities in a builder or spec; both threw a `MethodError`.
 - Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with
   integers failed at `init` with an `InexactError`.
+- The arrays of a `Heterogeneous` or `MultiModel` given to `DewdropNetwork` move to `arch`; on a GPU the kernel
+  failed to compile.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.

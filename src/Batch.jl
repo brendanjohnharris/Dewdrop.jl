@@ -103,7 +103,12 @@ struct BatchedPoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, ID
     p_spike::T
     seed::UInt64
 end
-Adapt.@adapt_structure BatchedPoissonSourceState
+function Adapt.adapt_structure(to, s::BatchedPoissonSourceState)   # `buf` as in `PoissonSourceState`
+    inner = adapt(to, s.inner)
+    return BatchedPoissonSourceState(
+        inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.srcidx), s.p_spike, s.seed
+    )
+end
 
 # Once per step: which virtual sources fire (counter RNG keyed by (seed, step, source); the same draw in
 # every column), then scatter their events through `extconn` into the wrapped synapse's (N,B,L) ring.
@@ -132,7 +137,12 @@ struct BatchedSpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV,
     spiked::MV        # (n_ext, B) firing-mask scratch, filled from `spikes` each step
     spikes::SP        # n_ext × nsteps shared replay pattern
 end
-Adapt.@adapt_structure BatchedSpikeSourceArrayState
+function Adapt.adapt_structure(to, s::BatchedSpikeSourceArrayState)
+    inner = adapt(to, s.inner)
+    return BatchedSpikeSourceArrayState(
+        inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.spikes)
+    )
+end
 _step_limit(s::BatchedSpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 # `_make_batched_synstate(::SpikeSourceArray)` lives in PoissonSource.jl (which defines the model type, included
 # after this file); it constructs this state, exactly as the Poisson-source builder does.

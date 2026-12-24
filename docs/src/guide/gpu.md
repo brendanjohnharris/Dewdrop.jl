@@ -28,7 +28,8 @@ using CUDA          # loads the GPU extension (array_type(GPU()) -> CuArray)
 ## Swap between CPU and GPU
 
 Build the connectome on the target architecture (the connectome is stored where it is built), set
-`arch = GPU()` on the network, and solve exactly as on the CPU:
+`arch = GPU()` on the network, and solve exactly as on the CPU. The arrays of the model, the input, and the
+stimuli move to the device with the network:
 
 ```julia
 N = 10_000

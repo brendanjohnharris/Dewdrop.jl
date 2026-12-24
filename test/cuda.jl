@@ -106,6 +106,17 @@ using CUDA
             @test maximum(abs, solve(net, FixedStep(0.1); record = rec, batch = 2).record.V.data[:, 2, :] .- exact) < 1.0e-9
         end
 
+        @testset "a model with per-neuron arrays moves to the device" begin
+            hm = Heterogeneous(m; Vθ = collect(range(15.0, 25.0; length = 64)))
+            for model in (hm, Dewdrop.MultiModel([m, hm], [32, 32]))
+                net(arch) = DewdropNetwork(model, 64; input = 30.0, tspan = (0.0, 100.0), arch = arch)
+                g = solve(net(Dewdrop.GPU()), FixedStep(0.1))
+                c = solve(net(Dewdrop.CPU()), FixedStep(0.1))
+                @test all(>(0), c.spike_count)
+                @test Array(g.spike_count) == c.spike_count
+            end
+        end
+
         @testset "a connectome has to fit the network" begin
             conn(n) = fixed_prob(Dewdrop.GPU(), n, n, 0.2; weight = 1.0, delay = steps(1), seed = UInt64(1))
             start(n; kw...) = init(

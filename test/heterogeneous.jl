@@ -75,3 +75,17 @@ end
     @test @allocated(Dewdrop._resolve(hm, 1)) == 0
     @test Dewdrop._resolve(hm, 3) isa typeof(m)            # resolves to the base (scalar) model type
 end
+
+# A stand-in for a device: arrays placed on it are `JLArray`s.
+struct JLDevice <: Dewdrop.AbstractArchitecture end
+Dewdrop.array_type(::JLDevice) = JLArray
+
+@testset "the arrays of a model move to the architecture of the network" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+    hm = Heterogeneous(m; Vθ = [15.0, 20.0, 25.0, 30.0])
+    on(arch, model) = DewdropNetwork(model, 4; input = 40.0, tspan = (0.0, 100.0), arch)
+    @test on(JLDevice(), hm).model.params.Vθ isa JLArray
+    @test on(JLDevice(), MultiModel([m, hm], [2, 2])).model.models[2].params.Vθ isa JLArray
+    @test on(JLDevice(), m).model === m
+    @test on(Dewdrop.CPU(), hm).model.params.Vθ === hm.params.Vθ       # nothing to move, nothing copied
+end

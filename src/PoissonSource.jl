@@ -68,7 +68,11 @@ struct PoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, T} <: Abs
     p_spike::T
     seed::UInt64
 end
-Adapt.@adapt_structure PoissonSourceState
+# `buf` is taken from the adapted `inner`: adapted by itself it would be a copy that nothing delivers from
+function Adapt.adapt_structure(to, s::PoissonSourceState)
+    inner = adapt(to, s.inner)
+    return PoissonSourceState(inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), s.p_spike, s.seed)
+end
 
 function _make_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, dt) where {T}
     ext = _resolve_delays(syn.extconn, dt)                    # ms → steps at the solve dt
@@ -162,7 +166,10 @@ struct SpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV, SP} <:
     spiked::MV       # per-source firing-mask scratch (length n_ext), filled from `spikes` each step
     spikes::SP       # device n_ext × nsteps replay pattern
 end
-Adapt.@adapt_structure SpikeSourceArrayState
+function Adapt.adapt_structure(to, s::SpikeSourceArrayState)   # `buf` as in `PoissonSourceState`
+    inner = adapt(to, s.inner)
+    return SpikeSourceArrayState(inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.spikes))
+end
 _step_limit(s::SpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 
 function _make_synstate(arch, syn::SpikeSourceArray, conn, ::Type{T}, N, dt) where {T}
