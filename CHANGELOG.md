@@ -35,7 +35,7 @@ All notable changes to Dewdrop.jl are documented here.
   the variance is normalized by the number of windows that closed. Rounding moved or skipped window edges in both
   float types: over 1000 steps of 0.1, a neuron that spikes on every step had a Fano factor of 0.026 (`Float64`)
   or -0.046 (`Float32`) in windows of 0.2 instead of 0, and a `τ` written as `333 * 0.1` could give a value 33
-  times too large. A `τ` shorter than `dt` is refused.
+  times too large. A window that ends with the run counts; it was left out. A `τ` shorter than `dt` is refused.
 - `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
   fifth of the firing rate.
 - `raster` and the spike statistics refuse a `name` that belongs to another kind of record; `mua(sol; name = :V)`

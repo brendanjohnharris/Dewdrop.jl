@@ -134,8 +134,7 @@ Common keywords: `of` restricts to a subpopulation; `transient` skips the first 
 
 `Fano` `taus` are in the same time units as `dt`, and each must be at least `dt`. Window `j = 0, 1, …`
 of width `τ` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
-that is a multiple of `dt` gives windows of `τ/dt` steps. A window counts once a step after its end is recorded,
-so the last one is left out even if the run ends where it does.
+that is a multiple of `dt` gives windows of `τ/dt` steps. Every window that the run completes counts.
 
 The two groups answer different questions. Reach for the host observables when you have the trace and
 want a spatial or population summary after the fact; reach for the reducers when storing the trace is

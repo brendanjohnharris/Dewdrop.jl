@@ -8,12 +8,12 @@ using Statistics
 # textbook Fano factor over non-overlapping width-τ windows. Integer step-widths make the binning exact, so
 # the only difference is Float32 vs Float64 rounding in the final ratio.
 
-# Textbook Fano over nb = ⌊(nseen−1)/k⌋ windows of k steps: window m = spikes in steps (m−1)k+1 … mk.
+# Textbook Fano over nb = ⌊nseen/k⌋ windows of k steps: window m = spikes in steps (m−1)k+1 … mk.
 function fano_reference(spikes::AbstractArray{<:Real, 3}, kwidths::Vector{Int}, nseen::Int)
     n, B, _ = size(spikes)
     out = fill(NaN, n, B, length(kwidths))
     for (t, k) in enumerate(kwidths)
-        nb = fld(nseen - 1, k)
+        nb = fld(nseen, k)
         for b in 1:B, i in 1:n
             sc = 0.0; sc2 = 0.0
             for m in 1:nb
@@ -54,7 +54,7 @@ end
 # An edge that falls on a step is decided by the last digit, so the reference lays the windows out in rational
 # arithmetic: window j holds the recorded steps k with jτ ≤ k·dt < (j+1)τ. `w = τ/dt` is the width in steps.
 function fano_exact(spikes::AbstractVector{Bool}, w::Rational)
-    edges = [ceil(Int, j * w) for j in 0:fld(length(spikes) - 1, w)]     # the trailing window never closes
+    edges = [ceil(Int, j * w) for j in 0:fld(length(spikes), w)]         # every complete window
     counts = [sum(@view spikes[(edges[j] + 1):edges[j + 1]]) for j in 1:(length(edges) - 1)]
     n, s = length(counts), sum(counts)
     return (n * sum(abs2, counts) - s^2) / ((n - 1) * s)                # var / mean, exact but for the division

@@ -226,7 +226,7 @@ struct StreamingFano{CU, AC, KV}
     sumc::AC     # (n_out, B, ntau): Σ window counts
     sumc2::AC    # (n_out, B, ntau): Σ window counts²
     close_k::KV  # device Int32 vector: the closing-τ indices for every recorded step, concatenated
-    close_off::Vector{Int}  # host offsets (nrec+1): step s closes `close_k[close_off[s]+1 : close_off[s+1]]`
+    close_off::Vector{Int}  # host offsets (nrec+2): step s closes `close_k[close_off[s]+1 : close_off[s+1]]`
 end
 # Device arrays follow the run architecture; `close_off` stays a host Vector (it sizes each step's launch).
 Adapt.adapt_structure(to, m::StreamingFano) = StreamingFano(
@@ -251,8 +251,8 @@ function StreamingFano(arch, ::Type{T}, n_out::Integer, B::Integer, taus, dt::Re
     ntau = length(widths)
     nclosed = zeros(Int, ntau)
     close_k = Int32[]
-    close_off = zeros(Int, Int(nrec) + 1)
-    @inbounds for s in 1:Int(nrec)                           # step s starts at (s - 1)·dt
+    close_off = zeros(Int, Int(nrec) + 2)
+    @inbounds for s in 1:(Int(nrec) + 1)                     # step s starts at (s - 1)·dt; the last closes the run
         for k in 1:ntau
             if s - 1 ≥ (nclosed[k] + 1) * widths[k] * (1 - 1.0e-12)   # tolerance: the product is rounded
                 push!(close_k, Int32(k))
@@ -303,7 +303,15 @@ function result(m::StreamingFano, nseen::Integer)
     sumc = Array(m.sumc); sumc2 = Array(m.sumc2)
     n_out, B, ntau = size(sumc)
     nbs = zeros(Int, ntau)                                    # complete windows, counted as they were folded
-    foreach(k -> nbs[k] += 1, @view Array(m.close_k)[1:m.close_off[min(nseen + 1, end)]])
+    close_k = Array(m.close_k)
+    foreach(k -> nbs[k] += 1, @view close_k[1:m.close_off[min(nseen + 1, end)]])
+    if nseen + 2 ≤ length(m.close_off)                        # windows that end with the run: no later step folds them
+        cum = Array(m.cum); cum_last = Array(m.cum_last)
+        for k in @view close_k[(m.close_off[nseen + 1] + 1):m.close_off[nseen + 2]]
+            c = cum .- @view cum_last[:, :, k]
+            sumc[:, :, k] .+= c; sumc2[:, :, k] .+= c .* c; nbs[k] += 1
+        end
+    end
     out = Array{eltype(sumc)}(undef, n_out, B, ntau)
     nan = eltype(out)(NaN)
     @inbounds for k in 1:ntau
