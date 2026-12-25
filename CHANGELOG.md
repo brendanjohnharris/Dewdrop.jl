@@ -6,12 +6,112 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `solve` of a `batch(…)` takes `streams` in every mode; `streams = zeros(Int, B)` gives all members the same
+  draws.
+- Any integer is accepted as a seed in `project!`, the connectome builders, `random_positions`,
+  `correlate_weights`, and `v0_seed`, which took unsigned integers only. Unsigned seeds give the same streams as
+  before.
+- Synaptic delays may be `Unitful` times in `project!`, `drive!`, and the connectome builders.
+- `stimuli =` takes a lone `WhiteNoise` or `PoissonDrive`, without a tuple around it, and `init` accepts
+  `advise`, which has no effect there.
+- The guide states how synaptic variables are held during a step, and how the response differs from Brian2 and
+  from the exact solution. It describes `bin`, defines the windows of `Fano`, and says when `Serial` and `Fused`
+  agree to the last bit: at any number of threads, except where one neuron receives several voltage jumps,
+  noises, or conductance stimuli in a step, or where the stimuli have another float type than the network.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.
 
 ### Fixed
 
+- The refractory period after a spike is `tref`, rounded up to whole steps (in `Float32`, up to 5000 steps).
+  Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half of those
+  up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or 0.5 no
+  step was added.
+- Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
+  biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
+  uniform draw next to 1 could return the cap at any mean.
+- The windows of `Fano` hold the steps that start in `[jτ, (j+1)τ)`, laid out from `taus` and `dt` as given, and
+  the variance is normalized by the number of windows that closed. Rounding moved or skipped window edges in both
+  float types: over 1000 steps of 0.1, a neuron that spikes on every step had a Fano factor of 0.026 (`Float64`)
+  or -0.046 (`Float32`) in windows of 0.2 instead of 0, and a `τ` written as `333 * 0.1` could give a value 33
+  times too large. A window that ends with the run counts; it was left out. A `τ` shorter than `dt` is refused.
+- `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
+  fifth of the firing rate.
+- `raster` and the spike statistics refuse a `name` that belongs to another kind of record; `mua(sol; name = :V)`
+  returned a sum of voltages.
+- `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
+  unsorted `lags` were in the wrong place.
+- The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
+  far above their starting values gave currents of the wrong size and sign, or an `InexactError`.
+- `init` refuses a connectome that does not fit the network: a projection needs `N × N`, the `extconn` of a
+  `PoissonSource` or `SpikeSourceArray` needs `N` targets, and every index must lie inside these sizes. The
+  scatter read and wrote out of bounds, which crashed Julia or gave a wrong result.
+- `init` refuses a `PoissonSource` or `SpikeSourceArray` in a projection whose connectome has edges, and one that
+  wraps another source. The spikes of the network also went through that connectome, with wrong delays, and the
+  inner source did not run.
+- `project!` with a prebuilt `connectivity` is refused at `build` unless every edge runs from the source to the
+  target population, and likewise for a connectome that an `adjust` hook rewired. Wiring for other populations
+  ran without an error.
+- `adjust` in `project!` works on a copy of a prebuilt `connectivity`. It changed the connectome passed in, so a
+  hook that rescales weights did so again each time a frozen spec was solved or a network was built.
+- A connectome whose delays mix milliseconds and `steps(n)` is refused; the unit of the first edge was applied
+  to all.
+- A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a
+  `step_input` from `t = 0` could miss its first step, and a window that is not a whole number of steps was
+  shifted. The `tspan` of a solution is the window that its steps cover.
+- `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
+  does not cover the step. It read out of bounds or dropped the sample.
+- A monitor refuses `of` indices outside `1:N`, and a Boolean mask, whose entries it read as the indices 0 and 1.
+- A `v0` vector of the wrong length is refused; a short one left the other neurons at 0.
+- A single run refuses an `N × B` input matrix, of which it used the first column, and a batched run checks the
+  size of a stimulus given as `noise`, as it does for `stimuli`.
+- A `SpikeSourceArray` needs one row per source; a single row drove every source.
+- A custom stimulus sees the model of its own neuron as `x.m` in a `Heterogeneous` network and in a batch with a
+  parameter sweep, where it saw the wrapper.
+- `Timeseries(sol, name)` takes a `Probe` record, as its docstring says.
+- In a block batch, a function stimulus sees the neuron index within the member, and a per-neuron `TimedArray`
+  and a `v0` vector of member length apply to every member. Members may mix delays in ms and in `steps`. These
+  gave wrong spikes or an error.
+- `tspan` applies to batch members that are built networks; it was ignored. Members with different time windows
+  are refused.
+- A forced batch mode refuses members that it cannot hold. `:shared` and `:fused` used the subpopulations and
+  projections of member 1 for all members, and `:multirun` its projections; `:multirun` now runs each member
+  with its own.
+- `solve` of a `batch(…)` refuses an `input` or `model_overrides` keyword that would replace the values of its
+  members; the sweep was lost without a message.
+- `model_overrides` and `syn_overrides` with an unknown name, a missing projection, or arrays of the wrong size
+  are refused, as are `Heterogeneous` arrays of the wrong length in a batched run. An unknown model field or a
+  missing projection was ignored, and a short array of a model field was read past its end.
+- A sweep in which the rise and decay times of a dual-exponential synapse become equal is refused, naming the
+  member; it gave `NaN`.
+- A run with `batch = B` refuses a schedule other than the default, which it ignored; `mode = :multirun` of a
+  `batch(…)` runs one.
+- `mode = :auto` runs members with `STDP` as a block batch; it chose a mode that refuses them.
+- A threaded `:multirun` runs each member on its default backend, as the member's own solve does, so plain and
+  `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
+  adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
+- A builder accepts several populations with `Heterogeneous` models, and a block batch accepts `Heterogeneous`
+  and `MultiModel` members.
+- `batch(net; param = values)` sweeps `input` together with model parameters, and networks with a
+  `Heterogeneous` or `MultiModel` model; `batch(spec; key = values)` sweeps the keywords of a deferred spec. For
+  a frozen builder the error names the generator form, `batch(f, base; n)`.
+- `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
+  added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
+- `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.
+- `Adapt.adapt` of an integrator with a `PoissonSource` or `SpikeSourceArray` keeps the drive connected to its
+  synapse.
+- `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
+  `NetworkBuilder`, and `Unitful` quantities in a builder or spec; both threw a `MethodError`.
+- Integer parameters of neurons, synapses, plasticity rules, and stimuli become floats; `LIF(; τ = 20, …)` with
+  integers failed at `init` with an `InexactError`.
+- The arrays of a `Heterogeneous` or `MultiModel` given to `DewdropNetwork` move to `arch`; on a GPU the kernel
+  failed to compile.
+- `@resistance` and `@timeconstant` in `@neuron` take any expression of the parameters, such as `1 / g`; one that
+  uses `V` or `I` is refused when the macro expands. Only a parameter name worked before.
+- A model without a field `EL` runs. It starts at its reset voltage unless `v0` or a method of
+  `Dewdrop._resting` says otherwise.
+- The worked example in the neuron macro guide spikes, and its `QuadIF` model is simulated.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
   `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
@@ -27,6 +127,24 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- Each `drive!` without a `seed` that follows another gets its own wiring and spikes, from its position among the
+  drives. They all shared one default seed, so drives with the same parameters had the same wiring and fired on
+  the same steps. The first drive, and drives with a given `seed`, are unchanged.
+- The result of a member of a `batch(…)` no longer depends on the mode. With a `PoissonDrive`, `WhiteNoise`,
+  `InhomogeneousPoisson`, or a `(lo, hi)` `v0`, member `b` draws from the random stream `b - 1`, as with
+  `batch = B`, so member 1 equals its own solve. Members 2 and later get other draws than before in `:multirun`,
+  which gave all members the same ones, and in `:block`.
+- Members with one neuron-model type share one kernel launch in a block batch; 64 members run in 0.9 s instead of
+  9.7 s on an RTX 3070.
+- `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
+  rate, whose mean reaches 700 events per step, as it does for `drive =`.
+- `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
+  can hold, at least `2^29` times the larger of `Aplus` and `Aminus`.
+- `Float32` parameters of `AdEx`, `STD`, `STDP`, and the input shapes stay `Float32` beside integers and defaults,
+  and those of `@neuron` models beside integers; they became `Float64`.
+- A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single
+  neurons), should set and count down the timer as the updated template in the guide does; a copy of the old
+  countdown can still add a step, and no longer matches the engine.
 - Dependabot also proposes updates to the `[compat]` entries.
 
 ## [0.1.0] - 2026-09-23

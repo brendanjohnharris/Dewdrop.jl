@@ -17,6 +17,9 @@ plain number understood to already be in these units:
 | resistance | GΩ |
 | rate | kHz |
 
+The one exception is the rate of a [`PoissonSource`](@ref), and so of the synapse form of [`drive!`](@ref), which
+is in Hz.
+
 The system is *coherent*: the units combine with no stray numerical factors, so the dynamics
 equations are written exactly as the maths. With `R` in GΩ and `I` in pA,
 
@@ -29,7 +32,8 @@ step is `τ dV/dt = -(V - EL) + R·I` with no `1e-3` or `1e9` anywhere.
 
 ## Writing a model in plain floats
 
-The canonical system is the default. Pass numbers and they pass through untouched:
+The canonical system is the default. Pass numbers and they pass through untouched, except that integer
+parameters become floats:
 
 ```julia
 using Dewdrop
@@ -75,8 +79,10 @@ dimension to decide. A `Quantity` in mV, pA, or nS is accepted; anything else is
 
 ```julia
 # COBA conductance weight, given in nS; CUBA would use pA, a delta synapse mV
-conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 0.0, seed = 0x1)
+conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 1500u"μs", seed = 0x1)
 ```
+
+A synaptic delay converts to ms (here 1.5), in [`project!`](@ref) and [`drive!`](@ref) as well.
 
 Mixing styles is fine: a unitful `τ` and a plain-float `R` in the same constructor both end up as
 canonical floats.
@@ -95,7 +101,8 @@ net32 = convertfloat(Float32, build(...))
 It recurses through structs, `Tuple`s, `NamedTuple`s, and arrays, converting every
 `AbstractFloat` leaf to `T`. Integers, booleans, symbols, strings, ranges, and functions (distance
 kernels, weight adjusters) pass through unchanged. So a single call switches a neuron or synapse
-model, a builder from [building networks](networks.md), or a deferred network spec to `Float32`:
+model, or a builder from [building networks](networks.md), frozen or not, to `Float32` (of a
+[`defer`](@ref)red spec, only the captured arguments):
 
 ```julia
 lif64 = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)

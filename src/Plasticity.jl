@@ -41,8 +41,12 @@ end
 """
     STDP(; Aplus, Aminus, τplus, τminus, wmin=-Inf, wmax=Inf)
 
-Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-Δt/τplus)`, a
-pre-after-post pairing depresses by `Aminus·exp(-Δt/τminus)`; weights are clamped to `[wmin, wmax]`.
+Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-|Δt|/τplus)`, a
+pre-after-post pairing depresses by `Aminus·exp(-|Δt|/τminus)`; weights are clamped to `[wmin, wmax]`.
+
+The delay ring of the projection has a fixed range. `init` therefore narrows wider bounds, such as the infinite
+defaults, to the largest weight that the ring can hold on all synapses of a neuron at once: at least `2^29` (5e8)
+times the larger of `Aplus` and `Aminus`, and `2^19` (5e5) times the largest weight at the start.
 
 Pairings are timed at the two somata: `Δt = t_post - t_pre`, with the transmission `delay` playing no
 part. A synapse physically sits between the somata, so the interval it sees is
@@ -64,8 +68,8 @@ struct STDP{T} <: AbstractPlasticityRule
     wmin::T
     wmax::T
 end
-function STDP(; Aplus, Aminus, τplus, τminus, wmin = -Inf, wmax = Inf)
-    return STDP(promote(Aplus, Aminus, to_time(τplus), to_time(τminus), float(wmin), float(wmax))...)
+function STDP(; Aplus, Aminus, τplus, τminus, wmin = -1 // 0, wmax = 1 // 0)   # infinite bounds that take the type of the others
+    return STDP(_promote_float(Aplus, Aminus, to_time(τplus), to_time(τminus), wmin, wmax)...)
 end
 export STDP
 
@@ -92,13 +96,28 @@ _plastic_wrappable(s::AbstractSynapseModel) = !is_source_synapse(s)
 _check_plastic_wrappable(syn) = _plastic_wrappable(syn) ||
     throw(ArgumentError("plasticity is not supported on an external drive model ($(nameof(typeof(syn)))); attach it to a network projection"))
 
+# The delay ring keeps its scale for the whole run, so it is sized for the weights the rule allows. Bounds that are
+# infinite, or so wide that they would cost the resolution, count as 2^20 times a weight at the start or a single
+# update, and are then narrowed to what the ring holds if every synapse of a neuron has that weight.
+function _fit_ring(rule, post, w, N)
+    eltype(w) <: Base.IEEEFloat || return rule, _FP_DEFAULT_SCALE        # a value ring has no limit
+    bound = max(abs(rule.wmin), abs(rule.wmax))
+    least = max(abs(rule.Aplus), abs(rule.Aminus), maximum(abs, w; init = zero(eltype(w))) / 2^10)   # keeps the limit above all of `w`
+    scale = fixedpoint_scale(post, w, N; reach = x -> max(x, min(bound, 2.0^20 * max(x, least))))
+    indegree = zeros(Int, N)
+    foreach(p -> indegree[p] += 1, Array(post))
+    top = typemax(FPCount) / (2 * scale * maximum(indegree))
+    return _setparams(rule, (; wmin = max(rule.wmin, -top), wmax = min(rule.wmax, top))), scale
+end
+
 # build the runtime state (called from `init`, dispatched on the projection's plasticity)
 _make_synstate(arch, syn, conn, ::Nothing, ::Type{T}, N, dt) where {T} = _make_synstate(arch, syn, conn, T, N, dt)
 function _make_synstate(arch, syn, conn, rule::AbstractPlasticityRule, ::Type{T}, N, dt) where {T}
     _check_plastic_wrappable(syn)
     _check_recurrent_full("STDP", conn, N)
-    base = _make_synstate(arch, syn, conn, T, N, dt)
     w = clamp.(conn.weight, T(rule.wmin), T(rule.wmax))    # mutable working copy on the architecture, in bounds
+    rule, scale = _fit_ring(rule, conn.post, w, N)
+    base = _make_synstate(arch, syn, conn, T, N, dt; scale)
     xpre = fill!(allocate(arch, T, npre(conn)), zero(T))
     xpost = fill!(allocate(arch, T, npost(conn)), zero(T))
     return PlasticState(base, w, xpre, xpost, rule, T(trace_decay_pre(rule, dt)), T(trace_decay_post(rule, dt)))
@@ -233,7 +252,7 @@ struct STD{T} <: AbstractPlasticityRule
     U::T
     τD::T
 end
-STD(; U = 0.2, τD = 400.0) = STD(promote(float(U), to_time(τD))...)
+STD(; U = 1 // 5, τD = 400) = STD(_promote_float(U, to_time(τD))...)   # defaults that take the type of the other
 export STD
 
 const STDState = PlasticState{<:AbstractSynapseState, <:Any, <:Any, <:Any, <:STD}

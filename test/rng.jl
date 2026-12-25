@@ -1,6 +1,7 @@
 using Dewdrop
 using Test
 using Statistics
+using ForwardDiff
 
 # Counter-based RNG keyed by (step, entity): a *pure* function,
 # so draws are identical regardless of thread count or iteration order. This fixes
@@ -74,6 +75,23 @@ end
     var = sum(x -> (x - mean)^2, s) / N
     @test abs(var - λ) < 0.1
 
+    @testset "distribution at a mean of $λ ($T)" for T in (Float32, Float64), λ in (0.5, 2, 5, 20, 60, 100, 150, 500)
+        n = 200_000
+        s = [Dewdrop.draw_poisson(T(λ), seed, 2, i) for i in 1:n]
+        m = sum(s) / n
+        v = sum(x -> (x - m)^2, s) / (n - 1)
+        @test abs(m - λ) < 5 * sqrt(λ / n)                              # five standard errors
+        @test abs(v - λ) < 5 * sqrt((λ + 2λ^2) / n)
+        # rounding leaves the sum of the probabilities short of 1, and the largest uniform above it
+        @test λ < Dewdrop.poisson_count(T(λ), prevfloat(1.0)) < λ + 12 * sqrt(λ) + 10
+    end
+    for λ in (0.5, 60.0, 90.0, 300.0, 2000.0)       # 2000: `exp(-λ)` underflows, which leaves the mean
+        k = Dewdrop.poisson_count(λ, 0.5)
+        @test abs(k - λ) ≤ 1
+        @test Dewdrop.poisson_count(Float32(λ), 0.5) == k
+        @test Dewdrop.poisson_count(ForwardDiff.Dual(Float32(λ), 1.0f0), 0.5) == k
+    end
+
     # zero allocation in the inner loop
     Dewdrop.draw_poisson(2.0, UInt64(1), 1, 1)
     @test @allocated(Dewdrop.draw_poisson(2.0, UInt64(1), 2, 3)) == 0
@@ -126,4 +144,42 @@ end
     @test abs(cor(vec(u), abs.(vec(z)))) < 0.05
     # the shared-word signature of the collision: |z| == sqrt(-2log u) * |cos θ| ≤ sqrt(-2log u)
     @test !all(abs.(vec(z)) .<= sqrt.(-2 .* log.(vec(u))) .+ 1.0e-9)
+end
+
+# A seed is taken modulo 2^64: `1`, `0x01` and `big(1)` name one stream, as do `-1` and `typemax(UInt64)`.
+@testset "a seed may be any integer" begin
+    arch, dt = Dewdrop.CPU(), FixedStep(0.1)
+    pos, kernel = line_positions(20), exponential_kernel(3.0)
+    edges = (; weight = 1.0, delay = steps(1))
+    conn = fixed_prob(arch, 20, 20, 0.3; edges..., seed = 0x01)
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(m, 10; input = 0.0, tspan = (0.0, 1.0))
+    nb() = network(m, 10, 10; tspan = (0.0, 1.0))
+    drive(; kw...) =
+        only(build(drive!(nb(), :E, DeltaSynapse(); rate = 50.0, n_ext = 20, p = 0.5, kw...)).projections).synapse
+    streams = (;
+        draw_uniform = s -> Dewdrop.draw_uniform(Float64, s, 5, 3),
+        draw_normal = s -> Dewdrop.draw_normal(Float64, s, 5, 3),
+        draw_poisson = s -> [Dewdrop.draw_poisson(3.0, s, 5, i) for i in 1:20],
+        fixed_prob = s -> fixed_prob(arch, 20, 20, 0.3; edges..., seed = s).post,
+        distance_prob = s -> distance_prob(arch, pos; kernel, edges..., seed = s).post,
+        distance_fixed_count = s -> distance_fixed_count(arch, pos; kernel, count = 30, edges..., seed = s).post,
+        random_positions = s -> random_positions(5, (1.0, 1.0); seed = s),
+        correlate_weights! = s -> correlate_weights!(deepcopy(conn), 1.0; seed = s).weight,
+        correlate_weights = s -> correlate_weights(1.0; seed = s)(deepcopy(conn), (; targets = 1:20)).weight,
+        project! = s ->
+        only(build(project!(nb(), :E => :I, DeltaSynapse(); p = 0.5, edges..., seed = s)).projections).conn.post,
+        drive_seed = s -> drive(; seed = s).extconn.post,
+        drive_fire_seed = s -> drive(; fire_seed = s).seed,
+        PoissonSource = s -> PoissonSource(DeltaSynapse(), conn; rate = 1.0, seed = s).seed,
+        PoissonDrive = s -> PoissonDrive(; rate = 1.0, weight = 1.0, seed = s).seed,
+        WhiteNoise = s -> WhiteNoise(1.0; seed = s).seed,
+        InhomogeneousPoisson = s -> InhomogeneousPoisson(1.0; weight = 1.0, seed = s).seed,
+        v0_seed = s -> init(net, dt; v0 = (0.0, 10.0), v0_seed = s).state.state.V,
+        batched_v0_seed = s -> init(net, dt; v0 = (0.0, 10.0), v0_seed = s, batch = 2).state.state.V,
+    )
+    @testset "$name" for (name, stream) in pairs(streams)
+        @test stream(1) == stream(big(1)) == stream(0x01) != stream(2)
+        @test stream(-1) == stream(typemax(UInt64))
+    end
 end

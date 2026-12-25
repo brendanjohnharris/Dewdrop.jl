@@ -78,4 +78,44 @@ using GPUArrays
         @test Array(gpu.state.state.V) ≈ cpu.state.state.V
         @test Array(gpu.spike_count) == cpu.spike_count
     end
+
+    @testset "a connectome is checked without scalar indexing" begin
+        GPUArrays.allowscalar(false)
+        check(n) = Dewdrop._check_projection(
+            Projection(
+                CurrentSynapse(τ = 5.0),
+                adapt(JLArray, fixed_prob(arch, n, n, 0.5; weight = 1.0, delay = steps(1), seed = UInt64(1)))
+            ), 20
+        )
+        @test check(20) === nothing
+        @test_throws ArgumentError check(10)
+        @test_throws ArgumentError check(30)
+    end
+
+    # The drive fills the delay ring that its synapse delivers from. Two copies of the ring would leave the
+    # network without its input, and without an error.
+    @testset "a drive and its synapse share one delay ring" begin
+        GPUArrays.allowscalar(false)
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+        N, nsteps = 8, 200
+        ext = fixed_prob(arch, 4, N, 1.0; weight = 4.0, delay = steps(2), seed = UInt64(1))
+        drives = (
+            PoissonSource(CurrentSynapse(τ = 5.0), ext; rate = 1000.0, seed = UInt64(1)),
+            SpikeSourceArray(CurrentSynapse(τ = 5.0), ext, [isodd(i + n) for i in 1:4, n in 1:nsteps]),
+        )
+        for drive in drives, kw in ((;), (; batch = 2))
+            prob = DewdropNetwork(
+                m, N; input = 0.0, tspan = (0.0, 20.0), projection = Projection(drive, Dewdrop._empty_csr(arch, N))
+            )
+            cpu = init(prob, FixedStep(0.1); kw...)
+            gpu = adapt(JLArray, init(prob, FixedStep(0.1); kw...))
+            @test gpu.syns[1].buf === gpu.syns[1].inner.buf
+            for _ in 1:nsteps
+                step!(cpu)
+                step!(gpu)
+            end
+            @test all(>(0), cpu.spike_count)
+            @test Array(gpu.spike_count) == cpu.spike_count
+        end
+    end
 end

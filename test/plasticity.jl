@@ -116,6 +116,69 @@ end
     @test @allocated(step!(warm)) == 0
 end
 
+# Learned weights can exceed the initial ones by orders of magnitude, while the range of the delay ring is fixed at `init`.
+@testset "STDP: the delay ring holds the largest weights ($T, wmin = $lo, wmax = $hi)" for T in (Float32, Float64),
+        (lo, hi) in ((0.0, 5.0), (-5.0, 2.0), (-Inf, Inf), (0.0, Inf), (0.0, 1.0e30))
+
+    N, d = 30, 5
+    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
+    rule = STDP(; Aplus = T(0.1), Aminus = T(0.12), τplus = T(20), τminus = T(20), wmin = T(lo), wmax = T(hi))
+    for w₀ in (0.0, 1.0e-4, 1.0e-3, 1.0)
+        conn = Dewdrop.fixed_prob(Dewdrop.CPU(), N, N, 1.0; weight = T(w₀), delay = steps(d), seed = UInt64(1), allow_self = false)
+        prob = DewdropNetwork(m, N; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
+        syn = init(prob, FixedStep(T(0.1))).syns[1]
+        for bound in (syn.rule.wmin, syn.rule.wmax)
+            abs(bound) > 5 && @test 2.0^29 * rule.Aminus ≤ abs(bound) < Inf          # what the ring can hold
+            syn.weight .= bound                                                      # on every synapse, and all neurons spike at once
+            Dewdrop.plastic_scatter!(syn, trues(N), 0)
+            @test Dewdrop.collect_due!(syn.base.buf, d) ≈ fill((N - 1) * bound, N)
+        end
+        (isfinite(hi) && hi < 1.0e30) && @test (syn.rule.wmin, syn.rule.wmax) === (T(lo), T(hi))
+    end
+end
+
+@testset "STDP: the limit of the delay ring stays above the starting weights" begin
+    # one neuron with 2000 synapses, all but one silent, and no plasticity that would make room for more
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(i, 1, i == 2 ? 1.0 : 0.0, 1) for i in 1:2000]; npre = 2000, npost = 2000)
+    for (wmax, kept) in ((1.0, 1.0), (Inf, 2.0^19), (1.0e30, 2.0^19))
+        plasticity = STDP(; Aplus = 0.0, Aminus = 0.0, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax)
+        prob = DewdropNetwork(m, 2000; input = 0.0, tspan = (0.0, 1.0), projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity))
+        syn = init(prob, FixedStep(0.1)).syns[1]
+        @test kept ≤ syn.rule.wmax < Inf
+        Dewdrop.plastic_scatter!(syn, trues(2000), 0)
+        @test syn.weight == conn.weight
+        @test Dewdrop.collect_due!(syn.base.buf, 1)[1] == 1.0
+    end
+end
+
+@testset "STDP: synapses grown from $w₀ act like strong ones" for w₀ in (1.0, 1.0e-3, 1.0e-4)
+    # 30 identical neurons spike in synchrony and strengthen every synapse to `wmax`
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    function start(weight, plasticity; backend = Serial())
+        conn = Dewdrop.fixed_prob(Dewdrop.CPU(), 30, 30, 1.0; weight, delay = steps(5), seed = UInt64(1), allow_self = false)
+        projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity)
+        return init(DewdropNetwork(m, 30; input = 30.0, tspan = (0.0, 400.0), projection), FixedStep(0.1); backend)
+    end
+    function extremes!(integ, Isyn)                         # the lowest current of the run and the highest at its end
+        lowest = highest = 0.0
+        for n in 1:4000
+            step!(integ)
+            lowest = min(lowest, minimum(Isyn))
+            n > 3500 && (highest = max(highest, maximum(Isyn)))
+        end
+        return lowest, highest
+    end
+
+    strong = start(5.0, nothing)
+    expected = extremes!(strong, strong.syns[1].acc.Isyn)
+    rule = STDP(; Aplus = 1.0, Aminus = 0.0, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 5.0)
+    for integ in (start(w₀, rule), start(w₀, rule; backend = Fused()), adapt(JLArray, start(w₀, rule)))
+        @test all(extremes!(integ, integ.syns[1].base.acc.Isyn) .≈ expected)
+        @test all(==(5.0), Array(integ.syns[1].weight))
+    end
+end
+
 # Short-term depression. A presynaptic spike transmits `w·x` and then depletes `x ← (1 - U)·x`, which recovers as
 # `ẋ = (1 - x)/τD`. Neuron 1 fires every `tref + dt` (its input crosses threshold in one step), and neuron 2 has no
 # input, so `V₂` is a sum of decaying kicks whose sizes follow from that recursion alone.
@@ -165,4 +228,17 @@ end
     @test_throws ArgumentError init(net(1), FixedStep(0.1))                      # the resource is per neuron: npre == npost
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted)
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted, batch = 2)
+end
+
+@testset "integer parameters of a plasticity rule become floats" begin
+    p = (; Aplus = 1, Aminus = 2, τplus = 20, τminus = 30)
+    @test STDP(; p...) === STDP(; map(Float64, p)...)
+    @test STDP(; p..., wmin = 0, wmax = 5) === STDP(; p..., wmin = 0.0, wmax = 5.0)
+    @test STDP(; map(Float32, p)...) isa STDP{Float32}         # the default bounds are no `Float64`
+    @test STDP(; p..., Aplus = 1.0f0, wmin = 0, wmax = 5) isa STDP{Float32}
+    @test STDP(; p..., wmax = 5.0f0) isa STDP{Float32}
+    @test STD(; U = 1, τD = 100) === STD(; U = 1.0, τD = 100.0)
+    @test STD(; U = 0.5f0) isa STD{Float32}
+    @test STD(; τD = 100.0f0) === STD(; U = 0.2f0, τD = 100.0f0)    # both defaults take the type of the other
+    @test STD() isa STD{Float64}
 end

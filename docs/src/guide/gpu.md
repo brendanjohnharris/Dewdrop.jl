@@ -28,7 +28,8 @@ using CUDA          # loads the GPU extension (array_type(GPU()) -> CuArray)
 ## Swap between CPU and GPU
 
 Build the connectome on the target architecture (the connectome is stored where it is built), set
-`arch = GPU()` on the network, and solve exactly as on the CPU:
+`arch = GPU()` on the network, and solve exactly as on the CPU. The arrays of the model, the input, and the
+stimuli move to the device with the network:
 
 ```julia
 N = 10_000
@@ -45,8 +46,7 @@ sol = solve(prob, FixedStep(0.1))      # same call as the CPU path
 
 The only line that changed from a CPU run is `arch = GPU()` (and `GPU()` in [`fixed_prob`](@ref)). The
 GPU path matches the CPU path's dynamics to within the documented `exp` ULP (see
-[choosing a backend](backends.md)); the threaded atomic scatter is order-dependent, so
-byte-exact reproducibility needs a single CPU thread, but the statistics are identical.
+[choosing a backend](backends.md)), and repeated runs on the device are bit-identical.
 
 ## What runs on the device
 

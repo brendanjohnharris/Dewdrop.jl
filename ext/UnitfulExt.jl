@@ -13,7 +13,7 @@ module UnitfulExt
 # the canonical system in floating point even for integer-valued quantities.
 
 using Dewdrop
-using Unitful: Unitful, Quantity, ustrip, dimension, @u_str
+using Unitful: Unitful, Quantity, ustrip, unit, dimension, @u_str
 
 @inline Dewdrop.to_time(x::Quantity) = float(ustrip(u"ms", x))
 @inline Dewdrop.to_voltage(x::Quantity) = float(ustrip(u"mV", x))
@@ -22,6 +22,9 @@ using Unitful: Unitful, Quantity, ustrip, dimension, @u_str
 @inline Dewdrop.to_resistance(x::Quantity) = float(ustrip(u"GΩ", x))
 @inline Dewdrop.to_capacitance(x::Quantity) = float(ustrip(u"pF", x))
 @inline Dewdrop.to_rate(x::Quantity) = float(ustrip(u"kHz", x))
+@inline Dewdrop._delayval(d::Quantity) = Dewdrop._delayval(Dewdrop.to_time(d))   # a synaptic delay
+
+Dewdrop.convertfloat(::Type{T}, x::Quantity) where {T <: AbstractFloat} = Dewdrop.convertfloat(T, ustrip(x)) * unit(x)
 
 # Per-neuron input may be a unitful array.
 @inline Dewdrop.to_current(x::AbstractArray{<:Quantity}) = float.(ustrip.(u"pA", x))

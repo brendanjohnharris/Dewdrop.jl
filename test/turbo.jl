@@ -35,6 +35,20 @@ using Test
     )
     check(LIF(; τ = 20.0f0, EL = -70.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 0.1f0, tref = 2.0f0), "LIF")
 
+    @testset "refractory period lasts ceil(tref / dt) steps ($T, dt = $dt)" for T in (Float64, Float32), dt in (0.05, 0.1, 0.25, 0.5, 1.0)
+        trefs = 0.5:0.5:20.0
+        lif(tref) = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(tref))
+        adex(tref) = AdEx(; C = T(200), gL = T(10), EL = T(-70), VT = T(-50), ΔT = T(2), Vr = T(-58), Vpeak = T(-40), a = T(0), b = T(0), τw = T(100), tref = T(tref))
+        function clamped(model)            # refires on its first free step, so an interval is the clamped steps plus one
+            net = DewdropNetwork(model, 9; input = T(1.0e7), tspan = (T(0), T(3 * (20 + dt))))
+            fired = solve(net, FixedStep(T(dt)); backend = Turbo(), record = (spikes = Spikes(),)).record.spikes.data
+            return unique(reduce(vcat, [diff(findall(row)) for row in eachrow(fired)])) .- 1
+        end
+        expected = [[ceil(Int, rationalize(t) / rationalize(dt))] for t in trefs]
+        @test clamped.(lif.(trefs)) == expected
+        @test clamped.(adex.(trefs)) == expected
+    end
+
     # COBA is handled too (the kernel reads gtot)
     @testset "Turbo with COBA conductance synapses" begin
         m = LIF(; τ = 20.0f0, EL = -60.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 1.0f0, tref = 5.0f0)
@@ -46,6 +60,16 @@ using Test
         ss = solve(prob, FixedStep(0.1f0); backend = Serial(), v0 = (-60.0f0, -50.0f0))
         st = solve(prob, FixedStep(0.1f0); backend = Turbo(), v0 = (-60.0f0, -50.0f0))
         @test st.spike_count == ss.spike_count
+    end
+
+    @testset "Turbo with an input from the first step on" begin
+        prob = DewdropNetwork(
+            LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0), 1;
+            input = 0.0, tspan = (0.0, 0.3), stimuli = step_input(; amplitude = 2.0)
+        )
+        sol = solve(prob, FixedStep(0.1); backend = Turbo(), record = (i = Trace(:itot),))
+        @test vec(sol.record.i.data) == [2.0, 2.0, 2.0]
+        @test sol.tspan == (0.0, 0.3)
     end
 
     @testset "with-extension error paths" begin

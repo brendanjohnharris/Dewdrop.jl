@@ -121,6 +121,8 @@ end
 
 @inline _due(m, integ) = (integ.n % m.every == 0) && _room(m)
 @inline _room(m) = m.buf.flushed + m.buf.filled < size(m.buf.store, 2)
+# the remainder that a bin discards is still part of the run, hence `max`
+_step_limit(m::Union{PerUnitMonitor, AggMonitor}, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
 
 # Closing a bin: events sum (the column already holds the count), signals average (a box filter).
 # Dispatched on the source, so a count buffer never meets a division.
@@ -228,7 +230,10 @@ end
 # `bin =` reduces them as `Aggregate` does. They are alternatives, never combined. Striding an event
 # record is refused outright: it thins spikes rather than coarse-graining them, and binning costs the
 # same while keeping `sum(record) == sum(spike_count)`.
-function _check_reduction(every::Int, bin::Int, isevent::Bool, what::AbstractString)
+function _check_reduction(
+        every::Int, bin::Int, isevent::Bool, what::AbstractString,
+        advice = "Use `bin = $every` instead: same memory, every spike counted."
+    )
     (every ≥ 1 && bin ≥ 1) || throw(ArgumentError("$what: `every` and `bin` must be ≥ 1"))
     (every > 1 && bin > 1) && throw(
         ArgumentError(
@@ -238,8 +243,7 @@ function _check_reduction(every::Int, bin::Int, isevent::Bool, what::AbstractStr
     (isevent && every > 1) && throw(
         ArgumentError(
             "$what: `every = $every` would stride a spike record, keeping the spike bit at one step in " *
-                "$every and discarding roughly $(round(100 * (1 - 1 / every); digits = 1))% of the spikes. " *
-                "Use `bin = $every` instead: same memory, every spike counted."
+                "$every and discarding roughly $(round(100 * (1 - 1 / every); digits = 1))% of the spikes. $advice"
         )
     )
     return nothing
@@ -265,7 +269,8 @@ end
     Trace(var; of=:all, projection=nothing, every=1, bin=1)
 
 Record the per-unit values of a state variable (`:V`, `:refrac`, …), a synaptic variable
-(`:Isyn`/`:g` with `projection=i`), or an accumulator (`:gtot`/`:itot`), for the selected units.
+(`:Isyn`/`:g` with `projection=i`), or an accumulator (`:gtot`/`:itot`), for the units selected by `of`: `:all`,
+the name of a subpopulation, or a vector of indices in `1:N`.
 
 `every = k` keeps one step in `k` (a stride: no filtering, so everything above the new Nyquist
 folds into the band). `bin = k` instead averages each window of `k` steps, which is a box filter
@@ -344,7 +349,8 @@ _reducer_sym(f) = throw(
 
 Record an arbitrary derived quantity: `f(integrator)` must return a length-`n` vector each step
 (must be GPU-kernel-safe, i.e. broadcast/reduction, no scalar indexing, when run on a device).
-`bin = k` averages each window of `k` steps; `every = k` strides.
+`bin = k` averages each window of `k` steps; `every = k` calls `f` once every `k` steps, so an `f` that reads
+`spiked` then sees the spikes of those steps alone.
 """
 struct Probe{F}
     f::F
@@ -361,6 +367,8 @@ end
 _resolve_idx(arch, ::Colon) = Colon()
 _resolve_idx(arch, of::Symbol) = of === :all ? Colon() : error("unknown selector $of (use :all or an index vector)")
 _resolve_idx(arch, of::AbstractVector{<:Integer}) = on_architecture(arch, collect(Int, of))
+_resolve_idx(arch, of::AbstractVector{Bool}) =        # read as indices, every `true` would be neuron 1
+    throw(ArgumentError("a monitor's `of` takes neuron indices, not a mask: use `findall(mask)`"))
 
 # Resolve a monitor's `of` selector, additionally honouring named-subpopulation symbols against the
 # registry (`of = :E`). `:all` and index vectors keep their meaning; a registered subpop resolves to
@@ -374,7 +382,7 @@ function _resolve_of(arch, of::Symbol, subpops)
     error("unknown subpopulation/selector :$of (available: $avail, or an index vector)")
 end
 _nsel(N, ::Colon) = N
-_nsel(N, idx) = length(idx)
+_nsel(N, idx) = (_check_indices(idx, N, "the neurons that a monitor records (`of`)"); length(idx))
 # Columns of the store. A stride keeps `cld` (the first step is always recorded); a bin keeps only
 # complete windows, so the trailing remainder is discarded, matching `coarsegrain`.
 function _ncols(nsteps, every, bin = 1)
@@ -429,7 +437,7 @@ end
 # the recorded host result + metadata for a monitor (consumed by raster/firing_rate + the ext)
 struct RecordResult{D}
     data::D              # host (n_out × ncols)
-    idx::Any             # selected neuron indices (`Colon`/vector), or `nothing` for aggregates/probes
+    idx::Any             # selected neuron indices (`Colon`/host vector), or `nothing` for aggregates/probes
     every::Int           # steps per column (the bin width when binned), so `every * dt` is the sample period
     kind::Symbol         # :trace | :spikes | :aggregate | :probe
     bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
@@ -455,9 +463,9 @@ RecordResult(data, idx, every, kind, bin) = RecordResult(data, idx, every, kind,
 _coltimes(res::RecordResult, dt, t0) =
     range(_coltime(res, 1, dt, t0); step = res.every * dt, length = size(res.data, 2))
 
-_result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :spikes, m.bin, :spikes)
+_result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
 _result(m::PerUnitMonitor{<:ProbeSrc}) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :probe, m.bin, :probe)
-_result(m::PerUnitMonitor) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
+_result(m::PerUnitMonitor) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
 _result(m::AggMonitor) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
 
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned

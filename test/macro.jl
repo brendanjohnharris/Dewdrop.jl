@@ -67,6 +67,7 @@ end
     sol = solve(DewdropNetwork(m, 8; input = 1.5, tspan = (0.0, 50.0)), FixedStep(0.1); progress = false)
     @test eltype(sol.state.state.V) <: AbstractFloat
     @test all(v -> isapprox(v, 1.5 * (1 - exp(-50 / 20)); atol = 1.0e-8), sol.state.state.V)
+    @test IntDefaultLIF(; τ = 20.0f0) isa IntDefaultLIF{Float32}      # the integers take the type of the float
 
     # a non-zero leak reversal is what the default v0 uses, per neuron
     m2 = IntDefaultLIF(; VL = -55)
@@ -111,4 +112,65 @@ end
         @reset 0.0
         @refractory 0.0
     end
+end
+
+# `@resistance` and `@timeconstant` take expressions, as the other hooks do. 1 / g and C / g are exactly
+# R = 2 and τ = 20 here, so the model must reproduce `MacroLIF` with these values bit for bit.
+@neuron ConductanceLIF begin
+    @parameters C = 10.0 g = 0.5 EL = 0.0 Vθ = 20.0 Vr = 10.0 tref = 2.0
+    @state V refrac
+    @asymptote EL + I / g
+    @resistance 1.0 / g
+    @timeconstant C / g
+    @threshold V ≥ Vθ
+    @reset Vr
+    @refractory tref
+end
+
+@testset "@neuron: expressions in @resistance and @timeconstant" begin
+    conn = fixed_prob(Dewdrop.CPU(), 16, 16, 0.3; weight = 0.05, delay = steps(2), seed = UInt64(1))
+    # a conductance synapse uses the resistance, and the noise uses the time constant
+    run(m; input = 9.0, kw...) = solve(
+        DewdropNetwork(
+            m, 16; input, tspan = (0.0, 100.0), noise = WhiteNoise(0.5; seed = UInt64(3)),
+            projection = Projection(ConductanceSynapse(τ = 5.0, Erev = 60.0), conn)
+        ), FixedStep(0.1); progress = false, kw...
+    )
+    same(a, b) = a.spike_count == b.spike_count && a.state.state.V == b.state.state.V
+    m, ref = ConductanceLIF(), MacroLIF(; R = 2.0)
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+        @test same(run(m; kw...), run(ref; kw...))
+    end
+    @test sum(run(m).spike_count) > 0
+
+    # swept over a batch, both expressions follow the parameter
+    swept = run(m; batch = 2, model_overrides = (; g = [0.5, 0.25]))
+    refs = run(ref; batch = 2, model_overrides = (; R = [2.0, 4.0], τ = [20.0, 40.0]))
+    @test same(swept, refs)
+    @test swept.spike_count[:, 1] != swept.spike_count[:, 2]
+
+    # a Float64 literal in an expression does not widen a Float32 membrane
+    m32 = ConductanceLIF{Float32}(10, 0.5, 0, 20, 10, 2)
+    @test Dewdrop._tau(m32) === 20.0f0
+    @test Dewdrop.membrane_step(m32, 1.0f0, 0.5f0, 1.0f0, 0.1f0) isa Float32
+end
+
+# The propagator holds the slope and the time constant fixed over a step; an expression of `V` or `I` would
+# have been evaluated once, at the start of the step, without a warning.
+@testset "@neuron refuses V and I in @resistance and @timeconstant" begin
+    model(R, τ) = quote
+        @neuron Refused begin
+            @parameters R = 1.0 τ = 20.0
+            @state V refrac
+            @asymptote R * I
+            @resistance $R
+            @timeconstant $τ
+            @threshold V ≥ 1.0
+            @reset 0.0
+            @refractory 0.0
+        end
+    end
+    @test_throws "@resistance must be an expression of the parameters" @eval $(model(:(R * V), :τ))
+    @test_throws "@timeconstant must be an expression of the parameters" @eval $(model(:R, :(τ / (1 + exp(I)))))
+    @test (@eval $(model(:(2R), :(τ / 2)))) isa Type
 end

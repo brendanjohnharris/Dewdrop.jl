@@ -14,12 +14,13 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 
 # Per-(neuron, step) context, isbits, rebuilt inside every kernel. The only scalar-vs-batched delta is
 # `b`/`stream` (scalar: b=1, stream=0, matching the 4-arg RNG; batched: b, streams[b]). `m` is the
-# resolved per-neuron model (`:noise` needs `_tau`); `v` the membrane; `t = muladd(n,dt,t0)` the current time.
+# neuron's own model (`:noise` needs `_tau`); `v` the membrane; `t = t0 + n * dt` the current time.
 @inline stim_ctx(m, v, i, b, n, t, dt, stream) = (; m, v, i, b, n, t, dt, stream)
 
-# The current step's simulation time, drift-free (`t0 = tend - nsteps*dt`, so no accumulated-float drift under
-# Float32). Generic over the integrator (scalar and batched both carry n/dt/tend/nsteps).
-@inline _step_time(integ) = muladd(integ.n, integ.dt, integ.tend - integ.nsteps * integ.dt)
+# The current step's simulation time, from the step count (so no accumulated-float drift under Float32).
+# Generic over the integrator (scalar and batched both carry n/dt/t0). No `muladd`: the product must be rounded
+# (`50 * 0.01f0 == 0.5f0`), or a run from -0.5 passes 0 one step late.
+@inline _step_time(integ) = integ.t0 + integ.n * integ.dt
 
 # Per-neuron input reader: a shared scalar, a per-neuron vector, or a per-(neuron,member) matrix (b ignored by
 # the first two). Shared by `ConstantCurrent` and the batched megakernel.
@@ -70,6 +71,14 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
     (g, i) = stim_conductance(s, x)
     (gr, ir) = _stim_gtot(r, x)
     return (g + gr, i + ir)
+end
+
+# The unrolls recurse through pairs of functions. Inference gives up on such recursion once a tuple holds
+# several wrapped stimuli (a batch member's drive and noise), and the step then dispatches at run time.
+if hasfield(Method, :recursion_relation)                    # internal to Julia: without it the step is slower, not wrong
+    for f in (_stim_kick, _kick1, _stim_noise, _noise1, _stim_itot, _cur0, _curΣ, _cur1, _stim_gtot, _cond1)
+        foreach(m -> m.recursion_relation = Returns(true), methods(f))
+    end
 end
 
 # * serial (broadcast) drivers
@@ -198,6 +207,11 @@ stim_upload(s, arch) = s
 stim_validate(s, N, nsteps, dt) = nothing
 @inline _upload_stimuli(stimuli::Tuple, arch) = map(s -> stim_upload(_check_stimulus(s), arch), stimuli)
 _validate_stimuli(stimuli::Tuple, N, nsteps, dt) = foreach(s -> stim_validate(s, N, nsteps, dt), stimuli)
+# a single run would read the first column of a matrix that holds one column per batch member
+_check_single(s) = nothing
+_check_single(c::ConstantCurrent) = size(c.input, 2) == 1 || throw(
+    ArgumentError("input is a $(size(c.input)) matrix, one column per batch member: pass `batch = $(size(c.input, 2))`")
+)
 
 # Membership is `stim_point`, not the abstract type: `WhiteNoise` and `PoissonDrive` are defined before
 # `AbstractStimulus` and take part through the trait alone, so hooks keyed on the abstract type would
@@ -208,8 +222,8 @@ function _check_stimulus(s)
         ArgumentError(
             "$(typeof(s)) is not a stimulus: it defines no `stim_point` (one of " *
                 ":current / :conductance / :kick / :noise). Pass an AbstractStimulus (ConstantCurrent, " *
-                "FunctionalCurrent, TimedArray, InhomogeneousPoisson, SpikeSourceArray, …), a WhiteNoise, " *
-                "or a PoissonDrive."
+                "FunctionalCurrent, TimedArray, InhomogeneousPoisson, …), a WhiteNoise, or a PoissonDrive; " *
+                "a SpikeSourceArray or PoissonSource is the synapse of a Projection."
         )
     )
     return s
@@ -270,7 +284,7 @@ struct FunctionalConductance{F, T} <: AbstractStimulus
     f::F
     Erev::T
 end
-FunctionalConductance(f; Erev) = (g = _lift_it(f); FunctionalConductance{typeof(g), typeof(Erev)}(g, Erev))
+FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(Erev))
 Adapt.@adapt_structure FunctionalConductance
 stim_point(::Type{<:FunctionalConductance}) = Val(:conductance)
 @inline stim_conductance(c::FunctionalConductance, x) = (g = c.f(x.i, x.t); (g, g * c.Erev))
@@ -296,6 +310,8 @@ function TimedArray(data; as::Symbol = :current)
     return TimedArray{as, typeof(data)}(data)
 end
 Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d))
+convertfloat(::Type{T}, ta::TimedArray{P}) where {T <: AbstractFloat, P} =
+    (d = convertfloat(T, ta.data); TimedArray{P, typeof(d)}(d))      # `P` is no field, so the generic method drops it
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline _timed_read(data::AbstractVector, i, n) = @inbounds data[n + 1]     # step n (0-based) → 1-based slot
 @inline _timed_read(data::AbstractMatrix, i, n) = @inbounds data[i, n + 1]
@@ -309,6 +325,7 @@ function stim_validate(ta::TimedArray, N, nsteps, dt)
         throw(ArgumentError("TimedArray is $(size(ta.data)) but N = $N (a matrix must be N × nsteps)"))
     return nothing
 end
+_step_limit(ta::TimedArray, nsteps) = size(ta.data)[end]
 export TimedArray
 
 # * InhomogeneousPoisson (:kick, per-neuron / time-varying rate)
@@ -329,6 +346,9 @@ may be a shared scalar, a per-neuron vector `rate[i]`, an `N × nsteps` matrix `
 live function `rate(t)` / `rate(i, t)`; each step every neuron draws `weight · Poisson(rate · dt)` from the
 counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). A per-neuron vector
 that is zero outside a subpopulation targets the drive to that subpopulation.
+
+`init` refuses a scalar or an array whose largest mean, `rate · dt`, is 700 or more events per step. The rates of a
+function are not checked: from a mean of about 745, each draw is the rounded mean, without fluctuations.
 """
 struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     rate::R
@@ -336,8 +356,8 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     seed::UInt64
 end
 function InhomogeneousPoisson(rate; weight, seed = 0)
-    r = rate isa Union{Number, AbstractArray} ? rate : _lift_it(rate)   # lift a function rate to (i,t)
-    return InhomogeneousPoisson{typeof(r), typeof(weight)}(r, weight, domain_seed(seed, DOMAIN_INHOMPOISSON))
+    r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)   # lift a function rate to (i,t)
+    return InhomogeneousPoisson(r, float(weight), domain_seed(seed, DOMAIN_INHOMPOISSON))
 end
 Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
@@ -350,8 +370,11 @@ function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
         throw(ArgumentError("InhomogeneousPoisson rate vector length $(length(d.rate)) ≠ N = $N"))
     d.rate isa AbstractMatrix && (size(d.rate, 1) != N || size(d.rate, 2) < nsteps) &&
         throw(ArgumentError("InhomogeneousPoisson rate matrix $(size(d.rate)) must be N × ≥nsteps = $N × $nsteps"))
+    d.rate isa Union{Number, AbstractArray} &&                    # a function's rates are only known as the run goes
+        _check_poisson_mean("InhomogeneousPoisson", maximum(d.rate; init = zero(dt)), dt)
     return nothing
 end
+_step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
 
 # * analytic input shapes (live, → FunctionalCurrent)
@@ -360,8 +383,8 @@ export InhomogeneousPoisson
 
 A linear ramp from `from` (at `t0`) to `to` (at `t1`), flat outside `[t0, t1]`.
 """
-function ramp(; t1, to, t0 = 0.0, from = 0.0)
-    t0, t1, from, to = promote(float(t0), float(t1), float(from), float(to))
+function ramp(; t1, to, t0 = 0, from = 0)
+    t0, t1, from, to = _promote_float(t0, t1, from, to)
     t1 == t0 && return FunctionalCurrent(t -> ifelse(t < t0, from, to))   # zero width: a step, not 0/0
     return FunctionalCurrent(t -> from + (to - from) * clamp((t - t0) / (t1 - t0), zero(t), oneunit(t)))
 end
@@ -371,8 +394,8 @@ end
 
 A step from `base` to `amplitude` at time `t0`.
 """
-function step_input(; amplitude, t0 = 0.0, base = 0.0)
-    amplitude, t0, base = promote(float(amplitude), float(t0), float(base))
+function step_input(; amplitude, t0 = 0, base = 0)
+    amplitude, t0, base = _promote_float(amplitude, t0, base)
     return FunctionalCurrent(t -> ifelse(t < t0, base, amplitude))
 end
 
@@ -381,8 +404,8 @@ end
 
 A sinusoid `offset + amplitude·sin(2π·freq·t + phase)` (`freq` in Hz when `t` is in seconds).
 """
-function sinusoid(; amplitude, freq, phase = 0.0, offset = 0.0)
-    amplitude, freq, phase, offset = promote(float(amplitude), float(freq), float(phase), float(offset))
+function sinusoid(; amplitude, freq, phase = 0, offset = 0)
+    amplitude, freq, phase, offset = _promote_float(amplitude, freq, phase, offset)
     return FunctionalCurrent(t -> offset + amplitude * sin(2 * oftype(t, π) * freq * t + phase))
 end
 
@@ -392,8 +415,8 @@ end
 A periodic train of rectangular pulses of height `amplitude` and duration `width`, one per `period`, starting
 at `t0` (value `base` between pulses).
 """
-function pulses(; amplitude, period, width, t0 = 0.0, base = 0.0)
-    amplitude, period, width, t0, base = promote(float(amplitude), float(period), float(width), float(t0), float(base))
+function pulses(; amplitude, period, width, t0 = 0, base = 0)
+    amplitude, period, width, t0, base = _promote_float(amplitude, period, width, t0, base)
     return FunctionalCurrent(t -> ifelse(t ≥ t0 && mod(t - t0, period) < width, amplitude, base))
 end
 export ramp, step_input, sinusoid, pulses
@@ -407,6 +430,7 @@ export ramp, step_input, sinusoid, pulses
     (ConstantCurrent(input), _opt_stim(drive)..., _opt_stim(noise)..., _stimtuple(extra)...)
 @inline _stimtuple(::Nothing) = ()
 @inline _stimtuple(s::AbstractStimulus) = (s,)
-@inline _stimtuple(t) = Tuple(t)
+@inline _stimtuple(t::Tuple) = t
+@inline _stimtuple(t) = applicable(iterate, t) ? Tuple(t) : (t,)   # a lone `WhiteNoise` or `PoissonDrive`
 
 export AbstractStimulus, stim_point

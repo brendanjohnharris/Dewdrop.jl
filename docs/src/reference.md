@@ -42,6 +42,7 @@ network
 population!
 project!
 drive!
+stimulate!
 build
 Dewdrop.NetworkBuilder
 ```

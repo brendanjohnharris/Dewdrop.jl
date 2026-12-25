@@ -57,7 +57,7 @@ function Dewdrop.TimedArray(ts::RegularTimeseries; as::Symbol = :current)
 end
 
 _times(res, sol) = Dewdrop._coltimes(res, sol.dt, sol.tspan[1])
-_neurons(res) = res.idx isa Colon ? collect(1:size(res.data, 1)) : collect(res.idx)
+_neurons(res) = res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1)) : collect(res.idx)
 
 # rows of a per-unit monitor restricted to subpopulation `of` (and the global neuron indices they
 # carry). `of = :all` keeps everything; a named subpop needs a full recording (idx = :all) so its

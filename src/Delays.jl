@@ -48,14 +48,15 @@ _ring_scale(::Type{T}, scale) where {T} = one(T)
 @inline _fp_value(c, scale) = c                                  # value ring: already physical
 
 """
-    fixedpoint_scale(post, weight, N; safety = $(_FP_SAFETY))
+    fixedpoint_scale(post, weight, N; safety = $(_FP_SAFETY), reach = identity)
 
 Counts per unit weight for a ring fed by the edges `(post, weight)` over `N` targets: the largest
 power of two that keeps the worst case a single slot can hold (every incoming synapse of one
 target depositing in the same step) inside `$(FPCount)` with `safety` to spare. A power of two
 makes `w * scale` exact in binary, so the only quantisation is the weight's own mantissa round.
+A weight that changes during the run counts as `reach(abs(w))`, the largest magnitude it may take.
 """
-function fixedpoint_scale(post, weight, N::Integer; safety = _FP_SAFETY)
+function fixedpoint_scale(post, weight, N::Integer; safety = _FP_SAFETY, reach = identity)
     # A value ring (`Dual`/`Active` weights, the differentiable backend) has no scale to size, and
     # those weights do not convert to `Float64` anyway. The eltype is known at compile time, so this
     # costs nothing on the ordinary path.
@@ -67,7 +68,7 @@ function fixedpoint_scale(post, weight, N::Integer; safety = _FP_SAFETY)
     # its own postsynaptic population, and `post` is not guaranteed to index into `1:N`.
     tot = zeros(Float64, max(Int(N), Int(maximum(p))))
     for e in eachindex(w)
-        tot[p[e]] += abs(Float64(w[e]))
+        tot[p[e]] += reach(abs(Float64(w[e])))
     end
     peak = maximum(tot)
     peak > 0 || return _FP_DEFAULT_SCALE

@@ -13,7 +13,9 @@
 
 A neuron model is an isbits struct of parameters with methods [`statevars`](@ref),
 [`float_type`](@ref), [`threshold`](@ref), [`reset_value`](@ref), [`refractory`](@ref)
-and a subthreshold propagator. Models broadcast as scalars.
+and a subthreshold propagator. Models broadcast as scalars. By default a run starts at the field `EL`, or at
+the reset value of a model without one; [`FNSNeuron`](@ref) starts at `VL`, and an [`@neuron`](@ref) model at its
+asymptote for zero input.
 """
 abstract type AbstractNeuronModel end
 Base.Broadcast.broadcastable(m::AbstractNeuronModel) = Ref(m)
@@ -39,7 +41,7 @@ function float_type end
     LIF(; τ, EL, Vθ, Vr, R, tref)
 
 Leaky integrate-and-fire neuron: `τ dV/dt = -(V - EL) + R·I`; spike when `V ≥ Vθ`;
-reset to `Vr`; absolute refractory period `tref`. Parameters share a float type `T`
+reset to `Vr`; absolute refractory period `tref`, rounded up to whole steps. Parameters share a float type `T`
 (plain floats; units are handled at the API boundary). State variables: `V`, `refrac`.
 """
 struct LIF{T} <: AbstractNeuronModel
@@ -51,7 +53,7 @@ struct LIF{T} <: AbstractNeuronModel
     tref::T
 end
 LIF(; τ, EL, Vθ, Vr, R, tref) = LIF(
-    promote(
+    _promote_float(
         to_time(τ), to_voltage(EL), to_voltage(Vθ), to_voltage(Vr), to_resistance(R), to_time(tref)
     )...
 )
@@ -66,10 +68,12 @@ float_type(::LIF{T}) where {T} = T
 Recursively rebuild `x` with every `AbstractFloat` leaf converted to the float type `T`, recursing through
 structs, `Tuple`s, `NamedTuple`s and arrays. Integers, booleans, symbols, strings, ranges, and **functions**
 (distance kernels, weight adjusters; they produce the right element type downstream) pass through
-unchanged. So a whole neuron/synapse model, a `NetworkBuilder`, or a network spec switches precision in one
-call: `convertfloat(Float32, build(...))`. Lets a model be written in convenient `Float64` literals and
-converted to `Float32` afterwards (halving the state / recorded-trace / connectome footprint), instead of
-wrapping every parameter by hand. Reconstructs each struct via its positional constructor (no extra deps).
+unchanged. So a whole neuron/synapse model, a `NetworkBuilder`, or a frozen one switches precision in one call:
+`convertfloat(Float32, build(...))`. Of a spec from [`defer`](@ref), only the captured arguments are converted. Lets
+a model be written in convenient `Float64` literals and converted to `Float32` afterwards (halving the state /
+recorded-trace / connectome footprint), instead of wrapping every parameter by hand. Reconstructs each struct via
+its positional constructor (no extra deps), so a struct with a type parameter that none of its fields carries needs
+its own method.
 """
 convertfloat(::Type{T}, x::AbstractFloat) where {T <: AbstractFloat} = T(x)
 convertfloat(::Type{<:AbstractFloat}, x::Real) = x                      # Integer / Bool / Unsigned: unchanged
@@ -136,9 +140,19 @@ The post-spike reset potential for `model`. Part of the neuron-model interface.
 """
     refractory(model)
 
-The absolute refractory duration for `model`. Part of the neuron-model interface.
+The absolute refractory duration for `model`. Part of the neuron-model interface. The neuron is held for
+`ceil(refractory(model) / dt)` steps after a spike; a quotient within 1e-3 of a whole number counts as that number.
+In `Float32`, periods of more than 5000 steps can be off by a step.
 """
 @inline refractory(m::LIF) = m.tref
+
+# The refractory timer is a remaining time, but it must run out after a whole number of steps: rounding
+# in `tref / dt`, or in the repeated subtraction of `dt`, would otherwise add a step.
+@inline function _refrac_arm(tref, dt)
+    q = tref / dt
+    return oftype(dt, dt * max(ceil(q - oftype(q, 1.0e-3)), zero(q)))   # `max` turns the -0.0 of `tref = 0` into 0.0
+end
+@inline _refrac_tick(r, dt) = (r1 = r - dt; ifelse(r1 > dt / 2, r1, zero(r1)))   # less than half a step left is rounding
 
 # Type-stable state allocation: a SoA `Population` with one zero-initialised column per
 # `statevars(model)`. The names are carried in a `Val` so they reach the constructor as a type

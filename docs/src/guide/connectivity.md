@@ -22,13 +22,16 @@ target, the weight, and the delay. You rarely build it by hand; the rules below 
 
 | field | meaning |
 |---|---|
-| weight | per-synapse weight (sign sets excitatory/inhibitory) |
+| weight | per-synapse weight (its sign sets excitatory/inhibitory; for a conductance synapse, `Erev` does) |
 | delay | per-synapse conduction delay; ms (Float) or integer steps (Int) until resolved |
 
 (The other fields are bookkeeping for the CSR layout: `rowptr`, `post`, `src`, `maxdeg`, `npre`,
 `npost`.) `index_type` is not a stored field but a constructor keyword: passing `index_type =
 Int32` narrows the `rowptr`/`post`/`delay` (step-delay) index arrays, halving the bandwidth of the
 bandwidth-bound scatter; safe whenever `nedges < 2^31` (`Int` is the default).
+
+A [`Projection`](@ref) in a network of `N` neurons needs an `N × N` connectome: [`init`](@ref) refuses any
+other size, and any index outside `1:N`.
 
 ## Random connectivity: `fixed_prob`
 
@@ -96,7 +99,7 @@ already encodes its wraparound, so a ring needs no `period`.
 
 [`distance_fixed_count`](@ref) instead samples an *exact* total `count` of edges without replacement,
 each chosen with probability proportional to `kernel(distance)`, via a Gumbel-max top-k draw. Use it
-for fixed-degree wiring, where a per-pair Bernoulli's random count would not do.
+where a per-pair Bernoulli's random count would not do; the degrees of the neurons still vary.
 
 ```julia
 conn = distance_fixed_count(CPU(), pos;
@@ -125,16 +128,19 @@ delay = 1.5          # 1.5 ms; becomes 15 steps at dt = 0.1, 3 steps at dt = 0.5
 delay = steps(5)     # exactly 5 steps regardless of dt
 ```
 
+With `Unitful` loaded, a delay may also be a quantity, such as `1500u"μs"` (see [units](units.md)).
+
 [`steps`](@ref) requires `n ≥ 1`: the fixed-step engine delivers no earlier than the next step, so it
 cannot represent a within-step delay. Internally the connectome holds the delay as given (Float ms or
-Int steps) and the scatter always reads resolved integer steps; the delivery uses a ring
+Int steps, but not a mixture) and the scatter always reads resolved integer steps; the delivery uses a ring
 buffer, so arbitrarily distinct per-synapse delays cost the same O(1) delivery as a single global one.
 
 ## Adjusting weights after building
 
 [`correlate_weights!`](@ref) rescales a connectome's weights in place to in-degree-normalised values,
-the standard balanced-network `1/√k` scaling: each edge into a target with in-degree `k` gets mean
-weight `≈ J/√k` plus a reproducible relative Gaussian `jitter`. `targets` selects the post
+the standard balanced-network `1/√k` scaling: each edge into a target with in-degree `k` gets a mean
+weight proportional to `1/√k` plus a reproducible relative Gaussian `jitter`. If every target has an input, the
+mean weight over all edges is `J`, and equal in-degrees give every edge the mean weight `J`. `targets` selects the post
 sub-population the in-degrees are counted over, so a sub-population projection normalises against the
 right set.
 
@@ -146,7 +152,7 @@ correlate_weights!(conn, 0.05; seed = 0xABCD, jitter = 0.05)
 projection's resolved destination range automatically:
 
 ```julia
-project!(net, :E => :I; ..., adjust = correlate_weights(0.05; seed = 0xABCD))
+project!(net, :E => :I, synapse; ..., adjust = correlate_weights(0.05; seed = 0xABCD))
 ```
 
 `count_empty` selects the zero-in-degree convention (default `true` reproduces BrainPy's `√max(k,1)`;

@@ -30,7 +30,7 @@ Identical for identical arguments regardless of thread or iteration order.
 # first `UInt64` draw (verified over 10^5 inputs) and is a pure, allocation-free, side-effect-
 # free function of (seed, step, entity): strictly better on GPU than the mutable generator.
 @inline function draw_uniform(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer
     ) where {T <: AbstractFloat}
     return draw_uniform(T, seed, step, entity, 0)
 end
@@ -46,7 +46,7 @@ by `(seed, step, entity, batch)` on CPU and GPU. `batch = 0` reproduces the 4-ar
 (the golden-ratio key mix aliases there).
 """
 @inline function draw_uniform(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer, batch::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer, batch::Integer
     ) where {T <: AbstractFloat}
     key = _rng_key(seed, entity)
     x1, _ = philox((key,), (step % UInt64, batch % UInt64), Val(10))
@@ -67,16 +67,25 @@ end
 
 Number of events of a Poisson(λ) variate, by inverse-CDF inversion of a single uniform
 `u ∈ [0, 1)`. One uniform per sample (no rejection loop over multiple draws), so it is pure
-and GPU-kernel-safe. A guard caps the search for pathological inputs.
+and GPU-kernel-safe. The search ends when the sum of the probabilities stops growing, so a `u` above the final
+sum gives the count reached. From `λ ≈ 745`, where `exp(-λ)` underflows, the count is `λ` itself, rounded.
 """
-@inline function poisson_count(λ::Real, u::Real)
+@inline poisson_count(λ::Real, u::Real) = _poisson_search(1.0 * λ, u)      # Float64, also inside a dual number
+# Above 80 `exp(-λ)` approaches the smallest normal Float32 (λ ≈ 87). Below, Float32 sums are within 2e-6 (total
+# variation) of the distribution, at a third of the cost of Float64 on a consumer GPU.
+@inline poisson_count(λ::Float32, u::Real) = λ < 80 ? _poisson_search(λ, u) : _poisson_search(Float64(λ), u)
+@inline function _poisson_search(λ, u)
     p = exp(-λ)            # P(0)
+    # underflow (λ ≳ 745) leaves nothing to sum: the mean, by a conversion that cannot throw in a kernel
+    iszero(p) && return λ isa Base.IEEEFloat ? unsafe_trunc(Int, λ + 0.5) : round(Int, λ)
     cdf = p
     k = 0
-    while u > cdf && k < 1000
+    while u > cdf
         k += 1
         p *= λ / k          # P(k) = P(k-1)·λ/k
-        cdf += p
+        next = cdf + p
+        next > cdf || break    # rounding leaves the sum short of 1, so `u` can lie above it
+        cdf = next
     end
     return k
 end
@@ -87,7 +96,7 @@ end
 A Poisson(λ) draw keyed by `(seed, step, entity)`: a pure function (one counter-based
 uniform), identical across threads and iteration order. For per-neuron external drive.
 """
-@inline draw_poisson(λ::Real, seed::Unsigned, step::Integer, entity::Integer) =
+@inline draw_poisson(λ::Real, seed::Integer, step::Integer, entity::Integer) =
     poisson_count(λ, draw_uniform(Float64, seed, step, entity, 0))
 
 """
@@ -96,7 +105,7 @@ uniform), identical across threads and iteration order. For per-neuron external 
 The ensemble-batched Poisson draw: an independent reproducible stream per `batch` (see the
 5-arg [`draw_uniform`](@ref)). `batch = 0` reproduces the 4-arg bits.
 """
-@inline draw_poisson(λ::Real, seed::Unsigned, step::Integer, entity::Integer, batch::Integer) =
+@inline draw_poisson(λ::Real, seed::Integer, step::Integer, entity::Integer, batch::Integer) =
     poisson_count(λ, draw_uniform(Float64, seed, step, entity, batch))
 
 """
@@ -111,7 +120,7 @@ stream; for the SDE noise term, use a `seed` distinct from any Poisson drive. Th
 only (one normal per call), matching the one-draw-per-neuron-per-step shape of the drive.
 """
 @inline function draw_normal(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer
     ) where {T <: AbstractFloat}
     return draw_normal(T, seed, step, entity, 0)
 end
@@ -124,7 +133,7 @@ Philox counter word, as in the 5-arg [`draw_uniform`](@ref)). `batch = 0` reprod
 bits exactly.
 """
 @inline function draw_normal(
-        ::Type{T}, seed::Unsigned, step::Integer, entity::Integer, batch::Integer
+        ::Type{T}, seed::Integer, step::Integer, entity::Integer, batch::Integer
     ) where {T <: AbstractFloat}
     key = _rng_key(seed, entity)
     x1, x2 = philox((key,), (step % UInt64, batch % UInt64), Val(10))   # both words (x2 unused by draw_uniform)

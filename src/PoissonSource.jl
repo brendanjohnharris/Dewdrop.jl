@@ -68,7 +68,11 @@ struct PoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, T} <: Abs
     p_spike::T
     seed::UInt64
 end
-Adapt.@adapt_structure PoissonSourceState
+# `buf` is taken from the adapted `inner`: adapted by itself it would be a copy that nothing delivers from
+function Adapt.adapt_structure(to, s::PoissonSourceState)
+    inner = adapt(to, s.inner)
+    return PoissonSourceState(inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), s.p_spike, s.seed)
+end
 
 function _make_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, dt) where {T}
     ext = _resolve_delays(syn.extconn, dt)                    # ms → steps at the solve dt
@@ -138,6 +142,12 @@ is_source_synapse(::SpikeSourceArray) = true
 # `_synprestep!` reads column `n + 1` every step, so a pattern shorter than the run is a BoundsError
 # deep in the loop. Say so at init instead, as `stim_validate` does for TimedArray.
 function _check_synapse(s::SpikeSourceArray, nsteps)
+    size(s.spikes, 1) == npre(s.extconn) || throw(         # a single row would broadcast to every source
+        ArgumentError(
+            "SpikeSourceArray pattern has $(size(s.spikes, 1)) rows but `extconn` has $(npre(s.extconn)) sources " *
+                "(need one row per source)"
+        )
+    )
     L = size(s.spikes, 2)
     L ≥ nsteps || throw(
         ArgumentError(
@@ -156,7 +166,11 @@ struct SpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV, SP} <:
     spiked::MV       # per-source firing-mask scratch (length n_ext), filled from `spikes` each step
     spikes::SP       # device n_ext × nsteps replay pattern
 end
-Adapt.@adapt_structure SpikeSourceArrayState
+function Adapt.adapt_structure(to, s::SpikeSourceArrayState)   # `buf` as in `PoissonSourceState`
+    inner = adapt(to, s.inner)
+    return SpikeSourceArrayState(inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.spikes))
+end
+_step_limit(s::SpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 
 function _make_synstate(arch, syn::SpikeSourceArray, conn, ::Type{T}, N, dt) where {T}
     ext = _resolve_delays(syn.extconn, dt)
@@ -189,3 +203,8 @@ end
 @inline _accumulate!(s::SpikeSourceArrayState, gtot, itot, V) = _accumulate!(s.inner, gtot, itot, V)
 @inline _decay!(s::SpikeSourceArrayState) = _decay!(s.inner)
 @inline _syn_one(s::SpikeSourceArrayState, i, n, v0, vj, gtot, itot) = _syn_one(s.inner, i, n, v0, vj, gtot, itot)
+
+# monitors: `Trace(:Isyn; projection = j)` of a drive reads the wrapped synapse (as for the plastic wrappers)
+@inline _syn_acc(
+    s::Union{PoissonSourceState, SpikeSourceArrayState, BatchedPoissonSourceState, BatchedSpikeSourceArrayState}
+) = _syn_acc(s.inner)

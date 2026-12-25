@@ -63,3 +63,23 @@ end
     end
     @test @allocated(step!(ci)) == 0
 end
+
+# Step `n` begins at `tspan[1] + n*dt`; a window that is not a whole number of steps is rounded at its end.
+@testset "a run starts at tspan[1] and ends with a step" begin
+    lif(T) = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))
+    solved(tspan, dt; kw...) = solve(DewdropNetwork(lif(typeof(dt)), 2; input = 0, tspan), FixedStep(dt); kw...)
+    for kw in ((;), (; batch = 2))
+        @test solved((0.0, 10.04), 0.1; kw...).tspan == (0.0, 100 * 0.1)
+        @test solved((0.0, 9.96), 0.1; kw...).tspan == (0.0, 100 * 0.1)
+        @test solved((5.0, 15.04), 0.1; kw...).tspan == (5.0, 5.0 + 100 * 0.1)
+        for tspan in ((0.0, 0.3), (0.1, 0.7), (100.0, 200.0), (-50.0, 50.0))         # whole numbers of steps
+            @test solved(tspan, 0.1; kw...).tspan == tspan
+            @test solved(Float32.(tspan), 0.1f0; kw...).tspan == Float32.(tspan)
+        end
+    end
+    # a run stopped early covers the steps it took
+    integ = init(DewdropNetwork(lif(Float64), 2; input = 0, tspan = (5.0, 15.0)), FixedStep(0.1))
+    foreach(_ -> step!(integ), 1:30)
+    @test integ.t ≈ 8.0
+    @test DewdropSolution(integ).tspan == (5.0, integ.t)
+end

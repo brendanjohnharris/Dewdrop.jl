@@ -5,9 +5,10 @@ CurrentModule = Dewdrop
 # Inputs & stimuli
 
 Every external input to a network (a constant current, a Poisson background drive, membrane noise, a
-time-varying waveform, a replayed spike train) is an `AbstractStimulus` applied at one point in the
-per-neuron step. The three most common are exposed as keyword sugar on [`DewdropNetwork`](@ref) and the
-builder; everything else is passed through `stimuli =`.
+time-varying waveform) is an `AbstractStimulus` applied at one point in the per-neuron step; only [replayed
+spikes](#Spike-replay) and the Poisson sources of `drive!` with a synapse arrive through a projection. The three
+most common stimuli are keywords of [`DewdropNetwork`](@ref); the others are passed through `stimuli =`. A builder
+takes stimuli with the `input` of [`population!`](@ref), [`drive!`](@ref), and [`stimulate!`](@ref).
 
 | Kwarg | Lowers to | Point |
 |:---|:---|:---|
@@ -180,7 +181,7 @@ fig
 ## Spike replay
 
 [`SpikeSourceArray`](@ref) replays a fixed spike pattern (an `n_ext × nsteps` boolean matrix) through virtual
-sources wired by an external connectome, delivering through any synapse model with per-edge delays (the
+sources wired by an `n_ext × N` connectome, delivering through any synapse model with per-edge delays (the
 deterministic sibling of [`PoissonSource`](@ref)). It routes through the same scatter/delay pipeline as real
 spikes, so the postsynaptic kinetics are exactly the wrapped synapse's.
 
@@ -213,4 +214,6 @@ DewdropNetwork(m, N; input = fill(0.1, N), tspan = tspan,
   `FunctionalCurrent` is GPU-safe when its function is isbits; capture only isbits data (avoid closing
   over a host array; use a `TimedArray` for tabulated data).
 - **Validation.** Shapes are checked against `(N, nsteps)` at `init`, so a too-short `TimedArray`, or a
-  current or rate array of the wrong size, raises a clear error before the run.
+  current or rate array of the wrong size, raises a clear error before the run. So does a [`PoissonDrive`](@ref) or
+  [`InhomogeneousPoisson`](@ref) with a mean, `rate · dt`, of 700 or more events per step, unless its rate is a
+  function.

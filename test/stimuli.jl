@@ -104,6 +104,20 @@ const SARCH = Dewdrop.CPU()
             solve(pf, FixedStep(dt); backend = Fused()).spike_count
     end
 
+    @testset "a Poisson mean of 700 events per step is refused (batch = $batch)" for batch in (nothing, 2)
+        start(s) = init(DewdropNetwork(_slif(), 3; input = 0.0, tspan = (0.0, 1.0), stimuli = (s,)), FixedStep(0.1); batch)
+        for stimulus in (
+                r -> PoissonDrive(; rate = r, weight = 0.1),
+                r -> InhomogeneousPoisson(r; weight = 0.1),
+                r -> InhomogeneousPoisson([0.0, 0.0, r]; weight = 0.1),
+                r -> InhomogeneousPoisson([zeros(3, 9) fill(r, 3)]; weight = 0.1),
+            )
+            @test_throws ArgumentError start(stimulus(7000.0))
+            @test start(stimulus(6999.0)).nsteps == 10
+        end
+        @test start(InhomogeneousPoisson(Any[1, 2.0, 3.0f0]; weight = 0.1)).nsteps == 10
+    end
+
     @testset "SpikeSourceArray: replay, deterministic, generic synapse, batched" begin
         N = 4; dt = 0.1; tspan = (0.0, 200.0); nsteps = 2000
         extconn = Dewdrop.SparseCSR(SARCH, [(1, 1, 25.0, 1)]; npre = 1, npost = N)   # 1 source → neuron 1
@@ -194,9 +208,35 @@ end # testset
     @test run(mk(stimuli = (wn,))) == run(mk(noise = wn))            # same physics either route
     pd = PoissonDrive(; rate = 0.5, weight = 0.4)
     @test run(mk(stimuli = (pd,))) == run(mk(drive = pd))
+    @test run(mk(stimuli = wn)) == run(mk(stimuli = [wn])) == run(mk(noise = wn)) > 0   # alone or in any collection
+    @test run(mk(stimuli = pd)) == run(mk(drive = pd))
 
-    # a non-stimulus in the tuple says so, at construction
+    # a non-stimulus says so, at construction
     @test_throws ArgumentError mk(stimuli = (1.0,))
+    @test_throws ArgumentError mk(stimuli = m)
+end
+
+# A custom stimulus that reads the parameters of its neuron. Merged and swept models hand it their wrapper otherwise.
+struct LeakPull{P} <: Dewdrop.AbstractStimulus end
+Dewdrop.stim_point(::Type{LeakPull{P}}) where {P} = Val(P)
+Dewdrop.stim_current(::LeakPull, x) = 0.5 * (x.m.EL - x.v)
+Dewdrop.stim_kick(::LeakPull, x) = 0.01 * (x.m.EL - x.v)
+Dewdrop.stim_conductance(::LeakPull, x) = (0.5, 0.5 * x.m.EL)
+
+@testset "a :$P stimulus sees the model of its own neuron" for P in (:current, :kick, :conductance)
+    N = 5; EL = collect(range(-68.0, -60.0; length = N)); alg = FixedStep(0.1)
+    model(; τ = 20.0, EL = -65.0) = LIF(; τ, EL, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
+    mk(m) = DewdropNetwork(m, N; input = 40.0, tspan = (0.0, 100.0), stimuli = LeakPull{P}())
+    run(m; kw...) = solve(mk(m), alg; v0 = -65.0, record = (; V = Trace(:V)), progress = false, kw...)
+    V = run(Heterogeneous(model(); EL)).record.V.data
+    @test all(i -> V[i, :] == run(model(; EL = EL[i])).record.V.data[i, :], 1:N)
+    τs = [10.0, 20.0]
+    own = [run(model(; τ)).spike_count for τ in τs]
+    @test own[1] != own[2]
+    for mode in (:fused, :multirun, :block)
+        bs = solve(batch([mk(model(; τ)) for τ in τs]), alg; mode, v0 = -65.0, progress = false)
+        @test bs[1] == own[1] && bs[2] == own[2]
+    end
 end
 
 @testset "TimedArray `as` is validated" begin
@@ -281,5 +321,97 @@ end
             @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(sz))), FixedStep(dt); batch = 2)
         end
         @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))
+        for sz in ((N, 2), (N, 0)), prob in (net(ones(sz), nothing), net(0.0, ConstantCurrent(ones(sz))))
+            @test_throws "pass `batch = $(sz[2])`" solve(prob, FixedStep(dt))         # a column per member
+        end
+        @test solve(net(ones(N, 1), nothing), FixedStep(dt)).nsteps == solve(net(1.0, nothing), FixedStep(dt)).nsteps
+        odd = DewdropNetwork(m, N; input = 0.0, noise = ConstantCurrent(ones(N, 1)), tspan = (0.0, 100.0))
+        @test_throws ArgumentError solve(odd, FixedStep(dt); batch = 2)               # `noise` takes any stimulus
+        @test_throws ArgumentError solve(batch([odd, odd]), FixedStep(dt))
+    end
+
+    @testset "`drive` takes a PoissonDrive alone" begin
+        prob = DewdropNetwork(m, N; input = 0.0, drive = ConstantCurrent(1.0), tspan = (0.0, 100.0))
+        for kw in ((;), (; batch = 2))
+            @test_throws "give a ConstantCurrent through `stimuli =`" solve(prob, FixedStep(dt); kw...)
+        end
+        for mode in (:shared, :multirun, :block)
+            @test_throws "give a ConstantCurrent through `stimuli =`" solve(batch([prob, prob]), FixedStep(dt); mode)
+        end
+    end
+end
+
+# Tabulated inputs hold one value per step and are read without a bounds check.
+@testset "a step past the end needs data in the input tables" begin
+    ext = Dewdrop.SparseCSR(SARCH, [(1, 1, 1.0, 1)]; npre = 1, npost = 3)
+    inputs(L) = (
+        (; stimuli = TimedArray(ones(L))), (; stimuli = TimedArray(ones(3, L); as = :kick)),
+        (; stimuli = InhomogeneousPoisson(ones(3, L); weight = 0.1)),
+        (; projection = Projection(SpikeSourceArray(DeltaSynapse(), ext, trues(1, L)), Dewdrop._empty_csr(SARCH, 3))),
+    )
+    for L in (10, 12), input in inputs(L), kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+        integ = init(DewdropNetwork(_slif(), 3; input = 0.0, tspan = (0.0, 1.0), input...), FixedStep(0.1); kw...)
+        foreach(_ -> step!(integ), 1:L)                      # a table may be longer than the run
+        @test_throws "cannot take step $(L + 1): the run was set up for 10 steps" step!(integ)
+        @test integ.n == L
+    end
+end
+
+# The time of step `n` is `tspan[1] + n*dt`, whichever backend takes the step.
+@testset "a stimulus sees the time from the start of the run" begin
+    function input_at(stimuli, tspan; kw...)
+        prob = DewdropNetwork(_slif(), 1; input = 0.0, tspan, stimuli)
+        return vec(solve(prob, FixedStep(0.1); record = (i = Trace(:itot),), kw...).record.i.data)
+    end
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
+        clock(tspan) = input_at(FunctionalCurrent(t -> t), tspan; kw...)
+        @test clock((0.0, 10.04)) ≈ 0.1 .* (0:99)
+        @test clock((5.0, 15.0)) ≈ 5.0 .+ 0.1 .* (0:99)
+        for tspan in ((0.0, 0.3), (0.0, 10.04), (0.1, 0.7), (5.0, 15.04))
+            @test first(clock(tspan)) == tspan[1]
+        end
+        @test input_at(step_input(; amplitude = 2.0), (0.0, 0.3); kw...) == [2.0, 2.0, 2.0]      # on from the first step
+        @test input_at(pulses(; amplitude = 2.0, period = 0.3, width = 0.15), (0.0, 0.6); kw...) == [2.0, 2.0, 0.0, 2.0, 2.0, 0.0]
+
+        # 0.01f0 is a little less than 0.01, but step 50 of a run from -0.5 starts at 0
+        prob = DewdropNetwork(
+            Dewdrop.convertfloat(Float32, _slif()), 1;
+            input = 0.0f0, tspan = (-0.5f0, 0.5f0), stimuli = step_input(; amplitude = 2.0f0)
+        )
+        i = vec(solve(prob, FixedStep(0.01f0); record = (i = Trace(:itot),), kw...).record.i.data)
+        @test i == [zeros(50); fill(2, 50)]
+    end
+end
+
+@testset "convertfloat keeps the application point of a TimedArray" begin
+    for as in (:current, :kick), data in (ones(100), ones(4, 100))
+        ta = Dewdrop.convertfloat(Float32, TimedArray(data; as))
+        @test ta isa TimedArray{as}
+        @test eltype(ta.data) === Float32
+    end
+    # through a network specification: a kick of 25 mV per step fires at every step without a refractory period
+    nb = network(; tspan = (0.0, 10.0))
+    population!(nb, :E, LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0), 4; input = 0.0)
+    stimulate!(nb, TimedArray(fill(25.0, 100); as = :kick))
+    sol = solve(Dewdrop.convertfloat(Float32, freeze(nb)), FixedStep(0.1); progress = false)
+    @test eltype(sol.state.state.V) === Float32
+    @test sol.spike_count == fill(100, 4)
+    converted = solve(build(Dewdrop.convertfloat(Float32, nb)), FixedStep(0.1); progress = false)     # and the builder itself
+    @test eltype(converted.state.state.V) === Float32 && converted.spike_count == sol.spike_count
+end
+
+@testset "integer parameters of a stimulus become floats" begin
+    @test PoissonDrive(; rate = 2, weight = 1) === PoissonDrive(; rate = 2.0, weight = 1.0)
+    @test PoissonDrive(; rate = 2, weight = 0.5f0) isa PoissonDrive{Float32}
+    @test WhiteNoise(3) === WhiteNoise(3.0)
+    @test InhomogeneousPoisson(2; weight = 1) === InhomogeneousPoisson(2.0; weight = 1.0)
+    @test FunctionalConductance(t -> t; Erev = 0).Erev === 0.0
+    shapes(x) = (
+        ramp(; t1 = x(10), to = x(5)), step_input(; amplitude = x(3)), sinusoid(; amplitude = x(2), freq = x(1)),
+        pulses(; amplitude = x(1), period = x(10), width = x(2)),
+    )
+    for (ints, floats, singles) in zip(shapes(Int), shapes(Float64), shapes(Float32))
+        @test all(t -> ints.f(1, t) === floats.f(1, t), (0.0, 0.3, 5.0))
+        @test singles.f(1, 0.3f0) isa Float32                # the default `t0`, `base`, … are no `Float64`
     end
 end

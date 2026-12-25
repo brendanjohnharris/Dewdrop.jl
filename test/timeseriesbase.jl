@@ -27,6 +27,13 @@ using TimeseriesBase
         @test collect(val(dims(vts, Dewdrop.Neuron))) == [2, 5, 7]
     end
 
+    @testset "probe → Time × unit" begin
+        pr = solve(prob, FixedStep(0.1); record = (p = Probe(integ -> integ.state.state.V[2:4]; n = 3),))
+        pts = Timeseries(pr, :p)
+        @test parent(pts) == permutedims(sol.record.V.data[2:4, :])
+        @test collect(val(dims(pts, Dewdrop.Neuron))) == [1, 2, 3]
+    end
+
     @testset "aggregate → univariate Time series" begin
         agg = solve(prob, FixedStep(0.1); record = (meanV = Aggregate(Trace(:V), :mean),))
         ts = Timeseries(agg, :meanV)

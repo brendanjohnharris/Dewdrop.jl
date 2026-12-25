@@ -21,7 +21,8 @@ populations with different parameters, or any per-neuron heterogeneity. Fill arr
 [`per_neuron`](@ref) + the counter RNG. Requires the canonical schedule (runs via the fused megakernel).
 
 As one group of a [`MultiModel`](@ref) the arrays still span the whole population (length `N`, indexed
-by the flat neuron index), not just the group's range; entries outside the group are never read.
+by the flat neuron index), not just the group's range; entries outside the group are never read. In
+[`population!`](@ref) they may span that population only.
 """
 struct Heterogeneous{M <: AbstractNeuronModel, NT <: NamedTuple} <: AbstractNeuronModel
     base::M

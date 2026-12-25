@@ -54,6 +54,22 @@ using ForwardDiff
         @test loss(R) < l0 / 5                                 # ≥5× loss reduction
     end
 
+    @testset "refractory period lasts ceil(tref / dt) steps (dt = $dt)" for dt in (0.05, 0.1, 0.25, 0.5, 1.0)
+        # β this large saturates the surrogate at exactly 0 and 1; anything in between would re-arm the timer
+        function clamped(R::T, tref) where {T}
+            m = LIF(; τ = T(20.0), EL = T(0.0), Vθ = T(20.0), Vr = T(0.0), R = R, tref = T(tref))
+            net = DewdropNetwork(m, 1; input = T(1.0e6), tspan = (0.0, 3 * (tref + 2dt)))     # refires on its first free step
+            integ = init(net, FixedStep(dt); backend = Differentiable(; β = 200.0))
+            spikes = [(step!(integ); ForwardDiff.value(only(integ.spiked))) for _ in 1:integ.nsteps]
+            return unique(diff(findall(==(1), spikes))) .- 1
+        end
+        trefs = 0.5:0.5:20.0
+        expected = [[ceil(Int, rationalize(t) / rationalize(dt))] for t in trefs]
+        for R in (1.0, 1.0f0, ForwardDiff.Dual(1.0, 1.0))
+            @test clamped.(R, trefs) == expected
+        end
+    end
+
     @testset "connected surrogate-gradient training (trainable weights)" begin
         # a recurrent CUBA net at surrogate-training params. The whole net is built at eltype T so a
         # ForwardDiff `Dual` flows through the state, the synapse accumulators, the delay ring, and the
@@ -106,6 +122,14 @@ using ForwardDiff
         # the surrogate sums fractional spikes, so it does not match the hard count; what must hold is
         # that the drive actually reaches the membrane, i.e. more drive gives more surrogate spiking.
         @test driven(300.0, Differentiable()) > driven(200.0, Differentiable())
+    end
+
+    @testset "an input from the start of the run includes the first step" begin
+        function trace(; kw...)
+            prob = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0), 2; tspan = (0.0, 0.3), kw...)
+            return solve(prob, FixedStep(0.1); backend = Differentiable(), record = (V = Trace(:V),)).record.V.data
+        end
+        @test trace(; input = 0.0, stimuli = step_input(; amplitude = 30.0)) == trace(; input = 30.0)
     end
 
     @testset "error paths (CPU-only, no plastic projections, canonical for now)" begin

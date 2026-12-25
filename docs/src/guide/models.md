@@ -49,8 +49,8 @@ julia> Dewdrop.statevars(AdEx)
 LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
 ```
 
-Spike when `V ≥ Vθ`, reset to `Vr`, then hold for the absolute refractory period `tref`. State: `V`,
-`refrac`.
+Spike when `V ≥ Vθ`, reset to `Vr`, then hold for the absolute refractory period `tref`, rounded up to whole
+steps. State: `V`, `refrac`.
 
 ### AdaptLIF
 
@@ -192,6 +192,18 @@ reproduce the BrainPy/Brian frozen-current integration; prefer the exact [`DualE
 Choose CUBA for the simplest linear coupling, COBA when the reversal-dependent shunt matters (the
 usual choice for biophysical E/I networks), and delta for analytically tractable Brunel-style nets
 where the weight is the PSP amplitude directly.
+
+### Accuracy of the time step
+
+Every synaptic variable is held during a step at its value after delivery, and decays at the end of the step.
+With a single exponential, the response to a spike therefore begins one step earlier than in Brian2; a delay
+that is one step longer restores the onset. The synaptic current (or conductance), summed over time, is larger
+than in the exact solution by the factor `(dt/τ) / (1 - exp(-dt/τ))`, and the peak of the response to a weak input
+by nearly the same factor: 1.01 for `dt = 0.1` ms and `τ = 5` ms, and 1.10 for `dt = 1` ms.
+
+With two exponentials a spike adds no conductance in the step of its delivery, so the response does not begin
+early, and the errors of rise and decay largely cancel. For `τr = 1` ms, `τd = 5` ms, and a membrane time constant
+of 20 ms, the peak response to a weak input is 0.02% too small with `dt = 0.1` ms and 1.5% with `dt = 1` ms.
 
 ## Switching to single precision
 

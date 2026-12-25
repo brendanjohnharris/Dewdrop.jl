@@ -52,10 +52,10 @@ scalar math exactly** so it stays spike-identical.
 
 ```julia
 using LoopVectorization
-import Dewdrop: turbo_kernel
+import Dewdrop: turbo_kernel, _refrac_arm
 
 # register it
-turbo_kernel(::Type{MyLIF}) = _turbo_mylif!
+turbo_kernel(::Type{<:MyLIF}) = _turbo_mylif!
 
 function _turbo_mylif!(integ)
     st = integ.state.state
@@ -63,16 +63,18 @@ function _turbo_mylif!(integ)
     itot, gtot, dt = integ.itot, integ.gtot, integ.dt
     m = integ.model::MyLIF
     z = zero(eltype(V))
+    tref, h = _refrac_arm(m.tref, dt), dt / 2              # a whole number of steps
     @turbo for i in eachindex(V)
         v = V[i]; r = refrac[i]; it = itot[i]; gt = gtot[i]
         denom = 1 + m.R * gt
         V∞  = (m.EL + m.R * it) / denom
         v_adv = V∞ + (v - V∞) * exp(-dt * denom / m.τ)     # the exact propagator
         v1 = ifelse(r > z, m.Vr, v_adv)                    # refractory clamp
-        r1 = max(r - dt, z)
+        rd = r - dt
+        r1 = ifelse(rd > h, rd, z)                         # less than half a step left is rounding
         s  = (r1 ≤ z) & (v1 ≥ m.Vθ)                        # threshold
         V[i]      = ifelse(s, m.Vr, v1)
-        refrac[i] = ifelse(s, m.tref, r1)
+        refrac[i] = ifelse(s, tref, r1)
         spiked[i] = s
         spk[i]   += s                                      # always-on spike count
     end

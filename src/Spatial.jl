@@ -90,7 +90,7 @@ distance-kernel, ring and grid topologies.
 """
 function distance_prob(
         arch::AbstractArchitecture, positions; kernel, weight, delay,
-        seed::Unsigned, allow_self::Bool = false, period = nothing,
+        seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     npost = length(positions)
@@ -105,6 +105,7 @@ function distance_prob(
     for pre in sources
         w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
         d = _delayval(delay isa Function ? delay(pre) : delay)         # ms or steps; resolved at init
+        _check_delay_unit(d, dtype <: Integer)
         ppos = positions[pre]
         for post in targets
             (!allow_self && pre == post) && continue
@@ -125,7 +126,7 @@ with [`distance_prob`](@ref)/[`distance_fixed_count`](@ref) for the random-place
 spatial network (e.g. a randomly placed inhibitory population). `sort=true` lexicographically sorts the
 points.
 """
-function random_positions(N::Integer, domain::Tuple; seed::Unsigned, sort::Bool = false)
+function random_positions(N::Integer, domain::Tuple; seed::Integer, sort::Bool = false)
     D = length(domain)
     pseed = domain_seed(seed, DOMAIN_POSITIONS)   # independent of the connectivity builders' streams
     pts = [ntuple(d -> Float64(domain[d]) * draw_uniform(Float64, pseed, i, d), D) for i in 1:Int(N)]
@@ -189,12 +190,12 @@ Distance-dependent connectivity with an exact total edge `count`: samples `count
 without replacement, with probability ∝ `kernel(distance(positions[pre], positions[post]))`, via the
 Gumbel-max top-k trick (`score = log p + Gumbel`, keep the top `count`), reproducibly from the
 counter-based RNG. Unlike per-pair Bernoulli [`distance_prob`](@ref) (random edge count), this fixes
-the count exactly: a fixed-degree connectivity. `sources`/`targets` restrict the pair set; pairs
+the total exactly; the degrees of the neurons still vary. `sources`/`targets` restrict the pair set; pairs
 with zero kernel probability are never selected. O(|sources|·|targets|) time, O(count) memory.
 """
 function distance_fixed_count(
         arch::AbstractArchitecture, positions; kernel, count, weight, delay,
-        seed::Unsigned, allow_self::Bool = false, period = nothing,
+        seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     cnt = Int(count)
@@ -235,6 +236,7 @@ function distance_fixed_count(
         pre, post = h.pre[k], h.post[k]
         w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
         d = _delayval(delay isa Function ? delay(pre) : delay)         # ms or steps; resolved at init
+        _check_delay_unit(d, dtype <: Integer)
         push!(edges, (pre, post, w, d))
     end
     sort!(edges; by = e -> (e[1], e[2]))                      # CSR order (by source, then target)

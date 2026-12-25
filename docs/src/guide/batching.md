@@ -40,7 +40,8 @@ sol.record              # NamedTuple of batched monitor results (B is the middle
 Each member draws its drive and SDE noise from an independent, bit-reproducible counter-based stream
 (the Philox high counter word keys per member; see [reproducibility](#Reproducibility)). The batched
 path is always the fused megakernel, so `backend` does not apply; the architecture (`CPU()`/`GPU()`
-on the [`DewdropNetwork`](@ref)) still selects where state lives.
+on the [`DewdropNetwork`](@ref)) still selects where state lives. The spikes of a [`drive!`](@ref)
+source follow its seed alone, so they are the same for all members.
 
 ### Per-member variation
 
@@ -50,7 +51,10 @@ on the [`DewdropNetwork`](@ref)) still selects where state lives.
 | `input` | scalar, `(N,)` vector, or `(N, B)` matrix | the external current per member |
 | `v0` | scalar, `(lo, hi)`, `(N,)` vector, or `(N, B)` matrix | the initial voltage per member |
 | `model_overrides` | `NamedTuple` of length-`B` (per member) or `(N, B)` (per neuron and member) arrays | neuron-model fields |
-| `syn_overrides` | `NamedTuple` keyed by projection index `→ (; field = vec)` | scalar synapse params (dual-exp COBA family) |
+| `syn_overrides` | `Dict` from projection index to `(; field = vec)`, or a (named) tuple of these in projection order, with length-`B` vectors | synapse parameters |
+
+An unknown field or projection, and an array of another size, are refused at `init`. So is a sweep in
+which the rise and decay times of a dual-exponential synapse become equal.
 
 A parameter sweep is just an override array. To sweep an external current over members:
 
@@ -79,7 +83,9 @@ The shared-connectome design rejects what cannot be tensorised over a single CSR
 - connectivity *structure* and per-synapse *delays* must be identical across the batch;
 - [`MultiModel`](@ref) (several model groups) is not supported; use the block-diagonal batch;
 - [`STDP`](@ref) is not supported, as each member would need its own weights; run `B` sequential
-  solves, or the block batch. [`STD`](@ref) keeps the weights fixed and is supported.
+  solves, or the block batch. [`STD`](@ref) keeps the weights fixed and is supported;
+- a [`Schedule`](@ref) other than the default is not supported; use a multi-run (`mode = :multirun` of
+  [`batch`](@ref)).
 
 A single-group [`Heterogeneous`](@ref) model *is* supported (it resolves per neuron through the same
 megakernel seam).
@@ -97,13 +103,15 @@ deterministic at any thread count.
 ## Block-diagonal batch
 
 [`batch`](@ref) builds a [`NetworkBatch`](@ref) from members that may differ in model, weights,
-delays, or topology. Solving stacks them into one block-diagonal [`DewdropNetwork`](@ref) and returns
-a [`BatchSolution`](@ref); per-member results are addressed by index.
+delays, or topology. Solving stacks them into one block-diagonal [`DewdropNetwork`](@ref), or picks a
+cheaper mode if they share a connectome, and returns a [`BatchSolution`](@ref); per-member results are
+addressed by index.
 
 ```julia
 nb = batch([net1, net2, net3])              # explicit members (networks or specs)
-nb = batch(base; gK = [4.0, 6.0, 8.0])      # parameter sweep over a base model/spec/network
-nb = batch(base; gK = gs, τw = ts, cartesian = true)  # Cartesian product of the sweeps
+nb = batch(net; τ = [10.0, 20.0, 30.0])     # parameter sweep over a built network
+nb = batch(net; input = Is, τ = τs, cartesian = true)  # Cartesian product of the sweeps
+nb = batch(spec; seed = 1:8)                # sweep a keyword of a deferred spec
 nb = batch((b, i) -> perturb(b, i), base; n = 16)     # generator: member i is f(base, i)
 
 nmembers(nb)                                 # B
@@ -114,17 +122,32 @@ firing_rate(bs)       # Vector of per-member per-cell rates
 firing_rate(bs, 2)    # member 2's rates
 ```
 
+A sweep over a built network sets `input` or a parameter of its neuron model, for every neuron. To
+vary one population of several, or a frozen builder, use a generator.
+
 `solve(::NetworkBatch, …; mode = :auto)` routes by what varies (force a mode with `mode = …`):
 
 | mode | when | how |
 |---|---|---|
 | `:shared` | same model + connectome, vary input | the fused `(N, B)` ensemble above |
-| `:multirun` | shared connectome, per-member model | `B` scalar solves sharing the connectome array (threaded over members) |
-| `:fused` | shared connectome, uniform model *type*, per-member params | one fused `(N, B)` launch with per-member overrides |
-| `:block` | distinct topology | block-diagonal stack, one scalar solve |
+| `:multirun` | shared connectome, and members that differ in model *type*, subpopulations, or a [`Heterogeneous`](@ref) model, or that have a [`MultiModel`](@ref); any schedule other than the default | `B` scalar solves sharing the connectome array (threaded over members) |
+| `:fused` | shared connectome, uniform plain model *type*, per-member params | one fused `(N, B)` launch with per-member overrides |
+| `:block` | distinct topology, or [`STDP`](@ref) | block-diagonal stack, one scalar solve |
 
 The realised mode is `bs.mode`; the underlying solution(s) are in `bs.raw` for full access (e.g. the
 block solution exposes `memberB` subpopulations via `bs.raw[:member2]`).
+
+A member gives the same result in every mode. Its stimuli see its own neuron indices, and it draws its
+random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensemble batch: member 1
+equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the same draws. Besides
+the forms above, `v0` may be one vector over the neurons of all members in a row.
+
+The members must have the same drive, noise, stimuli, schedule, and time window (`tspan` sets it for all
+of them). A forced mode refuses members that it cannot hold, such as different connectomes in `:shared`.
+
+In the block network, equal neuron models stay one model, and models of one type merge into one
+[`Heterogeneous`](@ref), so the neurons of all members advance in one kernel launch. If the types differ, as
+in a [`MultiModel`](@ref), each group keeps its own launch.
 
 ## When to use which
 

@@ -19,7 +19,8 @@ abstract type AbstractConnectivity end
     SparseCSR(arch, edges; npre, npost)
 
 Compressed-sparse-row connectivity grouped by presynaptic neuron. `edges` is a
-collection of `(pre, post, weight, delay_steps)` tuples; out-edges of presynaptic
+collection of `(pre, post, weight, delay)` tuples, with every `delay` in steps (an integer
+or [`steps`](@ref)) or every `delay` in ms (a float); out-edges of presynaptic
 neuron `i` occupy `rowptr[i]:rowptr[i+1]-1` of the parallel `post` / `weight` /
 `delay` arrays, in the order given. Arrays are allocated through `arch`.
 """
@@ -57,7 +58,8 @@ end
 
 An explicit synaptic delay of `n` integer time steps (units of `dt`), bypassing the default millisecond
 interpretation: e.g. `delay = steps(5)`. A bare number is a delay in milliseconds. Requires `n ≥ 1`
-(the fixed-step engine delivers in the next step, so it cannot represent a within-step delay).
+(the fixed-step engine delivers in the next step, so it cannot represent a within-step delay). The delays of
+one connectome share a unit, so a `delay` function returns `steps(n)` for every neuron or for none.
 """
 steps(n::Integer) = n ≥ 1 ? Steps(Int(n)) :
     throw(ArgumentError("steps(n) requires n ≥ 1 (the fixed-step engine cannot deliver within a step); got $n"))
@@ -70,6 +72,13 @@ export steps
 # is a step count, a Float is ms; a `Steps` wrapper (hand-built edges) is unwrapped to its Int step count.
 @inline _edgedelay(d::Steps) = d.n
 @inline _edgedelay(d::Real) = d
+# A connectome holds its delays in one unit, that of the first edge: a delay in the other would be read in it.
+_check_delay_unit(d, insteps::Bool) = (d isa Integer) == insteps || throw(
+    ArgumentError(
+        "delays mix milliseconds and `steps(n)`: got $(d isa Integer ? "steps($d)" : "$d ms") after a delay in " *
+            "$(insteps ? "steps" : "milliseconds"). Give all delays of a connectome in the same unit."
+    )
+)
 
 function SparseCSR(
         arch::AbstractArchitecture, edges; npre::Integer, npost::Integer,
@@ -81,8 +90,10 @@ function SparseCSR(
     # Validate the edge list here, once: every scatter reads `post[e]` under `@inbounds`, so an
     # out-of-range target would be an out-of-bounds write into the delay ring rather than an error.
     counts = zeros(Int, npre)
+    insteps = isempty(edges) || _edgedelay(edges[1][4]) isa Integer
     for e in edges
         pre, p, d = e[1], e[2], _edgedelay(e[4])
+        _check_delay_unit(d, insteps)
         (1 ≤ pre ≤ npre) || throw(ArgumentError("SparseCSR: edge source $pre is outside 1:$npre"))
         (1 ≤ p ≤ npost) || throw(ArgumentError("SparseCSR: edge target $p is outside 1:$npost"))
         # A 0-step delay deposits into the slot the deliver phase has just cleared this step, so it is
@@ -142,6 +153,26 @@ nedges(c::SparseCSR) = length(c.post)
 # satisfying the synapse-state interface (the real wiring, if any, lives inside the synapse model).
 _empty_csr(arch, N) = SparseCSR(arch, Tuple{Int, Int, Float64, Int}[]; npre = N, npost = N)
 
+# The scatters index by the edge arrays under `@inbounds`, so a connectome of another size than the network's,
+# or an index outside it, would read and write out of bounds. Called once per run, at `init`.
+function _check_wiring(syn, what, conn::SparseCSR, nsrc, ntgt)
+    (npre(conn) == nsrc && npost(conn) == ntgt) || throw(
+        ArgumentError(
+            "the $what of a $(nameof(typeof(syn))) projection is $(npre(conn)) × $(npost(conn)) (sources × targets), " *
+                "but this network needs $nsrc × $ntgt"
+        )
+    )
+    _check_indices(conn.src, nsrc, "the source indices of a projection's $what")
+    _check_indices(conn.post, ntgt, "the target indices of a projection's $what")
+    return nothing
+end
+function _check_indices(idx, n, what)
+    isempty(idx) && return nothing
+    lo, hi = minimum(idx), maximum(idx)
+    (1 ≤ lo && hi ≤ n) || throw(ArgumentError("$what run from $lo to $hi, but must lie in 1:$n"))
+    return nothing
+end
+
 """
     _resolve_delays(conn, dt) -> SparseCSR
 
@@ -193,7 +224,7 @@ for a GPU one), and the result is written back in one bulk `copyto!`, so it work
 """
 function correlate_weights!(
         conn::SparseCSR, J::Real; targets = 1:npost(conn),
-        jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Unsigned, count_empty::Bool = true
+        jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true
     )
     dist in (:gaussian, :lognormal) ||
         throw(ArgumentError("correlate_weights!: dist must be :gaussian or :lognormal (got :$dist)"))
@@ -252,7 +283,7 @@ destination range, so the in-degree normalisation is taken over the actual post 
 `count_empty` selects the zero-in-degree convention (default `true` = BrainPy's `√max(k,1)`; see
 [`correlate_weights!`](@ref)).
 """
-correlate_weights(J::Real; jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Unsigned, count_empty::Bool = true) =
+correlate_weights(J::Real; jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true) =
     (conn, ctx) -> correlate_weights!(conn, J; targets = ctx.targets, jitter = jitter, dist = dist, seed = seed, count_empty = count_empty)
 export correlate_weights
 
@@ -274,7 +305,7 @@ absolute (`1:npre` / `1:npost`). Returns a [`SparseCSR`](@ref).
 """
 function fixed_prob(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, p::Real;
-        weight, delay, seed::Unsigned, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
+        weight, delay, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
         index_type::Type = Int,
     )
     # An empty source or target set admits no edges, and leaves no real index to probe the weight/delay
@@ -306,6 +337,7 @@ function fixed_prob(
     for pre in sources
         w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
         d = _delayval(delay isa Function ? delay(pre) : delay)   # ms (Float) or steps (Int); resolved at init
+        _check_delay_unit(d, dtype <: Integer)
         local_post = 0
         k = 0
         while true

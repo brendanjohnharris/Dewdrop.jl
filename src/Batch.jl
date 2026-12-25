@@ -103,7 +103,12 @@ struct BatchedPoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, ID
     p_spike::T
     seed::UInt64
 end
-Adapt.@adapt_structure BatchedPoissonSourceState
+function Adapt.adapt_structure(to, s::BatchedPoissonSourceState)   # `buf` as in `PoissonSourceState`
+    inner = adapt(to, s.inner)
+    return BatchedPoissonSourceState(
+        inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.srcidx), s.p_spike, s.seed
+    )
+end
 
 # Once per step: which virtual sources fire (counter RNG keyed by (seed, step, source); the same draw in
 # every column), then scatter their events through `extconn` into the wrapped synapse's (N,B,L) ring.
@@ -132,7 +137,13 @@ struct BatchedSpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV,
     spiked::MV        # (n_ext, B) firing-mask scratch, filled from `spikes` each step
     spikes::SP        # n_ext × nsteps shared replay pattern
 end
-Adapt.@adapt_structure BatchedSpikeSourceArrayState
+function Adapt.adapt_structure(to, s::BatchedSpikeSourceArrayState)
+    inner = adapt(to, s.inner)
+    return BatchedSpikeSourceArrayState(
+        inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.spikes)
+    )
+end
+_step_limit(s::BatchedSpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 # `_make_batched_synstate(::SpikeSourceArray)` lives in PoissonSource.jl (which defines the model type, included
 # after this file); it constructs this state, exactly as the Poisson-source builder does.
 
@@ -180,10 +191,24 @@ function _coeffs_col(m, dt, over, b, ::Type{T}) where {T}
     physk = filter(k -> hasfield(typeof(m), k), keys(over))
     coeffk = filter(k -> !hasfield(typeof(m), k), keys(over))
     mb = isempty(physk) ? m : _rebuild_syn(m, NamedTuple{physk}(map(k -> over[k][b], physk)))
+    mb isa Union{DualExpSynapse, FrozenDualExpSynapse} && mb.τr == mb.τd &&      # `_dualexp_a` is NaN there
+        throw(ArgumentError("$(nameof(typeof(mb))) requires τr ≠ τd (got τr = τd = $(mb.τr) for member $b); use an alpha synapse for equal time constants"))
     c = _syn_coeffs(mb, dt, T)
     all(k -> haskey(c, k), coeffk) ||
         error("syn_overrides key(s) $(filter(k -> !haskey(c, k), coeffk)) are neither a field of $(typeof(m)) nor a coefficient $(keys(c))")
     return isempty(coeffk) ? c : merge(c, NamedTuple{Tuple(coeffk)}(map(k -> T(over[k][b]), coeffk)))
+end
+_check_syn_overrides(::Nothing, nproj::Int, B::Int) = nothing
+function _check_syn_overrides(over, nproj::Int, B::Int)
+    for (j, params) in pairs(over isa NamedTuple ? values(over) : over)     # `get` reads a NamedTuple by position
+        j in 1:nproj ||
+            throw(ArgumentError("syn_overrides: $(repr(j)) is not a projection of the network (its projections: $(nproj == 0 ? "none" : join(1:nproj, ", ")))"))
+        for (k, a) in pairs(params)
+            length(a) == B ||
+                throw(DimensionMismatch("syn_overrides[$j]: `$k` must hold one value per member (B = $B), got $(summary(a))"))
+        end
+    end
+    return nothing
 end
 # Rebuild an isbits synapse model with the named fields overridden (positional; no extra dependency). Each
 # overridden value is converted to the field's type, so a Float64 sweep vector rebuilds a Float32 model
@@ -262,6 +287,19 @@ _leaf_model(::Type{Heterogeneous{M, NT}}) where {M, NT} = M
         $(M)($(args...))
     end
 end
+# The kernel ignores an override whose name matches no field and reads the arrays unchecked, so check both here.
+_check_batched_model(m::AbstractNeuronModel, N::Int, B::Int) = _check_hetero(m, N)
+function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
+    _check_hetero(bm.base, N)
+    M = _leaf_model(typeof(bm.base))
+    for (k, a) in pairs(bm.params)
+        hasfield(M, k) ||
+            throw(ArgumentError("model_overrides: `$k` is not a parameter of $(nameof(M)) (its parameters: $(join(fieldnames(M), ", ")))"))
+        (a isa AbstractMatrix ? size(a) == (N, B) : length(a) == B) ||
+            throw(DimensionMismatch("model_overrides: `$k` must hold one value per member (B = $B) or an N × B = $N × $B matrix, got $(summary(a))"))
+    end
+    return nothing
+end
 @inline _resolve(bm::BatchedModel, i, b) = _resolve_member(bm, i, b)
 @inline _resolve(bm::BatchedModel, i) = bm.base
 # 3-arg seam: a scalar / per-neuron model ignores the batch column.
@@ -279,7 +317,8 @@ end
         z = zero(r)
         gtot = zero(eltype(V))
         str = streams[b]                            # this column's counter-RNG stream (batch axis)
-        x0 = stim_ctx(m, v0, i, b, n, t, dt, str)   # :current/:kick/:conductance ctx for cell (i,b)
+        m_i = _resolve(m, i, b)                     # per-(neuron, member) model; `= m` for a scalar model
+        x0 = stim_ctx(m_i, v0, i, b, n, t, dt, str) # :current/:kick/:conductance ctx for cell (i,b)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))          # itot base: first :current assigns
         vj, gtot, itot = _bsyn_contribute(syns, i, b, n, v0, false, gtot, itot)   # accumulate against frozen v0
         Δg, Δi = _stim_gtot(stimuli, x0)            # prescribed :conductance g(t); a strong-zero identity when absent
@@ -288,17 +327,16 @@ end
         _store_accum!(itotarr, i, b, itot)   # materialised only when a monitor reads them back
         _store_accum!(gtotarr, i, b, gtot)   # (`_accum_sinks`, Fused.jl); register-only otherwise
         v = (v0 + vj) + _stim_kick(stimuli, x0)      # :jump synapses, then :kick stimuli → v
-        m_i = _resolve(m, i, b)              # per-(neuron, member) model; `= m` for a scalar model
         # subthreshold (V, aux) advance + per-column SDE noise (refractory clamps V, no noise);
         # `aux` is `nothing` for a V-only model, which then reduces to a plain `membrane_step`.
         w0 = _aux_read(aux, i, b)
         v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, b, n, t, dt, str)))
-        r = max(r - dt, z)
+        r = _refrac_tick(r, dt)
         s = (r ≤ z) & threshold(m_i, v)
         v = ifelse(s, reset_value(m_i), v)
         w_new = _spike_aux(m_i, w_adv, s)
-        r = ifelse(s, refractory(m_i), r)
+        r = s ? _refrac_arm(refractory(m_i), dt) : r         # a branch: the division runs for spiking neurons alone
         V[i, b] = v
         refrac[i, b] = r
         _aux_write!(aux, w_new, i, b)
@@ -454,6 +492,7 @@ mutable struct BatchedIntegrator{M, ST, SM, A, T, BL, C, IT, GT, SY, MO, STR, CO
     const dt::T
     n::Int
     t::T
+    const t0::T                  # start of the run and end of the last step; see DewdropIntegrator
     const tend::T
     const nsteps::Int            # fixed total step count: the loop bound (== monitor buffer width); see DewdropIntegrator
     const arch::A
@@ -525,7 +564,7 @@ end
 
 function _batched_init(
         prob::DewdropNetwork, alg::FixedStep, B::Int;
-        record = nothing, v0 = nothing, v0_seed::Unsigned = 0x05eed00d % UInt64,
+        record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :edge, progress = :auto, syn_overrides = nothing, model_overrides = nothing
     )
@@ -534,6 +573,9 @@ function _batched_init(
     N = prob.n
     dt = T(alg.dt)
     _check_drive(prob.drive, dt)
+    # the megakernel runs the phases of the canonical schedule in one pass
+    prob.schedule == default_schedule() ||
+        throw(ArgumentError("a batched run (`batch = B`) requires the canonical schedule; run the members one by one, or with `mode = :multirun` of a `batch([nets…])`"))
     # A single-group `Heterogeneous` model resolves per-neuron through the `_resolve(m,i,b)` seam the
     # batched megakernel already calls per cell, so it runs in one (N,B) launch (the aux/`w` column and
     # `_resolve` both delegate through `Heterogeneous`). Only a `MultiModel` (several groups) needs the
@@ -553,7 +595,8 @@ function _batched_init(
     # as a non-bitstype argument and fail to compile. (`on_architecture` is a no-op on CPU, so a host
     # override only shows up as a failure on a device.)
     model = (model_overrides === nothing || isempty(model_overrides)) ? prob.model :
-        BatchedModel(prob.model, map(a -> on_architecture(arch, a), model_overrides))
+        BatchedModel(prob.model, map(a -> on_architecture(arch, a isa Number ? fill(a, B) : a), model_overrides))
+    _check_batched_model(model, N, B)
     state = batched_population(arch, model, N, B)
     str = on_architecture(arch, collect(Int, streams === nothing ? (0:(B - 1)) : streams))
     # guard the per-column data shapes against B (the kernel reads streams[b]/input[i,b] @inbounds)
@@ -565,29 +608,32 @@ function _batched_init(
     gtot = fill!(allocate(arch, T, N, B), zero(T))      # record real values per (neuron, member)
     # per-projection batched synapse states; `syn_overrides[j]` (a NamedTuple like `(; a = avec)`) makes
     # chosen scalar params of projection j vary per member (the generic synaptic sweep, e.g. `delta`).
+    _check_syn_overrides(syn_overrides, length(prob.projections), B)
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
+    foreach(p -> _check_projection(p, N), prob.projections)
     syns = ntuple(length(prob.projections)) do j
         p = prob.projections[j]
         _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
     end
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
-    for c in (inp, (s.input for s in prob.stimuli if s isa ConstantCurrent)...)
+    extras = (_opt_stim(prob.noise)..., prob.stimuli...)
+    for c in (inp, (s.input for s in extras if s isa ConstantCurrent)...)
         c isa AbstractMatrix && size(c) != (N, B) && throw(ArgumentError("input matrix $(size(c)) ≠ (N, B) = ($N, $B)"))
         c isa AbstractVector && length(c) != N && throw(ArgumentError("input vector length $(length(c)) ≠ N = $N"))
     end
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
-    monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, dt, prob.subpops)
+    monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, alg.dt, prob.subpops)
     # fail at init, not mid-solve: the compacted scatter has no plastic variant (STD deposits w·x)
     scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
         throw(ArgumentError("scatter = :compacted is not supported with plasticity (STD); use scatter = :edge (the default)"))
     compaction = scatter === :compacted ? BatchedCompactionScratch(arch, N, B) :
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
-    _validate_stimuli(prob.stimuli, N, nsteps, dt)             # shape-check the `stimuli =` extras vs (N, nsteps, dt)
+    _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
     foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(
-        model, state, stimuli, dt, 0, prob.tspan[1], prob.tspan[2], nsteps, arch,
+        model, state, stimuli, dt, 0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch,
         spiked, spike_count, itot, gtot, syns, monitors, str, B, Int(sync_every), compaction, progress,
         prob.subpops,
     )
@@ -610,9 +656,10 @@ function _batched_step!(integ::BatchedIntegrator)
 end
 
 function CommonSolve.step!(integ::BatchedIntegrator)
+    integ.n < integ.nsteps || _check_extra_step(integ)
     _batched_step!(integ)
     integ.n += 1
-    integ.t += integ.dt
+    integ.t = _step_time(integ)
     _maybe_sync!(integ)
     return integ
 end
@@ -650,8 +697,7 @@ end
 function BatchedSolution(integ::BatchedIntegrator)
     return BatchedSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        # tspan from the fixed window (tend, nsteps), not the drifted Float32 `integ.t` (see DewdropSolution).
-        (integ.tend - integ.nsteps * integ.dt, integ.tend), integ.batch, map(_result, integ.monitors),
+        _covered_tspan(integ), integ.batch, map(_result, integ.monitors),
         integ.subpops,
     )
 end
@@ -746,6 +792,7 @@ function Adapt.adapt_structure(to, m::BatchedAgg{S, I, W, R}) where {S, I, W, R}
 end
 
 @inline _broom(m) = m.buf.flushed + m.buf.filled < size(m.buf.store)[end]
+_step_limit(m::Union{BatchedPerUnit, BatchedAgg}, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
 
 @inline function record!(m::BatchedPerUnit, integ)
     m.bin > 1 && return _brecord_binned!(m, integ)
@@ -812,8 +859,8 @@ end
 end
 
 # spec → batched monitor (mirrors scalar `_materialize`, reusing _srcof/_resolve_idx/_nsel/_ncols). `dt`
-# (the solve step, ms) is threaded so time-aware monitors (Welch) can resolve a sampling rate; the
-# per-unit/aggregate monitors ignore it.
+# (the solve step as given, ms) is threaded so time-aware monitors can resolve a sampling rate (Welch) and
+# window edges (Fano, which `T(dt)` would misplace); the per-unit/aggregate monitors ignore it.
 function _bmaterialize(spec::Trace, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)   # :itot/:gtot are materialised per (neuron, member) in the batched kernel
     buf = BatchedWindow(arch, T, (_nsel(N, idx), Int(B)), _ncols(nsteps, spec.every, spec.bin))
@@ -839,13 +886,14 @@ end
 _bmaterialize(::Probe, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} =
     error("Probe is not supported in batched runs (needs an (n,B) batched layout); use Trace/Spikes/Aggregate")
 
-_result(m::BatchedPerUnit{<:SpikeSrc}) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :spikes, m.bin, :spikes)
-_result(m::BatchedPerUnit) = RecordResult(m.buf.store, m.idx, max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
+_result(m::BatchedPerUnit{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
+_result(m::BatchedPerUnit) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
 _result(m::BatchedAgg) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
 
 # Batched streaming temporal monitors (MADev / Welch). Fold each step's selected (n_out, B) slice into a
-# streaming reducer (TemporalReducers.jl): no window/store, so memory is O(maxlag)/O(nfft), not O(nsteps).
-# Skip the first `start` recorded steps (transient), then record every `every`-th step, indexing recorded
+# streaming reducer (TemporalReducers.jl): no window/store, so memory is O(maxlag)/O(nfft), not O(nsteps), but
+# for the table of window edges of `Fano`.
+# Skip the first `start` steps of the run (transient), then record every `every`-th step, indexing recorded
 # samples 1, 2, …. `update!`/`result` run host-orchestrated (kernel launch / batched rfft + broadcasts), so
 # the monitor is never passed into a kernel; its reducer arrays are already arch-resident (adapt is identity).
 _srcof_var(var::Symbol) = var in (:gtot, :itot) ? AccumSrc{var}() : StateSrc{var}()
@@ -854,7 +902,7 @@ mutable struct BatchedTemporalMonitor{R, S, I}
     reducer::R
     src::S
     idx::I
-    start::Int       # transient: ignore steps with integ.n ≤ start
+    start::Int       # transient: ignore steps with integ.n < start
     every::Int
     k::Int           # recorded-sample counter (1-based index handed to the reducer)
     kind::Symbol     # :madev | :welch
@@ -873,7 +921,7 @@ function _bmaterialize(spec::MADev, arch, ::Type{T}, N, B, nsteps, dt, subpops) 
 end
 function _bmaterialize(spec::Welch, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)
-    fs = 1 / (float(dt) * spec.every)        # recorded sampling rate
+    fs = 1 / (T(dt) * spec.every)            # recorded sampling rate
     red = StreamingWelch(arch, T, _nsel(N, idx), Int(B), fs, spec.f_min)
     return BatchedTemporalMonitor(red, _srcof_var(spec.var), idx, spec.transient, spec.every, 0, :welch)
 end
@@ -891,18 +939,19 @@ end
 
 @inline function record!(m::BatchedTemporalMonitor, integ)
     # `integ.n` is 0-based here (incremented after `_record_all!`), matching the Trace monitor's `_bdue`:
-    # record n = start, start+every, … (`start` = transient samples skipped; start = 0 records every sample).
+    # record n = start, start+every, … (`start` = transient steps skipped; start = 0 skips none).
     (integ.n >= m.start && (integ.n - m.start) % m.every == 0) || return nothing
     m.k += 1
     update!(m.reducer, _bselect(_read(m.src, integ), m.idx), m.k)
     return nothing
 end
 @inline _finalize!(::BatchedTemporalMonitor) = nothing      # streaming reducer: nothing to flush
+_step_limit(::BatchedTemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # its window edges are tabulated for the run
 
 function _result(m::BatchedTemporalMonitor)
     r = result(m.reducer, m.k)
     data = m.kind === :welch ? permutedims(r, (2, 3, 1)) : r   # welch (nfreq,n_out,B) → (n_out,B,nfreq); madev already (n_out,B,nlags)
-    return RecordResult(data, m.idx, m.every, m.kind)
+    return RecordResult(data, adapt(Array, m.idx), m.every, m.kind)
 end
 
 _make_batched_monitors(::Nothing, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} = (;)

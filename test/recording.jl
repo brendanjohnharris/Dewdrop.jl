@@ -137,11 +137,19 @@ using GPUArrays
         @test_throws ArgumentError Aggregate(Trace(:V; bin = 2), :mean)   # inner knobs are ignored
         @test Aggregate(Trace(:V), :mean; every = 5) isa Aggregate        # signals may stride
 
+        # `f` runs at the recorded steps alone, and sees the spikes of each
+        calls = Ref(0)
+        pr = solve(prob, FixedStep(dt); record = (p = Probe(i -> (calls[] += 1; i.spiked); n = 4, every = 5),))
+        @test calls[] == cld(nsteps, 5) && pr.record.p.data == ref.record.s.data[:, 1:5:end]
+        pb = solve(prob, FixedStep(dt); record = (p = Probe(i -> i.spiked; n = 4, bin = 5),))
+        @test 5 * sum(pb.record.p.data) ≈ tot
+
         # Spike TIMES do not survive binning, so the statistics built on them refuse the record.
         rb = solve(prob, FixedStep(dt); record = (s = Spikes(bin = 10),))
         @test_throws ErrorException raster(rb)
         @test_throws ErrorException cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
+        @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
 
         B = 3                                             # the batched path mirrors the scalar one
         ba = solve(
@@ -175,6 +183,11 @@ using GPUArrays
         Dewdrop._finalize_all!(gpu.monitors)
         @test gpu.monitors.rate.buf.flushed == 50         # one aggregate column per step reached the host store
         @test all(<(0), view(gpu.monitors.V.buf.store, :, 1:50))   # the 50 recorded columns hold real voltages
+
+        some = (spikes = Spikes(of = [4, 2]),)            # the indices come back to the host with the record
+        got = solve!(adapt(JLArray, init(prob, FixedStep(dt); record = some)))
+        @test got.record.spikes.idx isa Vector
+        @test raster(got) == raster(solve(prob, FixedStep(dt); record = some))
     end
 end
 
@@ -238,4 +251,52 @@ end
     @test_throws ArgumentError Aggregate(Probe(integ -> integ.itot; n = 1), :mean)
     @test Aggregate(Trace(:V), :mean) isa Aggregate          # the supported inners still construct
     @test Aggregate(Spikes(), :sum) isa Aggregate
+end
+
+# A monitor reads the state at the indices `of`, in a batch without a bounds check.
+@testset "a monitor selects neurons of the network" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 100.0))
+    start(spec; kw...) = init(prob, FixedStep(0.1); record = (r = spec,), kw...)
+    for of in ([5], [0, 1], 3:5)
+        for spec in (Trace(:V; of), Spikes(; of), Aggregate(Trace(:V; of), :mean)), kw in ((;), (; batch = 2))
+            @test_throws "must lie in 1:4" start(spec; kw...)
+        end
+        for spec in (Welch(:V; f_min = 20.0, of), MADev(:V; lags = [1, 2], of), SpikeRate(; of), Fano(; taus = [1.0], of))
+            @test_throws "must lie in 1:4" start(spec; batch = 2)
+        end
+    end
+    for kw in ((;), (; batch = 2))
+        @test_throws "not a mask" start(Trace(:V; of = trues(4)); kw...)      # read as indices: neuron 1, four times
+        @test start(Trace(:V; of = [4, 1]); kw...).n == 0
+    end
+end
+
+# The stores are sized for the run at `init`. A step past its end is refused if one of them has no column for it.
+@testset "a step past the end needs room in the monitors" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    prob(tend) = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, tend))
+    function take(k; kw...)                                  # `k` steps of a run of 10
+        integ = init(prob(1.0), FixedStep(0.1); kw...)
+        foreach(_ -> step!(integ), 1:k)
+        return integ
+    end
+    for kw in ((;), (; batch = 2))
+        for spec in (Trace(:V), Spikes(), Aggregate(Spikes(), sum), Trace(:V; bin = 3), Spikes(; bin = 5))
+            full = take(10; record = (r = spec,), kw...)
+            @test_throws "cannot take step 11: the run was set up for 10 steps" step!(full)
+            @test full.n == 10
+        end
+        strided = take(12; record = (r = Trace(:V; every = 3),), kw...)        # columns for steps 1, 4, 7 and 10
+        @test_throws "cannot take step 13" step!(strided)
+
+        integ = take(12; kw...)                              # nothing is recorded: the run goes on
+        longer = solve(prob(1.2), FixedStep(0.1); kw...)
+        @test integ.state.state.V == longer.state.state.V
+        sol = solve!(integ)
+        @test sol.nsteps == 12
+        @test sol.tspan[1] == 0.0 && sol.tspan[2] ≈ 1.2
+    end
+    probe = take(10; record = (r = Probe(integ -> integ.itot; n = 4),))
+    @test_throws "cannot take step 11" step!(probe)
 end

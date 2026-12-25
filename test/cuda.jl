@@ -50,6 +50,19 @@ using CUDA
             @test length(tg) == sum(g.spike_count) && all(x -> 1 ≤ x ≤ 200, ig)
         end
 
+        @testset "a recording of some of the neurons comes back with host indices" begin
+            for of in (1:50, [150, 3, 77])
+                g, c = map((Dewdrop.GPU(), Dewdrop.CPU())) do arch
+                    raster(solve(ei_net(arch), FixedStep(0.1); record = (spikes = Spikes(; of),)))
+                end
+                @test g == c
+                @test !isempty(g[2])
+            end
+            rec = (s = Spikes(of = 1:50), V = Trace(:V; of = 1:50), r = SpikeRate(of = 1:50))
+            b = solve(ei_net(Dewdrop.GPU()), FixedStep(0.1); batch = 2, record = rec)
+            @test all(r -> r.idx isa Vector && r.idx == 1:50, b.record)
+        end
+
         @testset "COBA conductance synapses + randomized init on GPU" begin
             function coba(arch)
                 mc = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 5.0)
@@ -93,6 +106,32 @@ using CUDA
             @test maximum(abs, solve(net, FixedStep(0.1); record = rec, batch = 2).record.V.data[:, 2, :] .- exact) < 1.0e-9
         end
 
+        @testset "a model with per-neuron arrays moves to the device" begin
+            hm = Heterogeneous(m; Vθ = collect(range(15.0, 25.0; length = 64)))
+            for model in (hm, Dewdrop.MultiModel([m, hm], [32, 32]))
+                net(arch) = DewdropNetwork(model, 64; input = 30.0, tspan = (0.0, 100.0), arch = arch)
+                g = solve(net(Dewdrop.GPU()), FixedStep(0.1))
+                c = solve(net(Dewdrop.CPU()), FixedStep(0.1))
+                @test all(>(0), c.spike_count)
+                @test Array(g.spike_count) == c.spike_count
+            end
+        end
+
+        @testset "a connectome has to fit the network" begin
+            conn(n) = fixed_prob(Dewdrop.GPU(), n, n, 0.2; weight = 1.0, delay = steps(1), seed = UInt64(1))
+            start(n; kw...) = init(
+                DewdropNetwork(
+                    m, 50; input = 25.0, tspan = (0.0, 5.0), arch = Dewdrop.GPU(),
+                    projection = Projection(CurrentSynapse(τ = 5.0), conn(n))
+                ), FixedStep(0.1); kw...
+            )
+            for kw in ((;), (; batch = 2))
+                @test start(50; kw...).n == 0
+                @test_throws ArgumentError start(40; kw...)
+                @test_throws ArgumentError start(60; kw...)
+            end
+        end
+
         @testset "MultiModel (AdEx-E + LIF-I) runs on-device + matches CPU" begin
             # multi-type populations: the fused launch loops the groups, launching the per-neuron
             # kernel once per (model, range). On the GPU each group is its own monomorphic launch over
@@ -112,6 +151,34 @@ using CUDA
             @test sum(Array(g.spike_count)[65:128]) > 0               # LIF group fired on-device
             @test Array(g.spike_count) == c.spike_count               # per-group launches ≡ CPU (no scatter)
             @test Array(g.state.state.w) ≈ c.state.state.w            # adaptation column matches (exp ULP)
+        end
+
+        @testset "refractory period, Poisson counts, and growing STDP weights in Float32" begin
+            lif(tref) = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref)
+            for (tref, k) in ((0.5f0, 5), (2.5f0, 25), (9.5f0, 95))       # fires on its first free step, `k` clamped ones after a spike
+                net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 3 * (tref + 0.1f0)), arch = Dewdrop.GPU())
+                fired = solve(net, FixedStep(0.1f0); record = (spikes = Spikes(),)).record.spikes.data
+                @test diff(findall(vec(fired))) == [k + 1, k + 1]
+            end
+
+            for λ in (2.0f0, 60.0f0, 150.0f0, 500.0f0)
+                cpu = [Dewdrop.draw_poisson(λ, UInt64(7), 5, i) for i in 1:10_000]
+                gpu = Array(Dewdrop.draw_poisson.(λ, UInt64(7), 5, CuArray(1:10_000)))
+                @test maximum(abs, gpu - cpu) ≤ 1                         # the last bit of `exp` may differ
+                @test abs(mean(gpu) - λ) < 5 * sqrt(λ / 10_000)
+            end
+
+            function grown(arch)                                          # every weight reaches 5, from 1e-4
+                conn = fixed_prob(arch, 30, 30, 1.0; weight = 1.0f-4, delay = steps(5), seed = UInt64(1), allow_self = false)
+                rule = STDP(; Aplus = 1.0f0, Aminus = 0.0f0, τplus = 20.0f0, τminus = 20.0f0, wmin = 0.0f0, wmax = 5.0f0)
+                projection = Projection(CurrentSynapse(; τ = 5.0f0), conn; plasticity = rule)
+                net = DewdropNetwork(lif(2.0f0), 30; input = 30.0f0, tspan = (0.0f0, 400.0f0), arch, projection)
+                integ = init(net, FixedStep(0.1f0); record = (V = Trace(:V),))
+                return solve!(integ).record.V.data, Array(integ.syns[1].weight)
+            end
+            (Vg, wg), (Vc, wc) = grown(Dewdrop.GPU()), grown(Dewdrop.CPU())
+            @test all(==(5), wg) && all(==(5), wc)
+            @test Vg ≈ Vc
         end
 
         @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
@@ -251,6 +318,48 @@ using CUDA
             )
             @info "ensemble batching throughput" N = Nb B = Bb batched_s = tbatch sequential_s = tseq speedup = tseq / tbatch
             @test tseq / tbatch ≥ 3.0                                  # measured ~12×; conservative guard
+        end
+
+        @testset "batch members on the device equal the CPU's, in every mode" begin
+            cpu, gpu, N = Dewdrop.CPU(), Dewdrop.GPU(), 50
+            net(arch, model; kw...) = DewdropNetwork(
+                model, N; input = 15.0, tspan = (0.0, 50.0), arch, drive = PoissonDrive(rate = 5.0, weight = 0.5, seed = 3),
+                projection = Projection(
+                    DeltaSynapse(),
+                    fixed_prob(arch, N, N, 0.2; weight = 0.5, delay = steps(5), seed = UInt64(1), allow_self = false)
+                ), kw...
+            )
+            counts(nets, mode) = solve(batch(nets), FixedStep(0.1); mode, v0 = (0.0, 20.0), progress = false).spike_counts
+
+            stimuli = (
+                InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 0.5, seed = 5),
+                FunctionalCurrent((i, t) -> 0.1 * i), TimedArray([0.2 * i for i in 1:N, n in 1:500]),
+            )
+            same(arch) = fill(net(arch, m; noise = WhiteNoise(10.0; seed = 4), stimuli), 3)
+            ref = counts(same(cpu), :shared)
+            @test allunique(ref)
+            for mode in (:shared, :multirun, :block)
+                @test counts(same(gpu), mode) == ref
+            end
+
+            # the device and the host round `lo + (hi - lo) * u` differently, so all modes draw `v0` on the device
+            m32 = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 10.0f0, R = 1.0f0, tref = 2.0f0)
+            net32 = DewdropNetwork(m32, 500; input = 15.0f0, tspan = (0.0f0, 5.0f0), arch = gpu)
+            volts(x; kw...) = solve(x, FixedStep(0.1f0); v0 = (-7.3f0, 19.1f0), record = (V = Trace(:V),), progress = false, kw...)
+            own = volts(net32).record.V.data
+            twice(mode) = volts(batch([net32, net32]); mode, streams = [0, 0]).raw
+            @test twice(:shared).record.V.data[:, 1, :] == own
+            @test twice(:multirun)[1].record.V.data == own
+            @test twice(:block).record.V.data[1:500, :] == own
+
+            # per-neuron parameters held on the device, in two float types
+            Vθ = collect(range(16.0, 24.0, N))
+            faster = LIF(; τ = 10.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+            differ(arch) = [
+                net(arch, Heterogeneous(m; Vθ = Dewdrop.on_architecture(arch, Vθ))),
+                net(arch, Heterogeneous(faster; Vθ = Dewdrop.on_architecture(arch, Float32.(Vθ)))), net(arch, faster),
+            ]
+            @test counts(differ(gpu), :block) == counts(differ(cpu), :multirun)
         end
     end
 end

@@ -33,6 +33,7 @@ end
 _subparams(ex, ::Vector{Symbol}) = ex
 _subparams(ex::Symbol, params::Vector{Symbol}) = ex in params ? :(m.$ex) : ex
 _subparams(ex::Expr, params::Vector{Symbol}) = Expr(ex.head, map(a -> _subparams(a, params), ex.args)...)
+_mentions(ex, names) = ex in names || (ex isa Expr && any(a -> _mentions(a, names), ex.args))
 
 """
     @neuron Name begin ... end
@@ -41,7 +42,9 @@ Define a linear (LIF-family) neuron model from hook expressions, without the str
 boilerplate. The block lists `@parameters`, `@state`, and the membrane hooks `@asymptote`,
 `@resistance`, `@timeconstant`, `@threshold`, `@reset` and `@refractory`; parameter symbols in any
 expression are rewritten to field accesses `m.<param>`. The membrane must be linear in `V` (the exact
-propagator applies). Generated models run on every backend except [`Turbo`](@ref).
+propagator applies), so `@resistance` and `@timeconstant` are expressions of the parameters alone, such as
+`1 / g` and `C / g`. Generated models run on [`Serial`](@ref) and [`Fused`](@ref); [`Turbo`](@ref) needs a
+SIMD kernel for the model, and [`Differentiable`](@ref) a method of `Dewdrop.threshold_voltage`.
 
     @neuron MyLIF begin
         @parameters   τ=20.0 EL=-60.0 Vθ=-50.0 Vr=-60.0 R=1.0 tref=5.0
@@ -99,6 +102,11 @@ macro neuron(name, block)
     statetuple = Expr(:tuple, QuoteNode.(states)...)
     sa, st, sr, sf = _subparams(asym, params), _subparams(thr, params),
         _subparams(rst, params), _subparams(refr, params)
+    sR, sτ = _subparams(Rparam, params), _subparams(τparam, params)
+    for (hook, ex, s) in (("@resistance", Rparam, sR), ("@timeconstant", τparam, sτ))
+        _mentions(s, (:V, :I, :gtot, :itot, :dt)) &&   # bound in `membrane_step`, so these would be used silently
+            error("@neuron $name: $hook must be an expression of the parameters alone (got `$ex`), since the propagator holds it constant over a step")
+    end
 
     # Interpolate the module itself rather than the name `Dewdrop`: the whole quote is escaped into the
     # caller's scope, where `using Dewdrop: @neuron` leaves no binding for that name.
@@ -108,9 +116,9 @@ macro neuron(name, block)
             struct $name{T} <: $D.AbstractNeuronModel
                 $(fields...)
             end
-            # `float` first: all-integer defaults would otherwise give a `{Int}` model, hence integer
+            # floats: all-integer defaults would otherwise give a `{Int}` model, hence integer
             # state columns, hence an InexactError on the first membrane store.
-            $name(; $(kwargs...)) = $name(Base.promote(Base.map(Base.float, ($(params...),))...)...)
+            $name(; $(kwargs...)) = $name($D._promote_float($(params...))...)
             $D.statevars(::Type{<:$name}) = $statetuple
             $D.float_type(::$name{T}) where {T} = T
             @inline $D.asymptote(m::$name, I) = $sa
@@ -118,8 +126,8 @@ macro neuron(name, block)
             # free not to have; the asymptote at zero input is the resting potential, whatever it is called.
             @inline $D._resting(m::$name) = $D.asymptote(m, 0)
             @inline $D.membrane_step(m::$name, V, gtot, itot, dt) =
-                $D._linear_membrane_step($D.asymptote(m, itot), m.$Rparam, m.$τparam, V, gtot, dt)
-            @inline $D._tau(m::$name) = m.$τparam           # SDE noise needs the membrane time constant
+                $D._linear_membrane_step($D.asymptote(m, itot), Base.convert($D.float_type(m), $sR), $D._tau(m), V, gtot, dt)
+            @inline $D._tau(m::$name) = Base.convert($D.float_type(m), $sτ)   # SDE noise needs the membrane time constant
             @inline $D.threshold(m::$name, V) = $st
             @inline $D.reset_value(m::$name) = $sr
             @inline $D.refractory(m::$name) = $sf

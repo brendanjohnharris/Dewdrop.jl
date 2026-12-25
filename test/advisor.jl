@@ -82,5 +82,14 @@ end
         Dewdrop.set_advice!(true)
     end
 
+    @testset "`init` takes `advise`, as `solve` does" begin
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+        prob = DewdropNetwork(m, 12000; input = 0.0, tspan = (0.0, 1.0))
+        Dewdrop.reset_advice!()
+        for advise in (true, false), batch in (nothing, 2)
+            @test_logs init(prob, FixedStep(0.1); advise, batch)      # no advice before there is a solution
+        end
+    end
+
     Dewdrop.set_advice!(false)   # restore the package default
 end

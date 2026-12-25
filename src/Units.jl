@@ -14,6 +14,10 @@
 @inline to_current(x) = x
 @inline to_conductance(x) = x
 @inline to_resistance(x) = x
-@inline to_capacitance(x) = float(x)   # canonical pF; floats plain numbers (capacitance is continuous)
+@inline to_capacitance(x) = x
 @inline to_rate(x) = x
 @inline to_weight(x) = x        # dimension inferred by the ext (voltage / current / conductance)
+
+# The parameters of a constructor as floats of one type. `promote` first: an integer then takes the type of
+# the floats beside it, so `Float32` parameters stay `Float32`.
+@inline _promote_float(xs...) = map(float, promote(xs...))

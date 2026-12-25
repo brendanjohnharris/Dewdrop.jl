@@ -15,7 +15,7 @@ export init, step!, solve!, solve
 
 A synaptic projection: a synapse model applied over connectivity `conn`, which carries the
 per-synapse weights and (heterogeneous) delays. The projection acts within a single
-population.
+population, so `conn` is `N × N` in a network of `N` neurons.
 """
 struct Projection{SM <: AbstractSynapseModel, C <: AbstractConnectivity, PL}
     synapse::SM
@@ -25,6 +25,24 @@ end
 Projection(synapse::AbstractSynapseModel, conn::AbstractConnectivity; plasticity = nothing) =
     Projection(synapse, conn, plasticity)
 export Projection
+
+# A projection acts within the population, so its connectome is N × N; a drive's own one ends on the N neurons.
+function _check_projection(p::Projection, N)
+    s = p.synapse
+    _check_wiring(s, "connectome", p.conn, N, N)
+    is_source_synapse(s) || return nothing
+    hasproperty(s, :synapse) && is_source_synapse(s.synapse) && throw(
+        ArgumentError("a $(nameof(typeof(s))) cannot wrap a $(nameof(typeof(s.synapse))): give each source a projection of its own")
+    )
+    _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
+    nedges(p.conn) == 0 || throw(      # its delays are not those the ring was sized for
+        ArgumentError(
+            "the connectome of a $(nameof(typeof(s))) projection has $(nedges(p.conn)) edges, but must be empty: the " *
+                "drive is wired by its `extconn`, and a recurrent connectome needs a projection of its own"
+        )
+    )
+    return nothing
+end
 
 # Runtime synaptic state, assembled at `init`. one generic state for every synapse; the per-synapse
 # physics lives entirely in the descriptor methods (src/Synapses.jl: `_syn_accumulators`, `_syn_coeffs`,
@@ -66,8 +84,9 @@ end
 
 External Poisson drive: each step every neuron receives `n ~ Poisson(rate·dt)` independent
 external spikes, each an instantaneous voltage kick of `weight`. `rate` is the total external
-rate per neuron (per unit time). Drawn reproducibly from the counter-based RNG keyed by
-`(seed, step, neuron)`, so the drive is identical across runs, threads and devices.
+rate per neuron (per unit time); `init` refuses a mean of 700 or more spikes per step, `rate·dt`.
+Drawn reproducibly from the counter-based RNG keyed by `(seed, step, neuron)`, so the drive is
+identical across runs, threads and devices.
 """
 struct PoissonDrive{T}
     rate::T
@@ -75,7 +94,7 @@ struct PoissonDrive{T}
     seed::UInt64
 end
 function PoissonDrive(; rate, weight, seed = 0)
-    r, w = promote(to_rate(rate), to_voltage(weight))   # weight is a voltage kick
+    r, w = _promote_float(to_rate(rate), to_voltage(weight))   # weight is a voltage kick
     return PoissonDrive(r, w, domain_seed(seed, DOMAIN_DRIVE))
 end
 export PoissonDrive
@@ -83,13 +102,15 @@ export PoissonDrive
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
 @inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(d.rate * x.dt, d.seed, x.n, x.i, x.stream)
+stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """
     DewdropNetwork(model, N; input, tspan, arch=CPU(), schedule=default_schedule(), projection=nothing)
 
 A simulation problem: `N` units of neuron `model` driven by external `input` (a scalar
 constant current, or a per-unit array) over `tspan`. An optional recurrent [`Projection`](@ref)
-adds synaptic coupling.
+adds synaptic coupling. A run starts at `tspan[1]` and takes the whole number of steps nearest to the length of
+`tspan`. The arrays of `model`, `input`, and `stimuli` move to `arch`; a connectome stays where it was built.
 """
 struct DewdropNetwork{M <: AbstractNeuronModel, In, A <: AbstractArchitecture, S <: Schedule, T, P <: Tuple, DR, NO, SP <: NamedTuple, PO, PG, SM <: Tuple}
     model::M
@@ -122,6 +143,7 @@ function DewdropNetwork(
     )
     T = float_type(model)
     in_ = on_architecture(arch, to_current(input))     # per-unit input arrays move to the architecture
+    model = on_architecture(arch, model)               # and so do the arrays of a Heterogeneous model or group
     projs = _normalize_projections(projection, projections)
     stim = _upload_stimuli(_stimtuple(stimuli), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
@@ -154,7 +176,8 @@ mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, MO, CO, BK, S
     const dt::T
     n::Int
     t::T
-    const tend::T
+    const t0::T                  # the start of the run, `tspan[1]`: step `n` begins at `t0 + n*dt`
+    const tend::T                # the end of the last step (see `_window_end`)
     const nsteps::Int            # fixed total step count: the loop bound (== monitor buffer width). A
     # FixedStep run iterates this integer, never an accumulated-float time
     # comparison (which drifts under a Float32 `t` and truncates the run).
@@ -177,7 +200,7 @@ end
 # `subpops`/`positions` metadata (a custom rule keeps `positions` host-resident even on a GPU run).
 Adapt.adapt_structure(to, integ::DewdropIntegrator) = DewdropIntegrator(
     adapt(to, integ.model), adapt(to, integ.state), adapt(to, integ.stimuli), integ.dt,
-    integ.n, integ.t, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
+    integ.n, integ.t, integ.t0, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
     adapt(to, integ.spike_count), adapt(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
     adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
     integ.backend, integ.subpops, integ.positions, integ.progress,
@@ -214,14 +237,15 @@ end
 Build the integrator cache for `prob` under fixed-step `alg` without running it: allocate state on the
 problem's architecture, resolve the scatter mode and backend, and wire the `record = (...)` monitors.
 Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`solve`](@ref) is
-`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`.
+`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. `advise` is accepted, so
+that `init` takes every keyword of `solve`, but has no effect: the advisor runs after a `solve`.
 """
 function CommonSolve.init(
         prob::DewdropNetwork, alg::FixedStep;
-        record = nothing, v0 = nothing, v0_seed::Unsigned = 0x05eed00d % UInt64,
+        record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
-        progress = :auto, syn_overrides = nothing, model_overrides = nothing
+        progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
     )
     # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size
     # (the L2-spill crossover, see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
@@ -267,6 +291,7 @@ function CommonSolve.init(
         throw(ArgumentError("STDP (plastic projections) require scatter = :edge; the compacted scatter cannot drive the postsynaptic potentiation branch"))
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
+    foreach(p -> _check_projection(p, N), prob.projections)
     syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
@@ -275,10 +300,11 @@ function CommonSolve.init(
     compaction = _make_compaction(scatter, arch, N)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
+    foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
-        0, prob.tspan[1], prob.tspan[2], nsteps, arch, prob.schedule, spiked, spike_count, syns,
+        0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
         gtot, itot, monitors, Int(sync_every), compaction, bk,
         prob.subpops, prob.positions, progress,
     )
@@ -324,17 +350,19 @@ function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projectio
     return src_bytes > _l2_cache_bytes(arch) ÷ 2 ? :compacted : :edge
 end
 
-# Guard the Poisson drive against the sampler's underflow cliff: `poisson_count` inverts the
-# CDF from `exp(-λ)`, which underflows to 0 for λ ≳ 745 and then silently returns the iteration
-# cap every step. λ = rate·dt is the mean events per step, so `rate` must be in events per unit
+# Guard the Poisson stimuli against the sampler's underflow cliff: `poisson_count` inverts the
+# CDF from `exp(-λ)`, which underflows to 0 for λ ≳ 745 and then returns the mean without its
+# fluctuations. λ = rate·dt is the mean events per step, so `rate` must be in events per unit
 # time matching `dt`: passing a per-second rate with a per-millisecond `dt` overshoots 1000×.
 _check_drive(::Nothing, dt) = nothing
-function _check_drive(d::PoissonDrive, dt)
-    λ = d.rate * dt
+_check_drive(d::PoissonDrive, dt) = _check_poisson_mean("PoissonDrive", d.rate, dt)
+_check_drive(d, dt) = throw(ArgumentError("`drive` takes a PoissonDrive; give a $(nameof(typeof(d))) through `stimuli =`"))
+function _check_poisson_mean(name, rate, dt)
+    λ = rate * dt
     λ < 700 || throw(
         ArgumentError(
-            "PoissonDrive mean events/step λ = rate*dt = $λ is too large (≥ 700): the Poisson " *
-                "sampler underflows and saturates. `rate` is in events per unit time matching `dt` " *
+            "$name mean events/step λ = rate*dt = $λ is too large (≥ 700): the Poisson " *
+                "sampler underflows. `rate` is in events per unit time matching `dt` " *
                 "(here dt = $dt); did you pass a per-second rate with a per-millisecond dt (1000× too big)?"
         )
     )
@@ -347,7 +375,10 @@ end
 # balanced asynchronous-irregular state); an explicit vector => copied verbatim.
 _init_voltage!(V, EL, ::Nothing, ::Type{T}, seed) where {T} = (fill!(V, EL); V)
 _init_voltage!(V, EL, v0::Real, ::Type{T}, seed) where {T} = (fill!(V, T(v0)); V)
-_init_voltage!(V, EL, v0::AbstractVector, ::Type{T}, seed) where {T} = (copyto!(V, v0); V)
+function _init_voltage!(V, EL, v0::AbstractVector, ::Type{T}, seed) where {T}
+    length(V) == length(v0) || throw(DimensionMismatch("v0 length $(length(v0)) ≠ N = $(length(V))"))
+    return copyto!(V, v0)
+end
 function _init_voltage!(V, EL, v0::Tuple{<:Real, <:Real}, ::Type{T}, seed) where {T}
     lo, hi = T(v0[1]), T(v0[2])
     idx = eachindex(V)
@@ -359,15 +390,15 @@ end
 # One generic synapse-state builder: allocate the accumulators named by `_syn_accumulators`, size the delay
 # ring, and derive the coefficients. (`PoissonSource` and plastic projections keep their own more-specific
 # `_make_synstate` methods, which wrap this.)
-function _make_synstate(arch, m::AbstractSynapseModel, conn, ::Type{T}, N, dt) where {T}
+function _make_synstate(
+        arch, m::AbstractSynapseModel, conn, ::Type{T}, N, dt;
+        scale = fixedpoint_scale(conn.post, conn.weight, N)
+    ) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, N), zero(T)), length(names)))
     # empty projection → L=1 no-op. The ring's fixed-point scale is sized from this projection's
     # weights, so each ring gets the finest resolution its own worst case allows.
-    buf = DelayBuffer(
-        arch, T, N, maximum(conn.delay; init = 0);
-        scale = fixedpoint_scale(conn.post, conn.weight, N)
-    )
+    buf = DelayBuffer(arch, T, N, maximum(conn.delay; init = 0); scale)
     return SynState(m, acc, buf, conn, _syn_coeffs(m, dt, T))
 end
 
@@ -483,7 +514,7 @@ end
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
     _integrate_membrane!(m, st, gtot, itot, dt, refrac, Vr, z)
     _apply_noises!(integ.stimuli, V, refrac, z, m, integ.n, _step_time(integ), dt)   # :noise stimuli (no-op if none)
-    @. refrac = max(refrac - dt, z)
+    @. refrac = _refrac_tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
 end
@@ -500,7 +531,7 @@ end
     st = integ.state.state
     spiked = integ.spiked
     Vr = reset_value(integ.model)
-    tref = refractory(integ.model)
+    tref = _refrac_arm(refractory(integ.model), integ.dt)
     @. st.V = ifelse(spiked, Vr, st.V)
     @. st.refrac = ifelse(spiked, tref, st.refrac)
     _reset_aux!(integ.model, st, spiked)        # spike-triggered adaptation increment (no-op if no w)
@@ -525,16 +556,40 @@ end
 # is the broadcast-per-phase execution used on the CPU and for any non-canonical schedule.
 _run_step!(sched::Schedule, integ::DewdropIntegrator) = run_phases!(sched, integ)
 
+# The end of the last step: the given end, if the window is a whole number of steps up to rounding.
+function _window_end((t0, t1), nsteps, dt)
+    t = t0 + nsteps * dt
+    return abs(t - t1) ≤ nsteps * eps(dt) + 2 * eps(max(abs(t0), abs(t1))) ? t1 : t
+end
+_covered_tspan(integ) = (integ.t0, integ.n == integ.nsteps ? integ.tend : integ.t)   # stepped by hand, a run may end elsewhere
+
+# The number of steps for which `x` (a stimulus, synapse state or monitor) holds data or has room.
+_step_limit(x, nsteps) = typemax(Int)
+_check_room(x, integ) = integ.n < _step_limit(x, integ.nsteps) || throw(
+    ArgumentError(
+        "cannot take step $(integ.n + 1): the run was set up for $(integ.nsteps) steps, and an input or monitor of it " *
+            "($(nameof(typeof(x)))) covers only $(_step_limit(x, integ.nsteps)). Give the network a longer `tspan`."
+    )
+)
+@noinline function _check_extra_step(integ)
+    _foreach_tuple!(_check_room, integ.stimuli, integ)
+    _foreach_tuple!(_check_room, integ.syns, integ)
+    _foreach_tuple!(_check_room, values(integ.monitors), integ)
+    return nothing
+end
+
 """
     step!(integ::DewdropIntegrator) -> integ
 
 Advance the integrator by one fixed time step: run the schedule's phases, then update the time and
-step count. Returns `integ`.
+step count. Returns `integ`. A step past the end of the run throws if a per-step input or a monitor does not
+cover it.
 """
 function CommonSolve.step!(integ::DewdropIntegrator)
+    integ.n < integ.nsteps || _check_extra_step(integ)
     _run_step!(integ.schedule, integ)
     integ.n += 1
-    integ.t += integ.dt
+    integ.t = _step_time(integ)
     _maybe_sync!(integ)            # bound the device queue depth on long runs (no-op on CPU / B=0)
     return integ
 end
@@ -560,8 +615,8 @@ end
 """
     DewdropSolution
 
-The result of a run: final SoA `state`, per-unit `spike_count`, number of steps, `dt`, `tspan`,
-and `record`: a NamedTuple of the requested monitors' results (see [`firing_rate`](@ref),
+The result of a run: final SoA `state`, per-unit `spike_count`, number of steps, `dt`, the `tspan` that these
+steps cover, and `record`: a NamedTuple of the requested monitors' results (see [`firing_rate`](@ref),
 [`raster`](@ref), and the `record` kwarg to `solve`).
 """
 struct DewdropSolution{ST, C, T, R, SP, PO}
@@ -577,9 +632,7 @@ end
 function DewdropSolution(integ::DewdropIntegrator)
     return DewdropSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        # tspan from the fixed window (tend, nsteps), not the accumulated `integ.t`: under a Float32 `t`
-        # the running sum drifts past `tend`, so `integ.t` would report a spurious nonzero start.
-        (integ.tend - integ.nsteps * integ.dt, integ.tend), map(_result, integ.monitors), integ.subpops, integ.positions,
+        _covered_tspan(integ), map(_result, integ.monitors), integ.subpops, integ.positions,
     )
 end
 export DewdropSolution
@@ -676,7 +729,11 @@ function raster(sol::DewdropSolution; name = nothing, of = nothing)
 end
 export raster
 
-_find_spikes(record, name::Symbol) = record[name]
+function _find_spikes(record, name::Symbol)
+    kind = record[name].kind
+    kind === :spikes || throw(ArgumentError("`record.$name` holds no spikes, but a record of kind :$kind"))
+    return record[name]
+end
 function _find_spikes(record, ::Nothing)
     for r in values(record)
         r.kind === :spikes && return r

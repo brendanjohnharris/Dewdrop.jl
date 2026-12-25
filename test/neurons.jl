@@ -43,3 +43,24 @@ using Test
     @test Dewdrop.float_type(m32) === Float32
     @test Dewdrop.asymptote(m32, 0.1f0) isa Float32
 end
+
+# An integer parameter takes the float type of the parameters beside it, and `Float64` if all are integers.
+@testset "integer parameters of a neuron become floats" begin
+    lif = (; τ = 20, EL = -70, Vθ = -50, Vr = -60, R = 100, tref = 2)
+    models = (
+        (LIF, lif), (AdaptLIF, (; lif..., a = 2, b = 60, τw = 120)),
+        (AdEx, (; C = 200, gL = 10, EL = -70, VT = -50, ΔT = 2, Vr = -58, Vpeak = 0, a = 2, b = 60, τw = 120)),
+        (FNSNeuron, (; C = 1, gL = 1, VL = -70, VK = -85, Vθ = -50, Vr = -60, tref = 4, τK = 80, ΔgK = 1)),
+    )
+    @testset "$model" for (model, p) in models
+        @test model(; p...) === model(; map(Float64, p)...)
+        @test model(; map(Float32, p)...) isa model{Float32}
+        for name in keys(p)
+            @test model(; p..., name => Float32(p[name])) === model(; map(Float32, p)...)
+        end
+    end
+    fired(p; kw...) = solve(DewdropNetwork(LIF(; p...), 4; input = 1, tspan = (0, 100)), FixedStep(0.1); kw...).spike_count
+    @test all(>(0), fired(lif))
+    @test fired(lif) == fired(map(Float64, lif))
+    @test fired(lif; batch = 2) == [fired(lif) fired(lif)]
+end
