@@ -108,12 +108,13 @@ _apply_sweep(base, nt::NamedTuple) = throw(
 function _respec(net::DewdropNetwork; kw...)
     over = NamedTuple(kw)
     keep(f) = haskey(over, f) ? over[f] : getfield(net, f)
-    return DewdropNetwork(
+    new = DewdropNetwork(
         keep(:model), net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
-        schedule = keep(:schedule), projections = keep(:projections), drive = keep(:drive),
-        noise = keep(:noise), subpops = keep(:subpops), positions = keep(:positions),
-        projlabels = keep(:projlabels), stimuli = keep(:stimuli),
+        schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
+        positions = keep(:positions), projlabels = keep(:projlabels), stimuli = keep(:stimuli),
     )
+    # the projections of a network are uploaded already, and a second upload of a `SynapticInput` could change it
+    return DewdropNetwork((f === :projections ? keep(f) : getfield(new, f) for f in fieldnames(DewdropNetwork))...)
 end
 
 function batch(base; cartesian::Bool = false, kw...)
@@ -182,6 +183,7 @@ _offset_synapse(p::PoissonSource, off::Int, Ntot::Int, arch) =
 # the replay pattern is shared verbatim; only the fan-out moves into the member's block
 _offset_synapse(s::SpikeSourceArray, off::Int, Ntot::Int, arch) =
     SpikeSourceArray(s.synapse, _shift_post(s.extconn, off, Ntot, arch), s.spikes)
+_offset_synapse(s::SynapticInput, off::Int, Ntot::Int, arch) = SynapticInput(s.synapse, s.stimulus, s.targets .+ off)
 
 # A CSR with every post index shifted by `off` and the post dimension grown to `Ntot` (sources / weights /
 # delays unchanged), rebuilt on `arch`. Mirrors `_offset_edges` but shifts only the target index.
@@ -214,10 +216,14 @@ stim_point(::Type{<:MemberStimulus{S}}) where {S} = stim_point(S)
 @inline stim_conductance(s::MemberStimulus, x) = stim_conductance(s.stimulus, _member_ctx(s.cell, x))
 @inline stim_noise(s::MemberStimulus, x) = stim_noise(s.stimulus, _member_ctx(s.cell, x))
 _step_limit(s::MemberStimulus, nsteps) = _step_limit(s.stimulus, nsteps)
+stim_upload(s::MemberStimulus, arch) = MemberStimulus(s.stimulus, on_architecture(arch, s.cell))   # the member has uploaded its own
 
-# drive, noise and stimuli in the order `_assemble_stimuli` gives them, each wrapped for `cell`
+# drive, noise and stimuli in the order `_assemble_stimuli` gives them, each wrapped for `cell`; and the same for the
+# stimulus of a synapse
 _member_stimuli(net::DewdropNetwork, cell) =
     map(s -> MemberStimulus(s, cell), (_opt_stim(net.drive)..., _opt_stim(net.noise)..., net.stimuli...))
+_member_synapse(s::AbstractSynapseModel, cell) = s
+_member_synapse(s::SynapticInput, cell) = SynapticInput(s.synapse, MemberStimulus(s.stimulus, cell), s.targets)
 
 """
     _block_diagonal(nets; streams = 0:(length(nets) - 1)) -> DewdropNetwork
@@ -248,6 +254,7 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
     # ring (otherwise the last bits of a member's input would depend on the others). A non-mergeable synapse (a
     # streaming drive) always gets one projection per member, offset into its block, so every member is driven
     # by its own source rather than member 1's.
+    cells = on_architecture(arch, [(; i, b, stream = Int(streams[b])) for b in 1:B for i in 1:Ns[b]])
     projlist = Projection[]
     Ts = [float_type(net.model) for net in nets]
     scales = IdDict{Any, Float64}()        # members may share a connectome
@@ -259,7 +266,7 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
         function stack(bs)
             p = ps[first(bs)]
             edges = reduce(vcat, [_offset_edges(ps[b].conn, offs[b]) for b in bs])
-            syn = _offset_synapse(p.synapse, offs[first(bs)], Ntot, arch)
+            syn = _member_synapse(_offset_synapse(p.synapse, offs[first(bs)], Ntot, arch), cells)
             return Projection(syn, SparseCSR(arch, edges; npre = Ntot, npost = Ntot); plasticity = p.plasticity)
         end
         shared = map(1:B) do b
@@ -279,11 +286,10 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
     subpops = NamedTuple(Symbol("member", b) => (offs[b] + 1):(offs[b] + Ns[b]) for b in 1:B)
     # The members have the same drive, noise and stimuli (`_check_uniform_members`), so member 1's serve all of
     # them, evaluated per neuron at the member's own index and stream.
-    cells = [(; i, b, stream = Int(streams[b])) for b in 1:B for i in 1:Ns[b]]
     return DewdropNetwork(
         model, Ntot; input = input, tspan = first(nets).tspan, arch = arch,
         schedule = first(nets).schedule, projections = projs, subpops = subpops,
-        stimuli = _member_stimuli(first(nets), on_architecture(arch, cells))
+        stimuli = _member_stimuli(first(nets), cells)
     )
 end
 
@@ -382,6 +388,7 @@ function _check_member_input(net, alg, B)
     _check_drive(net.drive, dt)
     extras = (_opt_stim(net.noise)..., net.stimuli...)
     _validate_stimuli((ConstantCurrent(net.input), extras...), net.n, nsteps, dt)
+    foreach(p -> _check_synapse(p.synapse, net.n, nsteps, dt), net.projections)
     for s in extras
         s isa ConstantCurrent && s.input isa AbstractMatrix && size(s.input, 2) != B &&
             throw(ArgumentError("input matrix $(size(s.input)) ≠ (N, B) = ($(net.n), $B)"))
@@ -397,7 +404,8 @@ function _choose_mode(nets)
     shared || return :block                                   # distinct topology → block-diagonal
     all(p -> p.plasticity === nothing || _batch_plastic_supported(p.plasticity), nets[1].projections) ||
         return :block                                         # STDP: every member has its own weights
-    # the tensor batch has one subpopulation registry and no per-group launches
+    # one tensor batch has one subpopulation registry; equal `MultiModel`s could share it (`mode = :shared`), but
+    # keep their separate solutions in `bs.raw`
     all(n -> n.subpops == nets[1].subpops && !(n.model isa MultiModel), nets) || return :multirun
     all(n -> n.model === nets[1].model, nets) && return :shared   # same model too → fused Mode-0 ensemble
     # shared connectome, per-member model: prefer fused Mode A (one launch, O(edges)) if the model type is
@@ -470,7 +478,9 @@ end
 # ≥2 members and >1 thread.
 function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :auto, kwargs...)
     runs = map(enumerate(_resolve_members(nets, alg))) do (b, net)
-        return _respec(net; drive = nothing, noise = nothing, stimuli = _member_stimuli(net, (; b, stream = streams[b])))
+        cell = (; b, stream = streams[b])
+        projections = map(p -> Projection(_member_synapse(p.synapse, cell), p.conn, p.plasticity), net.projections)
+        return _respec(net; drive = nothing, noise = nothing, stimuli = _member_stimuli(net, cell), projections)
     end
     v0s = _member_v0(v0, nets, streams, v0_seed)
     dothread = threads === true || (threads === :auto && length(nets) ≥ 2 && Threads.nthreads() > 1)
@@ -558,10 +568,10 @@ Force one with `mode = …`; a mode that cannot hold the members is refused. The
 
 The result of a member does not depend on the mode. Member `b` draws its random input, and a `(lo, hi)` `v0`, from
 the stream `streams[b]`: member 1 equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the
-same draws. The spikes of a [`drive!`](@ref) source follow its seed alone. `v0` is a scalar, a `(lo, hi)` interval, a
+same draws. The spikes of a [`PoissonSource`](@ref) follow its seed alone. `v0` is a scalar, a `(lo, hi)` interval, a
 vector over the neurons of a member (the same for all) or of all members in a row, or an `(N, B)` matrix. Other
-keywords, such as `record` and `sync_every`, go to the underlying `solve`; `model_overrides`, and `input` for members
-that share one, need `:shared`.
+keywords, such as `record` and `sync_every`, go to the underlying `solve`; `syn_overrides` needs `:shared` or
+`:fused`, and `model_overrides`, and `input` for members that share one, need `:shared`.
 """
 function CommonSolve.solve(
         b::NetworkBatch, alg::FixedStep; tspan = nothing, mode::Symbol = :auto,
@@ -576,9 +586,15 @@ function CommonSolve.solve(
     _check_uniform_members(nets)
     foreach(net -> _check_member_input(net, alg, B), nets)
     m = mode === :auto ? _choose_mode(nets) : mode
-    for k in (:input, :model_overrides)
-        haskey(kwargs, k) && m !== :shared &&
-            throw(ArgumentError("`$k` needs members with one model and connectome (mode = :shared), but this batch runs with mode = :$m; give each member its own values instead"))
+    for k in (:input, :model_overrides, :syn_overrides)
+        syn = k === :syn_overrides
+        given = syn ? get(kwargs, k, nothing) !== nothing : haskey(kwargs, k)
+        given && m !== :shared && !(syn && m === :fused) && throw(
+            ArgumentError(
+                "`$k` needs members with one " * (syn ? "connectome (mode = :shared or :fused)" : "model and connectome (mode = :shared)") *
+                    ", but this batch runs with mode = :$m; give each member its own values instead"
+            )
+        )
     end
     get(kwargs, :input, nothing) === nothing || allequal(net.input for net in nets) ||
         throw(ArgumentError("`input` would replace the inputs of the members, which differ"))

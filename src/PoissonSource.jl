@@ -141,7 +141,7 @@ is_source_synapse(::SpikeSourceArray) = true
 
 # `_synprestep!` reads column `n + 1` every step, so a pattern shorter than the run is a BoundsError
 # deep in the loop. Say so at init instead, as `stim_validate` does for TimedArray.
-function _check_synapse(s::SpikeSourceArray, nsteps)
+function _check_synapse(s::SpikeSourceArray, N, nsteps, dt)
     size(s.spikes, 1) == npre(s.extconn) || throw(         # a single row would broadcast to every source
         ArgumentError(
             "SpikeSourceArray pattern has $(size(s.spikes, 1)) rows but `extconn` has $(npre(s.extconn)) sources " *

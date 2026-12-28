@@ -5,8 +5,8 @@ CurrentModule = Dewdrop
 # Inputs & stimuli
 
 Every external input to a network (a constant current, a Poisson background drive, membrane noise, a
-time-varying waveform) is an `AbstractStimulus` applied at one point in the per-neuron step; only [replayed
-spikes](#Spike-replay) and the Poisson sources of `drive!` with a synapse arrive through a projection. The three
+time-varying waveform) is an `AbstractStimulus` applied at one point in the per-neuron step; only [inputs through a
+synapse](#Inputs-through-a-synapse) and [replayed spikes](#Spike-replay) arrive through a projection. The three
 most common stimuli are keywords of [`DewdropNetwork`](@ref); the others are passed through `stimuli =`. A builder
 takes stimuli with the `input` of [`population!`](@ref), [`drive!`](@ref), and [`stimulate!`](@ref).
 
@@ -86,15 +86,21 @@ fig
 
 ### Functional (live `f(t)`)
 
-[`FunctionalCurrent`](@ref) evaluates a pure function at every step: `f(t)` (space-uniform) or `f(i, t)` (per
-neuron `i` at simulation time `t`). It is stateless and GPU-safe whenever `f` is isbits (a bare function or a
-closure over isbits data).
+[`FunctionalCurrent`](@ref) evaluates a pure function at every step: `f(t)` (space-uniform), `f(i, t)` (per
+neuron `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a [batch](@ref "Batching and ensembles");
+1 in a single run). It is stateless. The function may use numbers and arrays. On the GPU it can only use those that it
+captures, which the network copies to the device when it is built. A function does not capture global variables, so
+write it in a `let` block or inside another function.
 
 ```julia
 DewdropNetwork(m, 100; input = 0.0, tspan = (0.0, 1.0),
                stimuli = FunctionalCurrent(t -> 0.3 + 0.2 * sin(2π * 5 * t)))
 DewdropNetwork(m, 100; input = 0.0, tspan = (0.0, 1.0),
                stimuli = FunctionalCurrent((i, t) -> 0.1 * i))          # per-neuron gradient
+staggered = let onset = [0.2, 0.4, 0.6]                                 # one per member: solve with batch = 3
+    FunctionalCurrent((i, t, b) -> t < onset[b] ? 0.0 : 25.0)
+end
+DewdropNetwork(m, 100; input = 0.0, tspan = (0.0, 1.0), stimuli = staggered)
 ```
 
 [`FunctionalKick`](@ref) applies `f` as a voltage kick (the deterministic analogue of a drive);
@@ -143,8 +149,8 @@ DewdropNetwork(m, 100; input = 0.0, tspan = tspan, stimuli = TimedArray(ts))
 
 [`InhomogeneousPoisson`](@ref) generalises [`PoissonDrive`](@ref) to a rate that varies over space and/or
 time: a scalar, a per-neuron vector `rate[i]`, an `N × nsteps` matrix `rate[i, n]`, or a live function
-`rate(t)` / `rate(i, t)`. A per-neuron vector that is zero outside a subpopulation targets the drive to that
-subpopulation.
+`rate(t)` / `rate(i, t)` / `rate(i, t, b)`, as for a `FunctionalCurrent`. A per-neuron vector that is zero outside a
+subpopulation targets the drive to that subpopulation.
 
 ```julia
 rate = zeros(N); rate[1:100] .= 50.0                                   # drive only the first 100 neurons
@@ -178,6 +184,35 @@ addlabels!(fig)
 fig
 ```
 
+## Inputs through a synapse
+
+The stimuli above act on the membrane directly. [`SynapticInput`](@ref) delivers any of those that kick the voltage
+through a synapse model instead, so that each event opens a conductance or a current with its own decay and reversal
+potential. In a builder, give [`drive!`](@ref) the synapse and the stimulus:
+
+```julia
+ampa = ConductanceSynapse(τ = 5.0, Erev = 0.0)
+drive!(nb, :E, ampa, PoissonDrive(rate = 2.4, weight = 0.5))                     # 2.4 events per ms, 0.5 nS each
+drive!(nb, :I, ampa, InhomogeneousPoisson((i, t) -> 1 + sin(t / 50); weight = 0.5, seed = 2))
+```
+
+Without a builder, it is the synapse of a projection with an empty connectome:
+
+```julia
+background = SynapticInput(ampa, PoissonDrive(rate = 2.4, weight = 0.5), 1:N)    # onto neurons 1 to N
+DewdropNetwork(m, N; input = 0.0, tspan = tspan,
+               projections = (Projection(background, Dewdrop._empty_csr(arch, N)),))
+```
+
+Every neuron draws its own events, and so does every member of a batch. Rates are in events per ms. Arrays and functions
+are indexed by the neuron in the whole network, so an array has a row for every neuron, targeted or not. Two inputs whose
+stimuli have the same type, seed, and rate deliver the same events, for example one release that opens two kinds of
+receptor.
+
+[`PoissonSource`](@ref), the form of [`drive!`](@ref) with `rate`, `n_ext` and `p`, differs in three ways: its virtual
+sources each reach several neurons and so correlate them, their spikes are the same for all members of a batch, and
+its rate is in Hz.
+
 ## Spike replay
 
 [`SpikeSourceArray`](@ref) replays a fixed spike pattern (an `n_ext × nsteps` boolean matrix) through virtual
@@ -207,12 +242,12 @@ DewdropNetwork(m, N; input = fill(0.1, N), tspan = tspan,
 
 - **Reproducibility.** The stochastic stimuli (drive, noise, inhomogeneous Poisson) draw from the counter-based
   RNG keyed by `(seed, step, neuron)`, so a run is bit-for-bit reproducible across threads, backends and
-  devices. In a [batched](@ref "Batching & ensembles") run each column draws from its own stream (independent
-  ensemble members); a shared stream reproduces the scalar run exactly.
-- **GPU safety.** Array-backed stimuli (vector `ConstantCurrent`, `TimedArray`, matrix/vector
-  `InhomogeneousPoisson`, `SpikeSourceArray`) move to the run architecture automatically. A
-  `FunctionalCurrent` is GPU-safe when its function is isbits; capture only isbits data (avoid closing
-  over a host array; use a `TimedArray` for tabulated data).
+  devices. In a [batched](@ref "Batching and ensembles") run each column draws from its own stream (independent
+  ensemble members); a shared stream reproduces the draws of the scalar run exactly.
+- **GPU.** Array-backed stimuli (vector `ConstantCurrent`, `TimedArray`, matrix/vector
+  `InhomogeneousPoisson`, `SpikeSourceArray`) move to the run architecture automatically, as do the arrays captured by
+  the function of a `FunctionalCurrent` and its like. The device gets a copy, so later changes to the host array have no
+  effect; on the CPU the function keeps the array itself.
 - **Validation.** Shapes are checked against `(N, nsteps)` at `init`, so a too-short `TimedArray`, or a
   current or rate array of the wrong size, raises a clear error before the run. So does a [`PoissonDrive`](@ref) or
   [`InhomogeneousPoisson`](@ref) with a mean, `rate · dt`, of 700 or more events per step, unless its rate is a

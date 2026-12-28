@@ -432,7 +432,7 @@ function _bpropagate!(syn::BatchedSTDState, integ)
     return nothing
 end
 
-_bcompacted_propagate!(syn::BatchedSTDState, active, na, max_na, now) =
+_bcompacted_propagate!(syn::BatchedSTDState, active, na, max_na, integ) =
     throw(ArgumentError("STD does not support scatter = :compacted; use scatter = :edge (the default)"))
 
 # monitors: `Trace(:Isyn; projection = j)` reads the projection's `.acc`; the plastic wrappers

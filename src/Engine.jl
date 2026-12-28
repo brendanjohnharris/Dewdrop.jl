@@ -34,11 +34,11 @@ function _check_projection(p::Projection, N)
     hasproperty(s, :synapse) && is_source_synapse(s.synapse) && throw(
         ArgumentError("a $(nameof(typeof(s))) cannot wrap a $(nameof(typeof(s.synapse))): give each source a projection of its own")
     )
-    _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
+    hasproperty(s, :extconn) && _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
     nedges(p.conn) == 0 || throw(      # its delays are not those the ring was sized for
         ArgumentError(
             "the connectome of a $(nameof(typeof(s))) projection has $(nedges(p.conn)) edges, but must be empty: the " *
-                "drive is wired by its `extconn`, and a recurrent connectome needs a projection of its own"
+                "drive holds its own targets, and a recurrent connectome needs a projection of its own"
         )
     )
     return nothing
@@ -135,6 +135,7 @@ _normalize_projections(::Nothing, ps) = Tuple(ps)
 # any user-named subpops layered on top (a user-supplied `:all` wins). Pure host-side metadata.
 _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
 _normalize_subpops(nt::NamedTuple, N::Int) = merge((all = 1:N,), nt)
+_upload_projection(p, arch) = p        # its connectome is built on `arch`; a stimulus inside its synapse is not (SynapticInput)
 function DewdropNetwork(
         model::AbstractNeuronModel, N::Integer; input, tspan,
         arch::AbstractArchitecture = CPU(), schedule::Schedule = default_schedule(),
@@ -144,7 +145,7 @@ function DewdropNetwork(
     T = float_type(model)
     in_ = on_architecture(arch, to_current(input))     # per-unit input arrays move to the architecture
     model = on_architecture(arch, model)               # and so do the arrays of a Heterogeneous model or group
-    projs = _normalize_projections(projection, projections)
+    projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections))
     stim = _upload_stimuli(_stimtuple(stimuli), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
 end
@@ -247,10 +248,10 @@ function CommonSolve.init(
         scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
         progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
     )
-    # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size
-    # (the L2-spill crossover, see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
+    # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size and the
+    # number of members (see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
     # Resolved before the batched dispatch so both the scalar and batched paths receive a concrete mode.
-    scatter = _resolve_scatter(scatter, prob.arch, prob.projections)
+    scatter = _resolve_scatter(scatter, prob.arch, prob.projections, Int(something(batch, 1)))
     # `batch = B` routes to the ensemble (tensor) batched path (src/Batch.jl); `batch = nothing`
     # (the default) takes the scalar path below. Each path reads a different subset of the keywords, so
     # say which ones do not apply rather than accepting them and quietly doing nothing with them.
@@ -274,8 +275,7 @@ function CommonSolve.init(
     # override array lengths / group ranges against N.
     hetero = _is_hetero(prob.model)
     hetero && _check_hetero(prob.model, N)
-    hetero && prob.schedule != default_schedule() &&
-        throw(ArgumentError("Heterogeneous / MultiModel models require the canonical schedule (they run via the fused per-neuron step)"))
+    hetero && _check_hetero_schedule(prob.schedule)
     state = Population(arch, prob.model, N)                 # type-stable (names from model type)
     _init_voltage_model!(state.state.V, prob.model, v0, T, v0_seed)   # refrac stays 0; per-group EL via _resting
     # `spiked`/`spike_count` eltype is Bool/Int for every backend (bit-identical), except the
@@ -301,7 +301,7 @@ function CommonSolve.init(
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
     foreach(_check_single, stimuli)
-    foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
+    foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
         0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
@@ -309,6 +309,9 @@ function CommonSolve.init(
         prob.subpops, prob.positions, progress,
     )
 end
+
+_check_hetero_schedule(schedule) = schedule == default_schedule() ||
+    throw(ArgumentError("Heterogeneous / MultiModel models require the canonical schedule (they run via the fused per-neuron step)"))
 
 # `:edge` → the edge-parallel scatter (no per-step sync); `:compacted` → the compacted device fast path
 # (src/Compaction.jl), allocating the per-step active-neuron scratch. `:auto` is resolved to one of these
@@ -324,7 +327,7 @@ const _DEFAULT_L2_BYTES = 40 * 1024 * 1024
 _l2_cache_bytes(::AbstractArchitecture) = _DEFAULT_L2_BYTES
 
 """
-    _resolve_scatter(scatter, arch, projections) -> Symbol
+    _resolve_scatter(scatter, arch, projections, members = 1) -> Symbol
 
 Pick the scatter strategy for `scatter = :auto`.
 
@@ -334,20 +337,30 @@ step turns bandwidth-bound and scales with edge count: a large GPU network then 
 superlinearly. The compacted scatter (Compaction.jl) touches only active sources (work ∝ spikes, for
 the usual sparse firing) and wins past that crossover despite its per-step host sync.
 
+A batch visits every edge once per member and scatters each projection with one launch. On an L40S, a step of the
+edge scatter takes 2 µs, 3 µs per projection, and 3.2 µs per 1e6 visits, and one of the compacted scatter 20 µs and
+7 µs per projection, whatever the index type, so that the two cross over at 6e6 visits plus 1e6 per projection.
+
 So: a CPU run always takes `:edge`, since the CPU scatter already walks only spiking rows and
 compaction would add a compactify pass for nothing; a plastic projection always takes `:edge`, since
 the compacted scatter cannot drive the postsynaptic potentiation branch; a GPU run takes
-`:compacted` once the index footprint exceeds about half the L2 (calibrated to a measured crossover
-near 1.3e7 edges at 96 MB of L2) and `:edge` below it.
+`:compacted` once the index footprint exceeds about half the L2 (calibrated to a measured crossover near
+1.3e7 edges at 96 MB of L2) and `:edge` below it. A batch of two or more members also takes `:compacted` beyond 1e7
+visits plus 1e6 per projection, where it saves about 14 µs per step (measured with 1 to 20 projections). Projections
+in which one neuron reaches more than 50 times the mean number of targets do not count: most of their steps scatter
+by edge in either mode.
 
 The firing rate is unknown at init, so the GPU threshold assumes the sparse firing typical of
 spiking networks. Pass `scatter = :edge` or `:compacted` to override it for a dense large network.
 """
-function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projections)
+function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projections, members::Integer = 1)
     scatter === :auto || return scatter
     (arch isa GPU && !isempty(projections) && all(p -> p.plasticity === nothing, projections)) || return :edge
     src_bytes = sum(p -> nedges(p.conn) * sizeof(eltype(p.conn.src)), projections; init = 0)
-    return src_bytes > _l2_cache_bytes(arch) ÷ 2 ? :compacted : :edge
+    src_bytes > _l2_cache_bytes(arch) ÷ 2 && return :compacted
+    members > 1 || return :edge
+    counted = [nedges(p.conn) for p in projections if 0 < p.conn.maxdeg * npre(p.conn) ≤ 50 * nedges(p.conn)]
+    return members * sum(counted; init = 0) > 10^7 + 10^6 * length(counted) ? :compacted : :edge
 end
 
 # Guard the Poisson stimuli against the sampler's underflow cliff: `poisson_count` inverts the

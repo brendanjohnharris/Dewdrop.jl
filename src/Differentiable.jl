@@ -53,7 +53,7 @@ stand-in for the spike indicator, with steepness `β`. As `β → ∞` it approa
         gtot = zero(eltype(V))
         x0 = stim_ctx(m, v0, i, 1, n, t, dt, 0)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))
-        vj, gtot, itot = _syn_contribute(syns, i, n, v0, false, gtot, itot)   # no-op for an unconnected population
+        vj, gtot, itot = _syn_contribute(syns, x0, false, gtot, itot)   # no-op for an unconnected population
         Δg, Δi = _stim_gtot(stimuli, x0)
         gtot = _addcond(gtot, Δg)
         itot = _addcond(itot, Δi)

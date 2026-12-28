@@ -144,6 +144,7 @@ pulses
 InhomogeneousPoisson
 PoissonSource
 SpikeSourceArray
+SynapticInput
 WhiteNoise
 ```
 

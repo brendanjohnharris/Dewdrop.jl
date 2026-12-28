@@ -16,14 +16,14 @@ Base.Broadcast.broadcastable(s::AbstractSynapseModel) = Ref(s)
 """
     is_source_synapse(model) -> Bool
 
-Whether `model` generates its own events from internal, member-local wiring (an `extconn` over virtual
-sources) rather than from the network's spikes: [`PoissonSource`](@ref) and [`SpikeSourceArray`](@ref)
-do, every ordinary synapse does not.
+Whether `model` generates its own events for neurons it names itself (the `extconn` of virtual sources, or
+`targets`) rather than from the network's spikes: [`PoissonSource`](@ref), [`SpikeSourceArray`](@ref) and
+[`SynapticInput`](@ref) do, every ordinary synapse does not.
 
 Every path that has to treat the two differently derives from this one method, so a new source model
 declares the fact once. Plasticity refuses to wrap one (the wrapper would hide the event generator from
 the pre-step, silently killing the drive), and block-diagonal batching refuses to share one across
-members (its wiring targets member-local indices, so members 2..B would be left undriven). The wiring
+members (its targets are member-local indices, so members 2..B would be left undriven). The
 offset itself cannot be derived and needs a per-type `_offset_synapse`; test/blockbatch.jl checks that
 every source model has one.
 """
@@ -148,10 +148,9 @@ export FrozenDualExpSynapse
 # coupling mode. Coefficient eltypes are wrapped per synapse: CUBA/COBA keep `synapse_decay` unwrapped,
 # the dual-exp family wraps in `T`.
 
-# Init-time shape check against the run's step count, for a synapse carrying its own precomputed
-# per-step data. The default is a no-op; a replay source overrides it (src/PoissonSource.jl). The
-# stimulus seam has `stim_validate` for the same job; a synapse model needs its own hook.
-_check_synapse(::AbstractSynapseModel, nsteps) = nothing
+# Init-time check of the data a source synapse holds (a replay pattern, a stimulus) against the run. The default
+# is a no-op. The stimulus seam has `stim_validate` for the same job; a synapse model needs its own hook.
+_check_synapse(::AbstractSynapseModel, N, nsteps, dt) = nothing
 
 # Per-target accumulator field names (`()` for a stateless voltage-jump synapse). K = length.
 _syn_accumulators(::Type{<:CurrentSynapse}) = (:Isyn,)

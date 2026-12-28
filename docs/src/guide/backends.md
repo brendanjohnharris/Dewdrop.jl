@@ -79,11 +79,16 @@ default):
   degrades superlinearly.
 - **`:compacted`**: processes only the out-edges of neurons that actually spiked (work ∝ spikes, for the
   usual sparse firing), at the cost of one per-step device→host sync. Far faster on large networks, a
-  small loss on small ones (the sync dominates when the step is launch-bound).
+  small loss on small ones (the sync dominates when the step is launch-bound). Its launch takes the largest
+  out-degree times the number of spikes; a step in which that exceeds the number of edges scatters by edge.
 
 `:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half
-the device L2 (the measured crossover), keeping the GPU step on the lower envelope at every size. On the
-CPU the scatter already walks only spiking rows, so `:auto` is always `:edge` there. Force a mode with
+the device L2 (the measured crossover), keeping the GPU step on the lower envelope at every size. In a
+[batch](batching.md) of two or more members, the edge scatter visits every edge once per member, so
+`:compacted` also takes over beyond 1e7 visits per step plus 1e6 per projection: with 5e5 edges in one
+projection, from 23 members. A projection in which one neuron reaches more than 50 times the mean number of
+targets does not count, since most of its steps scatter by edge anyway. On the CPU the scatter already walks
+only spiking rows, so `:auto` is always `:edge` there. Force a mode with
 `solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
 
 ## Guidance (the advisor)

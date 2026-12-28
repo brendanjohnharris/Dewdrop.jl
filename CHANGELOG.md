@@ -6,6 +6,16 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
+  `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
+- `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
+  a function `f(i, t, b)` of the member `b` of a batch (1 in a single run).
+- `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
+  kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
+  `drive!(nb, target, synapse, stimulus)`.
+- The function of a stimulus may capture arrays on the GPU; they are copied to the device.
+- `scatter = :auto` counts the members of a batch, so that a GPU batch takes the compacted scatter once that is
+  faster: with 2e6 edges and 16 members on an L40S, a step takes 28 µs instead of 106 µs. The results are the same.
 - `solve` of a `batch(…)` takes `streams` in every mode; `streams = zeros(Int, B)` gives all members the same
   draws.
 - Any integer is accepted as a seed in `project!`, the connectome builders, `random_positions`,
@@ -24,6 +34,13 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
+  number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.
+- A `MultiModel` with an empty group runs on the GPU.
+- The function of a stimulus may be a composition of a function of the time, such as `FunctionalCurrent(abs ∘ sin)`.
+- The advisor suggests `scatter = :compacted` only to a run that forced `:edge` where `:auto` would not. It did so
+  for every sparsely firing GPU network with more than 1e6 edges, although the compacted scatter was 2.7 times
+  slower at 2e6 edges (L40S).
 - The refractory period after a spike is `tref`, rounded up to whole steps (in `Float32`, up to 5000 steps).
   Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half of those
   up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or 0.5 no

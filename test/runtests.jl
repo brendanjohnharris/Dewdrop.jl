@@ -45,6 +45,7 @@ Dewdrop.set_advice!(false)   # the default, restated: test/advisor.jl enables it
     include("drive.jl")
     include("stimuli.jl")           # unified AbstractStimulus seam: Functional/TimedArray/InhomogeneousPoisson/SpikeSourceArray
     include("poissonsource.jl")     # generic streaming Poisson drive: PoissonSource{Synapse} + drive! verb
+    include("synapticinput.jl")     # a stimulus through a synapse: SynapticInput{Synapse}
     include("noise.jl")             # SDE noise: draw_normal, exact-OU variance, 3-path ≡
     include("gpu_readiness.jl")
     include("backends.jl")          # execution backends: Auto/Serial/Fused/Turbo selection + dispatch

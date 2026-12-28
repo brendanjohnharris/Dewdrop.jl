@@ -88,17 +88,15 @@ function _advise_static(prob::DewdropNetwork)
     return nothing
 end
 
-# Runtime suggestions (regime-dependent): need the measured firing fraction. `scatter` is the run's requested
-# scatter (`:auto` if unset), resolved to the actual choice; so we don't re-suggest compaction to a run
-# that already opted into it.
-function _advise_runtime(prob::DewdropNetwork, frac::Real, scatter::Symbol = :auto)
+# Runtime suggestions (regime-dependent): need the measured firing fraction. `scatter` is the scatter that the run
+# asked for (`:auto` if unset), and `members` the size of its batch.
+function _advise_runtime(prob::DewdropNetwork, frac::Real, scatter::Symbol = :auto, members::Integer = 1)
     _is_gpu(prob) || return nothing
     ne = _total_edges(prob)
     md = ne == 0 ? 0.0 : ne / prob.n   # reuse ne; avoids a second edge-count walk
     pct = round(frac * 100; digits = 2)
-    # only suggest compaction if this run's actual scatter is the edge scatter (not when it already resolved
-    # to compacted: whether via `:auto` past the L2-spill crossover, or an explicit `scatter = :compacted`).
-    if ne > 1_000_000 && frac < 0.02 && _resolve_scatter(scatter, prob.arch, prob.projections) === :edge
+    # `:auto` picks the faster scatter, so suggest compaction only to a run that forced `:edge` against it
+    if scatter === :edge && frac < 0.02 && _resolve_scatter(:auto, prob.arch, prob.projections, members) === :compacted
         _emit(
             :compaction,
             "sparse firing ($(pct)% of neurons per step) over a large network " *
@@ -112,7 +110,7 @@ function _advise_runtime(prob::DewdropNetwork, frac::Real, scatter::Symbol = :au
             "dense connectivity (mean degree ≈ $(round(Int, md))) at high firing ($(pct)%/step): " *
                 "the atomic edge-parallel scatter is contention-bound here."
         )
-    elseif prob.n < 5000 && frac < 0.01
+    elseif members == 1 && prob.n < 5000 && frac < 0.01
         _emit(
             :graphs,
             "a small, quiet network: the step is launch-bound, not compute-bound, so scatter " *
@@ -150,7 +148,7 @@ function _run_advisor(prob::DewdropNetwork, sol, scatter::Symbol = :auto)
     if _is_gpu(prob)
         _advise_static(prob)                             # GPU precision/index advice (free)
         # GPU firing-rate advice: one device reduction per session
-        _claim_runtime!() && _advise_runtime(prob, _firing_fraction(sol), scatter)
+        _claim_runtime!() && _advise_runtime(prob, _firing_fraction(sol), scatter, size(sol.spike_count, 2))
     else
         _advise_cpu(prob)                                # CPU step-strategy advice (free)
     end

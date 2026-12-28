@@ -49,6 +49,7 @@ end
 
 # Feed the s-th (1-based) recorded sample `xt` (an (n_out × B) view of the engine's selected state).
 function update!(m::StreamingMADev, xt::AbstractMatrix, s::Integer)
+    isempty(xt) && return m                          # an empty group; a GPU cannot launch over nothing
     _madev_update_kernel!(get_backend(m.acc))(m.ring, m.acc, xt, m.lags, m.Lring, Int(s); ndrange = size(xt))
     return m
 end
@@ -124,7 +125,7 @@ function StreamingWelch(arch, ::Type{T}, n_out::Integer, B::Integer, fs::Real, f
     sumr = fill!(allocate(arch, Float64, Int(n_out), Int(B)), 0.0)
     sumr2 = fill!(allocate(arch, Float64, Int(n_out), Int(B)), 0.0)
     hann = on_architecture(arch, hann_h)
-    plan = plan_rfft(buf, 1)
+    plan = isempty(buf) ? nothing : plan_rfft(buf, 1)                           # an empty group; CUFFT has no plan for it
     seg = fill!(allocate(arch, T, nfft, Int(n_out), Int(B)), zero(T))
     Yr = fill!(allocate(arch, Complex{T}, nfreq, Int(n_out), Int(B)), zero(Complex{T}))
     return StreamingWelch{
@@ -144,7 +145,7 @@ function update!(m::StreamingWelch, xt::AbstractMatrix, ::Integer = 0)
     @inbounds @views m.buf[m.fill, :, :] .= xt
     if m.fill == m.nfft
         m.seg .= m.buf .* reshape(m.hann, m.nfft, 1, 1)  # Hann-windowed raw segment (into scratch)
-        mul!(m.Yr, m.plan, m.seg)                        # (nfreq, n_out, B) complex, in place
+        isempty(m.seg) || mul!(m.Yr, m.plan, m.seg)      # (nfreq, n_out, B) complex, in place
         m.accP2 .+= abs2.(m.Yr)
         m.accP1 .+= m.Yr
         m.nseg += 1
@@ -288,7 +289,7 @@ function update!(m::StreamingFano, xt::AbstractMatrix, s::Integer)
     if s + 1 <= length(m.close_off)                         # in schedule range (always true under `solve!`)
         off = m.close_off[s]                                # host lookup: this step's closing-τ slice
         nc = m.close_off[s + 1] - off
-        if nc > 0                                           # skip the launch on steps that close no window
+        if nc > 0 && !isempty(xt)                           # skip the launch on steps that close no window
             n_out, B, _ = size(m.sumc)
             _fano_fold_kernel!(get_backend(m.cum))(
                 m.cum, m.cum_last, m.sumc, m.sumc2, m.close_k, off; ndrange = (n_out, B, nc)

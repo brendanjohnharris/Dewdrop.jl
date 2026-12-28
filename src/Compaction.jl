@@ -73,10 +73,16 @@ function compacted_scatter!(buf::DelayBuffer, conn::SparseCSR, active, na::Integ
     return nothing
 end
 
-@inline _compacted_propagate!(syn::AbstractSynapseState, active, na, now) =
-    (compacted_scatter!(syn.buf, syn.conn, active, na, now; sync = false); nothing)
-@inline _compacted_propagate_all!(s::Tuple, active, na, now) =
-    _foreach_tuple!(_compacted_propagate!, s, active, na, now)
+# The launch takes `maxdeg` threads for each of the `na` spikes. With a few hubs, or when most neurons fire at once, that
+# exceeds the one thread per edge of the edge-parallel scatter, which then serves the projection for this step.
+_compacts(conn::SparseCSR, na::Integer) = conn.maxdeg * na ≤ nedges(conn)
+@inline function _compacted_propagate!(syn::AbstractSynapseState, active, na, integ)
+    _compacts(syn.conn, na) || return _propagate_nosync!(syn, integ)
+    compacted_scatter!(syn.buf, syn.conn, active, na, integ.n; sync = false)
+    return nothing
+end
+@inline _compacted_propagate_all!(s::Tuple, active, na, integ) =
+    _foreach_tuple!(_compacted_propagate!, s, active, na, integ)
 
 # The propagate step, dispatched on the integrator's compaction scratch: `nothing` → the
 # edge-parallel scatter (no per-step sync); a `CompactionScratch` → compactify once, read `na`
@@ -87,6 +93,6 @@ function _propagate_step!(c::CompactionScratch, integ)
     fill!(c.na, 0)
     _compactify_kernel!(backend)(c.active, c.na, integ.spiked; ndrange = length(integ.spiked))
     na = _read_na(c.na)
-    _compacted_propagate_all!(integ.syns, c.active, na, integ.n)
+    _compacted_propagate_all!(integ.syns, c.active, na, integ)
     return nothing
 end

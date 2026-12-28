@@ -17,8 +17,8 @@ plain number understood to already be in these units:
 | resistance | GΩ |
 | rate | kHz |
 
-The one exception is the rate of a [`PoissonSource`](@ref), and so of the synapse form of [`drive!`](@ref), which
-is in Hz.
+The one exception is the rate of a [`PoissonSource`](@ref), and so the keyword `rate` of [`drive!`](@ref), which is in
+Hz.
 
 The system is *coherent*: the units combine with no stray numerical factors, so the dynamics
 equations are written exactly as the maths. With `R` in GΩ and `I` in pA,
@@ -83,6 +83,9 @@ conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 1500u"μs", se
 ```
 
 A synaptic delay converts to ms (here 1.5), in [`project!`](@ref) and [`drive!`](@ref) as well.
+
+The stimulus of a [`SynapticInput`](@ref) is the exception: its weight or values are plain numbers in the unit of the
+synapse's weights, and their dimension is not checked against the synapse.
 
 Mixing styles is fine: a unitful `τ` and a plain-float `R` in the same constructor both end up as
 canonical floats.

@@ -15,6 +15,8 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 # Per-(neuron, step) context, isbits, rebuilt inside every kernel. The only scalar-vs-batched delta is
 # `b`/`stream` (scalar: b=1, stream=0, matching the 4-arg RNG; batched: b, streams[b]). `m` is the
 # neuron's own model (`:noise` needs `_tau`); `v` the membrane; `t = t0 + n * dt` the current time.
+# No kick below reads `v`. One that does gets the voltage at the start of the step from the fused and batched kernels,
+# but from Serial and Turbo the voltage after the jumps that came before it in the step.
 @inline stim_ctx(m, v, i, b, n, t, dt, stream) = (; m, v, i, b, n, t, dt, stream)
 
 # The current step's simulation time, from the step count (so no accumulated-float drift under Float32).
@@ -230,55 +232,83 @@ function _check_stimulus(s)
 end
 
 # * FunctionalCurrent / FunctionalKick / FunctionalConductance (live f)
-# Normalise a user input function to the canonical (i, t) call form: a 2-arg `f(i, t)` passes through, a 1-arg
-# `f(t)` is wrapped uniform over neurons. Arity is resolved once (host-side, at construction), so the per-neuron
-# call is a plain static dispatch; GPU-safe when the wrapped `f` is isbits (a bare function or a closure over
-# isbits data). `_Uniform` is a struct (not a closure) so `Adapt` moves it cleanly onto the device.
+# A user input function is called as `f(i, t)`, `f(t)`, or `f(i, t, b)`, the first of these it has a method for; the
+# last two are wrapped. That is settled host-side, when the user makes the stimulus, so the per-neuron call is a plain
+# static dispatch. The wrappers are structs (not closures) so `Adapt` moves them cleanly onto the device.
 struct _Uniform{F}
     f::F
 end
 @inline (u::_Uniform)(i, t) = u.f(t)
 Adapt.@adapt_structure _Uniform
-@inline _lift_it(f) = (!applicable(f, 1, oneunit(Float64)) && applicable(f, oneunit(Float64))) ? _Uniform(f) : f
+struct _PerMember{F}
+    f::F
+end
+Adapt.@adapt_structure _PerMember
+_innermost(f) = f
+_innermost(f::ComposedFunction) = _innermost(f.inner)              # a composition itself accepts any arguments
+_lift_it(f::Union{_Uniform, _PerMember}) = f
+function _lift_it(f)
+    g, t = _innermost(f), oneunit(Float64)
+    applicable(g, 1, t) && return f
+    takes(T...) = !isempty(methods(g, Tuple{T...}))                # at any time: a method may serve Float32 or dual numbers alone
+    pair = takes(Int, Real)
+    f isa ComposedFunction && pair && return f                     # it was always called as `f(i, t)`
+    applicable(g, t) && return _Uniform(f)
+    return !pair && takes(Int, Real, Int) ? _PerMember(f) : f
+end
+@inline _call_it(f, x) = f(x.i, x.t)
+@inline _call_it(u::_PerMember, x) = u.f(x.i, x.t, x.b)
+# On the CPU a function keeps the arrays it holds, which the caller may change between steps; a device needs its own.
+_upload_f(arch, f) = on_architecture(arch, f)
+_upload_f(::CPU, f) = f
 
 """
     FunctionalCurrent(f)
 
-An external input current evaluated LIVE at every step from `f(t)` (space-uniform) or `f(i, t)` (per neuron
-`i` at simulation time `t`), folded into `itot`. Pure and stateless; GPU-safe when `f` is isbits (a bare
-function or a closure over isbits data). For recorded / tabulated signals use [`TimedArray`](@ref); for common
+An external input current evaluated LIVE at every step from `f(t)` (space-uniform), `f(i, t)` (per neuron
+`i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a batch; 1 in a single run), folded into
+`itot`. Pure and stateless. `f` may use numbers and arrays; a network built for the GPU copies those that `f`
+captures to the device (write `f` in a `let` block or a function, since it does not capture global variables; a
+callable struct needs `Adapt.@adapt_structure`). For recorded / tabulated signals use [`TimedArray`](@ref); for common
 analytic shapes see [`ramp`](@ref) / [`step_input`](@ref) / [`sinusoid`](@ref) / [`pulses`](@ref).
 """
 struct FunctionalCurrent{F} <: AbstractStimulus
     f::F
-    FunctionalCurrent(f) = (g = _lift_it(f); new{typeof(g)}(g))   # lift f→(i,t) at construction (idempotent)
+    FunctionalCurrent{F}(f) where {F} = new{F}(f)
 end
-Adapt.@adapt_structure FunctionalCurrent
+FunctionalCurrent(f) = _rewrap(FunctionalCurrent, _lift_it(f))
+_rewrap(::Type{S}, f) where {S} = S{typeof(f)}(f)
+# A move that changes the type of the function can change the methods it has; only then is the form settled again.
+_moved(::Type{S}, f, g) where {S} = typeof(f) === typeof(g) ? _rewrap(S, g) : S(g)
+Adapt.adapt_structure(to, c::FunctionalCurrent) = _moved(FunctionalCurrent, c.f, adapt(to, c.f))
 stim_point(::Type{<:FunctionalCurrent}) = Val(:current)
-@inline stim_current(c::FunctionalCurrent, x) = c.f(x.i, x.t)
+@inline stim_current(c::FunctionalCurrent, x) = _call_it(c.f, x)
+stim_upload(c::FunctionalCurrent, arch) = _moved(FunctionalCurrent, c.f, _upload_f(arch, c.f))
 export FunctionalCurrent
 
 """
     FunctionalKick(f)
 
-A live voltage kick `f(t)` / `f(i, t)` added straight to `v` each step (the deterministic analogue of
-[`PoissonDrive`](@ref)); same call convention and GPU-safety as [`FunctionalCurrent`](@ref).
+A live voltage kick `f(t)` / `f(i, t)` / `f(i, t, b)` added straight to `v` each step (the deterministic analogue
+of [`PoissonDrive`](@ref)); `f` is as in [`FunctionalCurrent`](@ref).
 """
 struct FunctionalKick{F} <: AbstractStimulus
     f::F
-    FunctionalKick(f) = (g = _lift_it(f); new{typeof(g)}(g))      # lift f→(i,t) at construction (idempotent)
+    FunctionalKick{F}(f) where {F} = new{F}(f)
 end
-Adapt.@adapt_structure FunctionalKick
+FunctionalKick(f) = _rewrap(FunctionalKick, _lift_it(f))
+Adapt.adapt_structure(to, c::FunctionalKick) = _moved(FunctionalKick, c.f, adapt(to, c.f))
 stim_point(::Type{<:FunctionalKick}) = Val(:kick)
-@inline stim_kick(c::FunctionalKick, x) = c.f(x.i, x.t)
+@inline stim_kick(c::FunctionalKick, x) = _call_it(c.f, x)
+stim_upload(c::FunctionalKick, arch) = _moved(FunctionalKick, c.f, _upload_f(arch, c.f))
 export FunctionalKick
 
 """
     FunctionalConductance(f; Erev)
 
-A live prescribed conductance `g = f(t)` / `f(i, t)` with reversal potential `Erev`, folded COBA-style into
-the membrane (`g` into the effective leak, `g·Erev` into `itot`); an external, stateless conductance input
-(distinct from a conductance SYNAPSE, which is a projection). GPU-safety as [`FunctionalCurrent`](@ref).
+A live prescribed conductance `g = f(t)` / `f(i, t)` / `f(i, t, b)` with reversal potential `Erev`, folded
+COBA-style into the membrane (`g` into the effective leak, `g·Erev` into `itot`); an external, stateless conductance
+input (distinct from a conductance SYNAPSE, which is a projection). `f` is as in [`FunctionalCurrent`](@ref).
 """
 struct FunctionalConductance{F, T} <: AbstractStimulus
     f::F
@@ -287,7 +317,8 @@ end
 FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(Erev))
 Adapt.@adapt_structure FunctionalConductance
 stim_point(::Type{<:FunctionalConductance}) = Val(:conductance)
-@inline stim_conductance(c::FunctionalConductance, x) = (g = c.f(x.i, x.t); (g, g * c.Erev))
+@inline stim_conductance(c::FunctionalConductance, x) = (g = _call_it(c.f, x); (g, g * c.Erev))
+stim_upload(c::FunctionalConductance, arch) = FunctionalConductance(_upload_f(arch, c.f), c.Erev)
 export FunctionalConductance
 
 # * TimedArray (tabulated, indexed by step)
@@ -318,7 +349,14 @@ stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline stim_current(ta::TimedArray{:current}, x) = _timed_read(ta.data, x.i, x.n)
 @inline stim_kick(ta::TimedArray{:kick}, x) = _timed_read(ta.data, x.i, x.n)
 stim_upload(ta::TimedArray{P}, arch) where {P} = (d = on_architecture(arch, ta.data); TimedArray{P, typeof(d)}(d))
+_check_table(what, table) = ndims(table) ≤ 2 || throw(
+    ArgumentError(
+        "$what is an array of size $(size(table)), but a table has at most one row per neuron and one column per step; " *
+            "for values that differ between the members of a batch, use a function `f(i, t, b)`"
+    )
+)
 function stim_validate(ta::TimedArray, N, nsteps, dt)
+    _check_table("TimedArray data", ta.data)
     L = size(ta.data)[end]
     L ≥ nsteps || throw(ArgumentError("TimedArray has $L time points < nsteps = $nsteps (need ≥ one value per step)"))
     ta.data isa AbstractMatrix && size(ta.data, 1) != N &&
@@ -330,12 +368,12 @@ export TimedArray
 
 # * InhomogeneousPoisson (:kick, per-neuron / time-varying rate)
 # Resolve the instantaneous rate for neuron `i` at step `n` / time `t`: a shared scalar, a per-neuron vector
-# `rate[i]`, an `N × nsteps` matrix `rate[i, n]`, or a live function `rate(t)` / `rate(i, t)` (lifted to (i,t)
+# `rate[i]`, an `N × nsteps` matrix `rate[i, n]`, or a live function `rate(t)` / `rate(i, t)` / `rate(i, t, b)` (lifted
 # at construction). A per-neuron vector with zeros outside a subpopulation is the targeting mechanism.
-@inline _rate_at(r::Number, i, n, t) = r
-@inline _rate_at(r::AbstractVector, i, n, t) = @inbounds r[i]
-@inline _rate_at(r::AbstractMatrix, i, n, t) = @inbounds r[i, n + 1]
-@inline _rate_at(r, i, n, t) = r(i, t)                           # a lifted rate function
+@inline _rate_at(r::Number, x) = r
+@inline _rate_at(r::AbstractVector, x) = @inbounds r[x.i]
+@inline _rate_at(r::AbstractMatrix, x) = @inbounds r[x.i, x.n + 1]
+@inline _rate_at(r, x) = _call_it(r, x)                          # a lifted rate function
 
 """
     InhomogeneousPoisson(rate; weight, seed = 0)
@@ -343,7 +381,8 @@ export TimedArray
 A Poisson voltage drive whose rate varies in space and/or time (the generalisation of [`PoissonDrive`](@ref)).
 `rate` is in events per unit time, in the same units as `dt` (the canonical kHz, so 20 Hz is `0.02`), and
 may be a shared scalar, a per-neuron vector `rate[i]`, an `N × nsteps` matrix `rate[i, n]`, or a
-live function `rate(t)` / `rate(i, t)`; each step every neuron draws `weight · Poisson(rate · dt)` from the
+live function `rate(t)` / `rate(i, t)` / `rate(i, t, b)`, with `b` the member of a batch (see
+[`FunctionalCurrent`](@ref)); each step every neuron draws `weight · Poisson(rate · dt)` from the
 counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). A per-neuron vector
 that is zero outside a subpopulation targets the drive to that subpopulation.
 
@@ -356,16 +395,17 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     seed::UInt64
 end
 function InhomogeneousPoisson(rate; weight, seed = 0)
-    r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)   # lift a function rate to (i,t)
+    r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)
     return InhomogeneousPoisson(r, float(weight), domain_seed(seed, DOMAIN_INHOMPOISSON))
 end
 Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
 @inline stim_kick(d::InhomogeneousPoisson, x) =
-    d.weight * draw_poisson(_rate_at(d.rate, x.i, x.n, x.t) * x.dt, d.seed, x.n, x.i, x.stream)
+    d.weight * draw_poisson(_rate_at(d.rate, x) * x.dt, d.seed, x.n, x.i, x.stream)
 stim_upload(d::InhomogeneousPoisson, arch) =
-    d.rate isa AbstractArray ? InhomogeneousPoisson{typeof(on_architecture(arch, d.rate)), typeof(d.weight)}(on_architecture(arch, d.rate), d.weight, d.seed) : d
+    InhomogeneousPoisson((d.rate isa AbstractArray ? on_architecture : _upload_f)(arch, d.rate), d.weight, d.seed)
 function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
+    d.rate isa AbstractArray && _check_table("InhomogeneousPoisson rate", d.rate)
     d.rate isa AbstractVector && length(d.rate) != N &&
         throw(ArgumentError("InhomogeneousPoisson rate vector length $(length(d.rate)) ≠ N = $N"))
     d.rate isa AbstractMatrix && (size(d.rate, 1) != N || size(d.rate, 2) < nsteps) &&

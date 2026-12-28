@@ -36,7 +36,8 @@ function _typehead(io::IO, x)
 end
 
 # clean float/number formatting (shortest round-trip; ASCII minus → copy-pasteable).
-_fmt(x) = string(x)
+# a stimulus may hold a whole table, so it shows its name, unless it holds numbers alone
+_fmt(x) = applicable(stim_point, typeof(x)) && !(x isa Union{PoissonDrive, WhiteNoise}) ? _stim_label(x) : string(x)
 
 # thousands separators for edge counts etc.
 function _commas(n::Integer)
@@ -231,6 +232,21 @@ end
 Base.show(io::IO, s::PoissonSource) =
     print(io, "PoissonSource(", _fmt(s.rate), " Hz → ", nameof(typeof(s.synapse)), ")")
 
+_synkind(s::SynapticInput) = _synkind(s.synapse)
+function Base.show(io::IO, ::MIME"text/plain", s::SynapticInput)
+    get(io, :compact, false) && return show(io, s)
+    print(io, "SynapticInput ")
+    _styled(io, "→ " * string(nameof(typeof(s.synapse))) * " · " * _synkind(s), :dim)
+    for (name, value) in (("stimulus", _fmt(s.stimulus)), ("targets", string(s.targets)))
+        print(io, "\n  ")
+        _styled(io, rpad(name, 8), :field)
+        print(io, " = ", value)
+    end
+    return nothing
+end
+Base.show(io::IO, s::SynapticInput) =
+    print(io, "SynapticInput(", _fmt(s.stimulus), " → ", nameof(typeof(s.synapse)), ", ", s.targets, ")")
+
 # === MultiModel: one tree row per group (range + group model) ===
 _total_N(mm::MultiModel) = isempty(mm.ranges) ? 0 : last(last(mm.ranges))
 function Base.show(io::IO, ::MIME"text/plain", mm::MultiModel)
@@ -390,8 +406,7 @@ function _proj_param_children(s::_ProjSpec)
     return rows
 end
 function _builder_proj_head(s::_ProjSpec)
-    src = s.src === :__poisson__ ? :poisson : s.src    # prettify the `drive!` external-source sentinel
-    head = string(src, " → ", s.dst, "  ", nameof(typeof(s.synapse)))
+    head = string(_source_name(s), " → ", s.dst, "  ", nameof(typeof(s.synapse)))
     kw = s.kw
     parts = String[]
     (haskey(kw, :p) && kw.p isa Number) && push!(parts, "p=$(_fmt(kw.p))")

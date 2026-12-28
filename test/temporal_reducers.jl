@@ -93,6 +93,16 @@ end
     @test_throws ArgumentError Fano(taus = [1.0], every = 5)
 end
 
+@testset "a reducer of an empty group returns an empty result" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(MultiModel([m, m, m], [3, 0, 2]), 5; input = 30.0, tspan = (0.0, 50.0), subpops = (; none = 4:3))
+    size_of(spec) = size(solve(net, FixedStep(0.1); batch = 2, record = (; r = spec), progress = false).record.r.data)
+    @test size_of(SpikeRate(; of = :none)) == (0, 2)
+    @test size_of(MADev(:V; of = :none, lags = [1, 3])) == (0, 2, 2)
+    @test size_of(Fano(; of = :none, taus = [1.0])) == (0, 2, 1)
+    @test size_of(Welch(:V; of = :none, f_min = 0.5)) == (0, 2, 11)
+end
+
 @testset "MADev keeps the order of its lags" begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 2; input = [0.3, 0.5], tspan = (0.0, 50.0))

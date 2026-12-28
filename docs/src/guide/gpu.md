@@ -69,12 +69,15 @@ sol = solve(prob, FixedStep(0.1); scatter = :auto)    # :auto (default) | :edge 
 - **`:edge`**: one thread per synapse; saturates the device at small/medium sizes but reads an
   index per edge every step, so a very large connectome that spills the L2 cache degrades.
 - **`:compacted`**: processes only the out-edges of neurons that actually spiked (work ∝ spikes),
-  at the cost of one device→host sync per step; far faster on large, sparsely-firing networks.
+  at the cost of one device→host sync per step; far faster on large, sparsely-firing networks. A step in which that
+  would take more threads than there are synapses, because most neurons fire or a few hubs have most of the targets,
+  scatters by edge.
 
-`:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half
-the device L2 (the measured crossover). Plastic (STDP, STD) projections always use `:edge`; for STDP,
-the compacted scatter cannot drive the postsynaptic-potentiation branch. The full discussion, including
-the L2-spill crossover and the CPU case, is in [choosing a backend](backends.md).
+`:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half the device
+L2, or once a batch of two or more members has more than 1e7 edges over all of them, plus 1e6 per projection (both
+measured; projections with extreme hubs do not count). Plastic (STDP, STD) projections always use `:edge`; for STDP,
+the compacted scatter cannot drive the postsynaptic-potentiation branch. The full discussion, including the L2-spill
+crossover and the CPU case, is in [choosing a backend](backends.md).
 
 ## Batching on the device
 
@@ -113,7 +116,7 @@ dynamics to within ~5%.
 
 On a GPU run the [advisor](backends.md) emits a one-off `@info` hint when the
 regime suggests a faster path: Float64 state (suggests Float32), 64-bit indices (suggests
-`index_type = Int32`), sparse firing over a large connectome (suggests `scatter = :compacted`), or a
+`index_type = Int32`), `scatter = :edge` forced on a large, sparsely firing network (suggests `:compacted`), or a
 small quiet network that is launch-bound (suggests `batch = B`). It is off by default; enable it
 with `Dewdrop.set_advice!(true)`, and suppress a single call with `solve(...; advise = false)`.
 

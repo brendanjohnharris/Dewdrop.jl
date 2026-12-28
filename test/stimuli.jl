@@ -3,7 +3,7 @@ using Test
 using JLArrays
 using GPUArrays
 using Statistics
-using Adapt: adapt
+using Adapt: Adapt, adapt
 
 # Unified stimulus seam (src/Stimuli.jl): every external input is an `AbstractStimulus` applied at a compile-time
 # point (:current / :conductance / :kick / :noise). This file covers the families BEYOND the three legacy inputs
@@ -413,5 +413,102 @@ end
     for (ints, floats, singles) in zip(shapes(Int), shapes(Float64), shapes(Float32))
         @test all(t -> ints.f(1, t) === floats.f(1, t), (0.0, 0.3, 5.0))
         @test singles.f(1, 0.3f0) isa Float32                # the default `t0`, `base`, … are no `Float64`
+    end
+end
+
+# A stand-in for a device: arrays placed on it are `JLArray`s.
+struct StimDevice <: Dewdrop.AbstractArchitecture end
+Dewdrop.array_type(::StimDevice) = JLArray
+
+both(i, t) = 1.0 * i                                   # a function with a method for either call
+both(i, t, b) = error("called with the member")
+
+@testset "an input as a function of the neuron, the time, and the member" begin
+    N, B, alg = 5, 3, FixedStep(0.1)
+    net(s; arch = SARCH) = DewdropNetwork(_slif(), N; input = 0.0, tspan = (0.0, 60.0), stimuli = s, arch)
+    V(s; kw...) = solve(net(s), alg; record = (; V = Trace(:V)), progress = false, kw...).record.V.data
+    f(i, t, b) = (i + t / 30) * b
+    table = [f(i, 0, b) for i in 1:N, b in 1:B]
+    @testset "$name" for (name, input) in (
+            "current" => FunctionalCurrent,
+            "kick" => f -> FunctionalKick(f), "conductance" => f -> FunctionalConductance(f; Erev = 30.0),
+            "Poisson rate" => f -> InhomogeneousPoisson(f; weight = 0.2, seed = 3),
+        )
+        each = V(input(f); batch = B, streams = zeros(Int, B))
+        own = [V(input((i, t) -> f(i, t, b))) for b in 1:B]
+        @test allunique(own) && all(b -> each[:, b, :] == own[b], 1:B)
+        for backend in (Serial(), Fused())
+            @test V(input(f); backend) == V(input((i, t) -> f(i, t, 1)); backend)        # a single run is member 1
+        end
+        @test V(input(both); batch = 2)[:, 1, :] == V(input((i, t) -> 1.0 * i))          # `f(i, t)` goes first, as before
+
+        # a function may hold arrays, which move to the device with the network
+        held = input((i, t, b) -> table[i, b])
+        ig = init(net(held; arch = StimDevice()), alg; batch = B)
+        @test ig.state.state.V isa JLArray
+        GPUArrays.allowscalar(false)
+        solve!(ig)
+        GPUArrays.allowscalar(true)
+        @test Array(ig.state.state.V) == solve(net(held), alg; batch = B, progress = false).state.state.V
+    end
+    # on the CPU a function keeps its arrays: a caller may change them between steps
+    gain = [1.0]
+    ig = init(net(FunctionalCurrent((i, t) -> gain[1])), alg)
+    step!(ig); before = copy(ig.state.state.V)
+    gain[1] = 5.0; step!(ig)
+    @test ig.state.state.V[1] - before[1] > 3 * before[1]
+end
+
+# The call that a function takes is settled once, from the methods it has when the stimulus is made.
+narrow(i, t::Float32) = 2.0f0                          # serves networks in Float32 alone
+narrow(i, t, b) = 3.0f0
+narrowmember(i, t::Float32, b) = 5.0f0 * b
+struct Growing end
+(::Growing)(i, t::Float32) = 4.0f0
+const GROWING = (FunctionalCurrent(Growing()), FunctionalKick(Growing()))
+(::Growing)(t) = 9.0f0                                 # comes too late to change them
+mixedform(t) = 9.0f0
+mixedform(i, t::Float32) = 2.0f0 * i
+struct Gain{T}                                         # its form depends on its float type
+    a::T
+end
+(g::Gain)(t::Float32) = g.a + t
+(g::Gain{Float32})(i, t::Float32) = i * g.a + t
+struct Stored{A}                                       # its form depends on where its array is
+    values::A
+end
+Adapt.@adapt_structure Stored
+(f::Stored{<:Array})(i, t) = f.values[1]
+(f::Stored)(t) = f.values[1]
+
+@testset "the call form of an input function" begin
+    m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
+    net(s; arch = SARCH) = DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0f0, 1.0f0), stimuli = s, arch)
+    itot(s; kw...) = solve(net(s), FixedStep(0.5f0); record = (; I = Trace(:itot)), progress = false, kw...).record.I.data
+    V(s; kw...) = Array(solve!(init(net(s; kw...), FixedStep(0.5f0))).state.state.V)
+    @test all(==(2), itot(FunctionalCurrent(narrow))) && all(==(2), itot(FunctionalCurrent(narrow); batch = 2))
+    @test itot(FunctionalCurrent(narrowmember); batch = 2)[1, :, 1] == [5, 10]
+    for arch in (SARCH, StimDevice())
+        @test V(GROWING[1]; arch) == V(FunctionalCurrent((i, t) -> 4.0f0))
+        @test V(GROWING[2]; arch) == V(FunctionalKick((i, t) -> 4.0f0))
+    end
+    for S in (FunctionalCurrent, FunctionalKick)
+        s = S(Stored([4.0f0]))
+        moved = solve!(adapt(JLArray, init(net(s), FixedStep(0.5f0))))
+        @test V(s) == V(S((i, t) -> 4.0f0)) == V(s; arch = StimDevice()) == Array(moved.state.state.V)
+    end
+    @test itot(Dewdrop.convertfloat(Float32, FunctionalCurrent(Gain(4.0))))[:, 1] == [4, 8]
+    # a composition accepts any arguments, so its innermost function decides; it was always called with two
+    @test itot(FunctionalCurrent(abs ∘ mixedform))[:, 1] == [2, 4] && all(==(9), itot(FunctionalCurrent(mixedform)))
+    @test all(==(1), itot(FunctionalCurrent(abs ∘ (t -> -1.0f0))))
+    @test all(==(1), itot(FunctionalCurrent(abs ∘ ((i, t) -> -1.0f0 * i)))[1, :])
+    @test itot(FunctionalCurrent(abs ∘ ((i, t, b) -> -1.0f0 * b)); batch = 2)[1, :, 1] == [1, 2]
+end
+
+@testset "an array with a page per member is refused" begin
+    net(s) = DewdropNetwork(_slif(), 4; input = 0.0, tspan = (0.0, 1.0), stimuli = s)
+    pages = fill(0.1, 4, 10, 2)
+    for s in (TimedArray(pages), TimedArray(pages; as = :kick), InhomogeneousPoisson(pages; weight = 1.0)), kw in ((;), (; batch = 2))
+        @test_throws "f(i, t, b)" init(net(s), FixedStep(0.1); kw...)
     end
 end

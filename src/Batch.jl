@@ -34,6 +34,8 @@ function _build_batched_population(arch, ::Type{T}, N::Int, B::Int, ::Val{names}
 end
 batched_population(arch, model::AbstractNeuronModel, N::Integer, B::Integer) =
     _build_batched_population(arch, float_type(model), Int(N), Int(B), Val(statevars(typeof(model))))
+batched_population(arch, mm::MultiModel, N::Integer, B::Integer) =
+    Population(StructArray(_union_columns(arch, float_type(mm), (Int(N), Int(B)), mm.models)))
 
 # Batched delay ring: (N_post, B, L). The slot index mod(now+delay,L)+1 is shared across B
 # (delay/L are per-structure), so only the target index gains a batch coordinate.
@@ -217,12 +219,14 @@ end
     M.name.wrapper(map(f -> haskey(nt, f) ? convert(fieldtype(M, f), nt[f]) : getfield(m, f), fieldnames(M))...)
 
 # Per-projection synaptic contribution for cell (i,b): deliver (read+clear the ring slot due at
-# step n) → accumulate (gtot/itot) → decay, unrolled over the projection tuple at compile time.
-@inline _bsyn_contribute(::Tuple{}, i, b, n, v0, vj, gtot, itot) = (vj, gtot, itot)
-@inline function _bsyn_contribute(syns::Tuple, i, b, n, v0, vj, gtot, itot)
-    vj, gtot, itot = _bsyn_one(first(syns), i, b, n, v0, vj, gtot, itot)
-    return _bsyn_contribute(Base.tail(syns), i, b, n, v0, vj, gtot, itot)
+# step n) → accumulate (gtot/itot) → decay, unrolled over the projection tuple at compile time. `x` is the context
+# of the cell's stimuli, as in `_syn_contribute`.
+@inline _bsyn_contribute(::Tuple{}, x, vj, gtot, itot) = (vj, gtot, itot)
+@inline function _bsyn_contribute(syns::Tuple, x, vj, gtot, itot)
+    vj, gtot, itot = _bsyn_one(first(syns), x, vj, gtot, itot)
+    return _bsyn_contribute(Base.tail(syns), x, vj, gtot, itot)
 end
+@inline _bsyn_one(s::AbstractSynapseState, x, vj, gtot, itot) = _bsyn_one(s, x.i, x.b, x.n, x.v, vj, gtot, itot)
 # Generic batched per-cell contribution: read + clear the ring slot, resolve this member's coefficients
 # (uniform → the shared NamedTuple; swept → the per-column values), then apply the same `_syn_kinetics`
 # the scalar `_syn_one` uses, so the two paths cannot drift.
@@ -306,10 +310,11 @@ end
 @inline _resolve(m::AbstractNeuronModel, i, b) = _resolve(m, i)
 
 # The batched fused dense step: deliver + drive + accumulate + membrane + decay + threshold +
-# reset + count for every (neuron,batch), in one launch over a 2-D (N,B) ndrange.
-@kernel function _batched_fused_kernel!(V, refrac, spiked, spike_count, itotarr, gtotarr, stimuli, syns, m, dt, n, t, streams, aux)
+# reset + count for every (neuron,batch), in one launch over a 2-D (N,B) ndrange. A `MultiModel` has one launch
+# per group, whose rows start after `offset` (as in `_fused_kernel!`).
+@kernel function _batched_fused_kernel!(V, refrac, spiked, spike_count, itotarr, gtotarr, stimuli, syns, m, dt, n, t, streams, aux, offset)
     I = @index(Global, Cartesian)
-    i = I[1]
+    i = I[1] + offset
     b = I[2]
     @inbounds begin
         v0 = V[i, b]
@@ -320,7 +325,7 @@ end
         m_i = _resolve(m, i, b)                     # per-(neuron, member) model; `= m` for a scalar model
         x0 = stim_ctx(m_i, v0, i, b, n, t, dt, str) # :current/:kick/:conductance ctx for cell (i,b)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))          # itot base: first :current assigns
-        vj, gtot, itot = _bsyn_contribute(syns, i, b, n, v0, false, gtot, itot)   # accumulate against frozen v0
+        vj, gtot, itot = _bsyn_contribute(syns, x0, false, gtot, itot)   # accumulate against frozen v0
         Δg, Δi = _stim_gtot(stimuli, x0)            # prescribed :conductance g(t); a strong-zero identity when absent
         gtot = _addcond(gtot, Δg)
         itot = _addcond(itot, Δi)
@@ -467,10 +472,13 @@ function batched_compacted_scatter!(buf::BatchedRing, conn::SparseCSR, active, n
     return nothing
 end
 
-@inline _bcompacted_propagate!(syn::AbstractSynapseState, active, na, max_na, now) =
-    (batched_compacted_scatter!(syn.buf, syn.conn, active, na, max_na, now; sync = false); nothing)
-@inline _bcompacted_propagate_all!(s::Tuple, active, na, max_na, now) =
-    _foreach_tuple!(_bcompacted_propagate!, s, active, na, max_na, now)
+@inline function _bcompacted_propagate!(syn::AbstractSynapseState, active, na, max_na, integ)
+    _compacts(syn.conn, max_na) || return _bpropagate!(syn, integ)       # the launch is as wide as the busiest member
+    batched_compacted_scatter!(syn.buf, syn.conn, active, na, max_na, integ.n; sync = false)
+    return nothing
+end
+@inline _bcompacted_propagate_all!(s::Tuple, active, na, max_na, integ) =
+    _foreach_tuple!(_bcompacted_propagate!, s, active, na, max_na, integ)
 
 # Propagate dispatched on the batched compaction scratch (mirrors the scalar `_propagate_step!`).
 @inline _batched_propagate_step!(::Nothing, integ) = _bpropagate_all!(integ.syns, integ)
@@ -480,7 +488,7 @@ function _batched_propagate_step!(c::BatchedCompactionScratch, integ)
     _batched_compactify_kernel!(backend)(c.active, c.na, integ.spiked; ndrange = size(integ.spiked))
     copyto!(c.na_host, c.na)                      # bulk (B,)-vector DtoH into reused scratch (no scalar index)
     max_na = maximum(c.na_host)
-    _bcompacted_propagate_all!(integ.syns, c.active, c.na, max_na, integ.n)
+    _bcompacted_propagate_all!(integ.syns, c.active, c.na, max_na, integ)
     return nothing
 end
 
@@ -534,8 +542,8 @@ function _init_batched_voltage_model!(V, bm::BatchedModel, ::Nothing, ::Type{T},
     V .= T.(_resting_member.(bm, 1:size(V, 1), reshape(1:size(V, 2), 1, :)))
     return V
 end
-_init_batched_voltage_model!(V, h::Heterogeneous, ::Nothing, ::Type{T}, seed, streams) where {T} =
-    _init_voltage_model!(V, h, nothing, T, seed)
+_init_batched_voltage_model!(V, m::Union{Heterogeneous, MultiModel}, ::Nothing, ::Type{T}, seed, streams) where {T} =
+    _init_voltage_model!(V, m, nothing, T, seed)
 
 _init_batched_voltage!(V, EL, ::Nothing, ::Type{T}, seed, streams) where {T} = (fill!(V, EL); V)
 _init_batched_voltage!(V, EL, v0::Real, ::Type{T}, seed, streams) where {T} = (fill!(V, T(v0)); V)
@@ -573,15 +581,10 @@ function _batched_init(
     N = prob.n
     dt = T(alg.dt)
     _check_drive(prob.drive, dt)
+    _is_hetero(prob.model) && _check_hetero_schedule(prob.schedule)
     # the megakernel runs the phases of the canonical schedule in one pass
     prob.schedule == default_schedule() ||
         throw(ArgumentError("a batched run (`batch = B`) requires the canonical schedule; run the members one by one, or with `mode = :multirun` of a `batch([nets…])`"))
-    # A single-group `Heterogeneous` model resolves per-neuron through the `_resolve(m,i,b)` seam the
-    # batched megakernel already calls per cell, so it runs in one (N,B) launch (the aux/`w` column and
-    # `_resolve` both delegate through `Heterogeneous`). Only a `MultiModel` (several groups) needs the
-    # per-group launches the single-launch batched kernel cannot express; reject just that.
-    prob.model isa MultiModel &&
-        throw(ArgumentError("MultiModel (multiple model groups) is not supported in batched runs; run separate solves per group, or use block-diagonal batching (`batch([nets…])`)"))
     # STDP in the ensemble batch needs per-column (nedges,B) weights + traces (a follow-on); the
     # shared-CSR batch deliberately keeps one immutable weight set. Rules that never mutate weights
     # (STD: only a per-member (N,B) resource) opt in via `_batch_plastic_supported`.
@@ -594,7 +597,14 @@ function _batched_init(
     # (CuArray → CuDeviceArray); it cannot upload a host array, so a host override would reach the GPU kernel
     # as a non-bitstype argument and fail to compile. (`on_architecture` is a no-op on CPU, so a host
     # override only shows up as a failure on a device.)
-    model = (model_overrides === nothing || isempty(model_overrides)) ? prob.model :
+    swept = !(model_overrides === nothing || isempty(model_overrides))
+    swept && prob.model isa MultiModel && throw(
+        ArgumentError(
+            "model_overrides: the network has a MultiModel, and the name of a parameter does not say which of its groups is meant. " *
+                "Give each member its own model (`batch([nets…])`, with mode = :multirun), or merge groups of one model type into a `Heterogeneous` model"
+        )
+    )
+    model = !swept ? prob.model :
         BatchedModel(prob.model, map(a -> on_architecture(arch, a isa Number ? fill(a, B) : a), model_overrides))
     _check_batched_model(model, N, B)
     state = batched_population(arch, model, N, B)
@@ -630,7 +640,7 @@ function _batched_init(
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
     _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
-    foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
+    foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(
         model, state, stimuli, dt, 0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch,
@@ -639,17 +649,20 @@ function _batched_init(
     )
 end
 
+@inline function _launch_group!(backend, m, integ::BatchedIntegrator, st, offset::Int, len::Int)
+    ia, ga = _accum_sinks(integ)
+    _batched_fused_kernel!(backend)(
+        st.V, st.refrac, integ.spiked, integ.spike_count, ia, ga, integ.stimuli,
+        integ.syns, m, integ.dt, integ.n, _step_time(integ), integ.streams, _aux_col(st, m), offset;
+        ndrange = (len, integ.batch),
+    )
+    return nothing
+end
+
 function _batched_step!(integ::BatchedIntegrator)
     _batched_synprestep_all!(integ.syns, integ)         # streaming drives → fill the (N,B) ring (shared across columns)
     st = integ.state.state
-    V = st.V
-    backend = get_backend(V)
-    ia, ga = _accum_sinks(integ)
-    _batched_fused_kernel!(backend)(
-        V, st.refrac, integ.spiked, integ.spike_count, ia, ga, integ.stimuli,
-        integ.syns, integ.model, integ.dt, integ.n, _step_time(integ), integ.streams, _aux_col(st, integ.model);
-        ndrange = size(V),
-    )
+    _launch_groups!(get_backend(st.V), integ.model, integ, st)       # one launch per group of a `MultiModel` (Fused.jl)
     _batched_propagate_step!(integ.compaction, integ)   # edge-parallel, or compacted per column
     _record_all!(integ.monitors, integ)
     return nothing

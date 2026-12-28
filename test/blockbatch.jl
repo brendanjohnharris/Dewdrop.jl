@@ -271,6 +271,7 @@ end
     sources = (
         PoissonSource(DeltaSynapse(), ec; rate = 10.0, seed = UInt64(1)),
         SpikeSourceArray(DeltaSynapse(), ec, trues(3, 8)),
+        SynapticInput(DeltaSynapse(), PoissonDrive(; rate = 0.1, weight = 1.0), 1:6),
     )
     ordinary = (
         CurrentSynapse(τ = 5.0), DeltaSynapse(), ConductanceSynapse(τ = 5.0, Erev = 0.0),
@@ -307,8 +308,11 @@ end
 @testset "a member is the same in every mode, whatever drives it" begin
     N, B, alg = 6, 3, FixedStep(0.1)
     conn = fixed_prob(Dewdrop.CPU(), N, N, 0.5; weight = 0.4, delay = 0.5, seed = UInt64(7))
-    mk(; input = 0.15, kw...) = DewdropNetwork(
-        _lif(), N; input, tspan = (0.0, 100.0), projection = Projection(DeltaSynapse(), conn), kw...
+    mk(more...; model = _lif(), input = 0.15, kw...) = DewdropNetwork(
+        model, N; input, tspan = (0.0, 100.0), projections = (Projection(DeltaSynapse(), conn), more...), kw...
+    )
+    through(stimulus) = Projection(
+        SynapticInput(ConductanceSynapse(; τ = 5.0, Erev = 0.0), stimulus, 1:N), Dewdrop._empty_csr(Dewdrop.CPU(), N)
     )
     raster(x; kw...) = solve(x, alg; record = (s = Spikes(),), progress = false, kw...)
 
@@ -319,6 +323,11 @@ end
             mk(; stimuli = InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 3.0, seed = 5)),
         "InhomogeneousPoisson, rate(i, t)" =>
             mk(; stimuli = InhomogeneousPoisson((i, t) -> 0.1 * i; weight = 3.0, seed = 5)),
+        "PoissonDrive through a synapse" => mk(through(PoissonDrive(; rate = 0.5, weight = 0.003, seed = 3))),
+        "a MultiModel" => mk(;
+            model = MultiModel([_lif(), AdaptLIF(; τ = 15.0, EL = -68.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0, a = 0.0, b = 0.01, τw = 50.0)], [4, 2]),
+            drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3)
+        ),
     )
     @testset "$name" for (name, net) in random
         ref = raster(net; batch = B).record.s.data
@@ -334,6 +343,9 @@ end
 
     fixed = (
         "a function of the neuron index" => mk(; stimuli = FunctionalCurrent((i, t) -> 0.05 * i)),
+        "rate(i, t, b) through a synapse" =>
+            mk(through(InhomogeneousPoisson((i, t, b) -> 0.1 * i + 0.05 * b; weight = 0.003, seed = 5))),
+        "a function of the neuron and the member" => mk(; stimuli = FunctionalCurrent((i, t, b) -> 0.03 * (i + b))),
         "a TimedArray per neuron" => mk(; stimuli = TimedArray([0.05 * i * (n > 200) for i in 1:N, n in 1:1000])),
         "a current per neuron and member" => mk(; stimuli = ConstantCurrent([0.03 * (i + b) for i in 1:N, b in 1:B])),
     )
@@ -645,4 +657,60 @@ end
     @test_throws ArgumentError run(differ; mode = :block)        # two projections: `1` is member 1's
     bs = run(differ; mode = :multirun)
     @test [_member(bs, 1), _member(bs, 2)] == own
+end
+
+const UPLOADS = Ref(0)
+struct Counted <: Dewdrop.AbstractStimulus end
+Dewdrop.stim_point(::Type{Counted}) = Val(:kick)
+Dewdrop.stim_kick(::Counted, x) = 0.1 * x.b
+Dewdrop.stim_upload(s::Counted, arch) = (UPLOADS[] += 1; s)
+struct Doubled <: Dewdrop.AbstractStimulus                                  # by every upload
+    kick::Float64
+end
+Dewdrop.stim_point(::Type{Doubled}) = Val(:kick)
+Dewdrop.stim_kick(s::Doubled, x) = s.kick
+Dewdrop.stim_upload(s::Doubled, arch) = Doubled(2 * s.kick)
+
+@testset "an input through a synapse is uploaded with its network alone" begin
+    net(τ) = DewdropNetwork(
+        LIF(; τ, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0), 4; input = 0.0, tspan = (0.0, 200.0),
+        projection = Projection(SynapticInput(DeltaSynapse(), Doubled(0.1), 1:4), Dewdrop._empty_csr(Dewdrop.CPU(), 4))
+    )
+    alg = FixedStep(0.1)
+    for (mode, τs) in (:shared => (20.0, 20.0), :fused => (20.0, 30.0), :multirun => (20.0, 30.0), :block => (20.0, 20.0))
+        alone = [solve(net(τ), alg; progress = false).spike_count for τ in τs]
+        for kw in ((;), (; tspan = (0.0, 200.0)))
+            @test solve(batch([net(τ) for τ in τs]), alg; mode, progress = false, kw...).spike_counts == alone
+        end
+    end
+end
+
+@testset "a batch uploads a stimulus of its members once at most" begin
+    arch = Dewdrop.CPU()
+    net() = DewdropNetwork(
+        _lif(), 4; input = 0.3, tspan = (0.0, 5.0), stimuli = Counted(),
+        projection = Projection(SynapticInput(DeltaSynapse(), Counted(), 1:2), Dewdrop._empty_csr(arch, 4))
+    )
+    nets = [net(), net()]
+    @test UPLOADS[] == 4
+    for mode in (:shared, :multirun, :block)
+        UPLOADS[] = 0
+        @test solve(batch(nets), FixedStep(0.1); mode, progress = false).mode === mode
+        @test UPLOADS[] ≤ 4
+    end
+end
+
+@testset "synapse parameters per member need members with one connectome" begin
+    net = DewdropNetwork(
+        _lif(), 4; input = 0.3, tspan = (0.0, 50.0), projection = Projection(
+            CurrentSynapse(; τ = 5.0), fixed_prob(Dewdrop.CPU(), 4, 4, 0.8; weight = 4.0, delay = steps(2), seed = UInt64(1))
+        )
+    )
+    run(mode; kw...) = solve(batch(fill(net, 2)), FixedStep(0.1); mode, progress = false, kw...)
+    swept = (; syn_overrides = Dict(1 => (; τ = [5.0, 9.0])))
+    for mode in (:multirun, :block)
+        @test_throws "mode = :shared or :fused" run(mode; swept...)
+        @test run(mode; syn_overrides = nothing).mode === mode
+    end
+    @test run(:shared; swept...).spike_counts == run(:fused; swept...).spike_counts
 end

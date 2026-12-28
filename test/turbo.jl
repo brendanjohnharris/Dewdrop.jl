@@ -53,13 +53,19 @@ using Test
     @testset "Turbo with COBA conductance synapses" begin
         m = LIF(; τ = 20.0f0, EL = -60.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 1.0f0, tref = 5.0f0)
         conn = fixed_prob(Dewdrop.CPU(), 1000, 1000, 0.05f0; weight = 0.6f0, delay = steps(1), seed = UInt64(2))
-        prob = DewdropNetwork(
-            m, 1000; input = 0.0f0, tspan = (0.0f0, 150.0f0),
-            projection = Projection(ConductanceSynapse(τ = 5.0f0, Erev = 0.0f0), conn)
+        ampa = ConductanceSynapse(τ = 5.0f0, Erev = 0.0f0)
+        input(syn, weight) = Projection(
+            SynapticInput(syn, PoissonDrive(; rate = 0.5f0, weight, seed = 3), 1:500), Dewdrop._empty_csr(Dewdrop.CPU(), 1000)
         )
-        ss = solve(prob, FixedStep(0.1f0); backend = Serial(), v0 = (-60.0f0, -50.0f0))
-        st = solve(prob, FixedStep(0.1f0); backend = Turbo(), v0 = (-60.0f0, -50.0f0))
-        @test st.spike_count == ss.spike_count
+        # the network's own spikes; and an input through a synapse with accumulators, and through one without
+        fired = map(((), (input(ampa, 0.1f0),), (input(DeltaSynapse(), 2.0f0),))) do more
+            prob = DewdropNetwork(m, 1000; input = 0.0f0, tspan = (0.0f0, 150.0f0), projections = (Projection(ampa, conn), more...))
+            ss = solve(prob, FixedStep(0.1f0); backend = Serial(), v0 = (-60.0f0, -50.0f0))
+            st = solve(prob, FixedStep(0.1f0); backend = Turbo(), v0 = (-60.0f0, -50.0f0))
+            @test st.spike_count == ss.spike_count
+            return sum(ss.spike_count)
+        end
+        @test allunique(fired)                           # the inputs arrive
     end
 
     @testset "Turbo with an input from the first step on" begin

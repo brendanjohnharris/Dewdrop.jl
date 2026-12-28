@@ -18,6 +18,15 @@ using ForwardDiff
         sum(s.spike_count) / (8 * duration(s))
     end
 
+    @testset "an input function may serve dual numbers alone" begin
+        both(i, t::ForwardDiff.Dual) = 2 + t
+        both(i, t, b) = 9 + t
+        member(i, t::ForwardDiff.Dual, b) = 2b + t
+        net(f, R) = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R, tref = 0.0), 1; input = 1.0, tspan = (0.0, 1.0), stimuli = FunctionalCurrent(f))
+        V(f) = ForwardDiff.derivative(R -> sum(solve(net(f, R), FixedStep(0.1); backend = Differentiable(β = 0.05)).spike_count), 1.0)
+        @test V(both) == V(member) == V((i, t) -> 2 + t)
+    end
+
     @testset "default eltype is unchanged (the bit-identical guarantee)" begin
         s = solve(build(1.0), FixedStep(0.1))                  # default (Auto) backend
         @test eltype(s.spike_count) == Int                     # Bool/Int preserved for every non-Differentiable run
@@ -130,6 +139,24 @@ using ForwardDiff
             return solve(prob, FixedStep(0.1); backend = Differentiable(), record = (V = Trace(:V),)).record.V.data
         end
         @test trace(; input = 0.0, stimuli = step_input(; amplitude = 30.0)) == trace(; input = 30.0)
+        drive = PoissonDrive(; rate = 20.0, weight = 0.5, seed = 3)                    # as itself, and through a synapse
+        through = Projection(SynapticInput(DeltaSynapse(), drive, 1:2), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
+        @test trace(; input = 0.0, projection = through) == trace(; input = 0.0, drive) != trace(; input = 0.0)
+    end
+
+    @testset "gradient with respect to the weight of an input through a synapse" begin
+        function count(weight::T) where {T}
+            stim = InhomogeneousPoisson([0.1, 0.4]; weight, seed = 4)
+            net = DewdropNetwork(
+                LIF(; τ = T(20.0), EL = T(0.0), Vθ = T(20.0), Vr = T(0.0), R = T(1.0), tref = T(0.0)), 2;
+                input = 12.0, tspan = (0.0, 100.0),
+                projection = Projection(SynapticInput(ConductanceSynapse(; τ = 5.0, Erev = 60.0), stim, 1:2), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
+            )
+            return sum(solve(net, FixedStep(0.1); backend = Differentiable(; β = 0.5), progress = false).spike_count)
+        end
+        h = 1.0e-6
+        @test ForwardDiff.derivative(count, 0.1) ≈ (count(0.1 + h) - count(0.1 - h)) / 2h rtol = 1.0e-5
+        @test count(0.2) > count(0.1)
     end
 
     @testset "error paths (CPU-only, no plastic projections, canonical for now)" begin

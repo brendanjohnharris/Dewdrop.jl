@@ -32,11 +32,14 @@ using KernelAbstractions: @kernel, @index
 # so the fold is independent of projection order. `vj` accumulates voltage jumps, applied by the
 # caller after the fold. Both match BrainPy (`sum_current_inputs(V)` before `sum_delta_inputs()`) and
 # Brian2 (the `groups` slot before the `synapses` slot).
-@inline _syn_contribute(::Tuple{}, i, n, v0, vj, gtot, itot) = (vj, gtot, itot)
-@inline function _syn_contribute(syns::Tuple, i, n, v0, vj, gtot, itot)
-    vj, gtot, itot = _syn_one(first(syns), i, n, v0, vj, gtot, itot)
-    return _syn_contribute(Base.tail(syns), i, n, v0, vj, gtot, itot)
+# `x` is the context of the neuron's stimuli (`stim_ctx`), whose `v` is `v0`: a `SynapticInput` reads all of it, any
+# other synapse the neuron, the step, and `v0`.
+@inline _syn_contribute(::Tuple{}, x, vj, gtot, itot) = (vj, gtot, itot)
+@inline function _syn_contribute(syns::Tuple, x, vj, gtot, itot)
+    vj, gtot, itot = _syn_one(first(syns), x, vj, gtot, itot)
+    return _syn_contribute(Base.tail(syns), x, vj, gtot, itot)
 end
+@inline _syn_one(s::AbstractSynapseState, x, vj, gtot, itot) = _syn_one(s, x.i, x.n, x.v, vj, gtot, itot)
 
 # Read and clear neuron `i`'s due ring-buffer slot at step `n` (the per-projection "deliver"); shared
 # by every `_syn_one` below. `_slotof` (Delays.jl) is the same 1-based slot math the scatter uses.
@@ -102,7 +105,7 @@ end
         x0 = stim_ctx(m_i, v0, i, 1, n, t, dt, 0)                    # :current/:kick/:conductance ctx (b=1, stream=0)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))           # itot base: first :current assigns
         # synaptic deliver + accumulate + decay, all against the frozen `v0`; jumps land below
-        vj, gtot, itot = _syn_contribute(syns, i, n, v0, false, gtot, itot)
+        vj, gtot, itot = _syn_contribute(syns, x0, false, gtot, itot)
         # prescribed :conductance g(t), folded after synapse accumulation (a strong-zero identity when absent)
         Δg, Δi = _stim_gtot(stimuli, x0)
         gtot = _addcond(gtot, Δg)
@@ -155,13 +158,13 @@ function _launch_fused!(integ::DewdropIntegrator)
 end
 
 @inline _launch_groups!(backend, m::AbstractNeuronModel, integ, st) =
-    _launch_group!(backend, m, integ, st, 0, length(st.V))
+    _launch_group!(backend, m, integ, st, 0, size(st.V, 1))
 @inline _launch_groups!(backend, mm::MultiModel, integ, st) =
     _launch_grouped!(backend, mm.models, mm.ranges, integ, st)
 @inline _launch_grouped!(backend, ::Tuple{}, ::Tuple{}, integ, st) = nothing
 @inline function _launch_grouped!(backend, models::Tuple, ranges::Tuple, integ, st)
     r = first(ranges)
-    _launch_group!(backend, first(models), integ, st, first(r) - 1, length(r))
+    isempty(r) || _launch_group!(backend, first(models), integ, st, first(r) - 1, length(r))    # CUDA cannot launch 0 threads
     return _launch_grouped!(backend, Base.tail(models), Base.tail(ranges), integ, st)
 end
 @inline function _launch_group!(backend, m, integ, st, offset::Int, len::Int)

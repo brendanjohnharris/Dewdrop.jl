@@ -222,6 +222,19 @@ function drive!(
     )
     return nb
 end
+
+"""
+    drive!(nb, target, synapse, stimulus) -> nb
+
+Deliver `stimulus` to the `target` sub-population through any `synapse` model: a [`SynapticInput`](@ref), in which
+every neuron draws its own events. `stimulus` is a [`PoissonDrive`](@ref), an [`InhomogeneousPoisson`](@ref), a
+[`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`, with values in the unit of the synapse's weights.
+As for [`stimulate!`](@ref), its arrays and functions are indexed by the neuron in the whole network.
+"""
+function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, stimulus)
+    push!(nb.projspecs, _ProjSpec(:input, target, synapse, (; stimulus), nothing))
+    return nb
+end
 export drive!
 
 # The default `seed` of a drive that follows `k` others. Mixed by Philox: `_rng_key` folds the source index in
@@ -344,9 +357,13 @@ function _check_populations(conn, what, sources::Pair, targets::Pair)
     return nothing
 end
 
+_source_name(spec::_ProjSpec) = spec.src === :__poisson__ ? :poisson : spec.src
+
 # build one projection's connectivity from its spec, resolving src/dst names against the registry.
 function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N::Int)
     spec.src === :__poisson__ && return _build_drive(spec, reg, arch, N)   # targeted Poisson drive
+    haskey(spec.kw, :stimulus) &&          # `drive!(nb, target, synapse, stimulus)`: `:input` is only its label
+        return Projection(SynapticInput(spec.synapse, spec.kw.stimulus, _subrange(reg, spec.dst)), _empty_csr(arch, N))
     sources = _subrange(reg, spec.src)
     targets = _subrange(reg, spec.dst)
     kw = spec.kw
@@ -446,7 +463,7 @@ function _build_network(
     positions = _combine_positions(positions_in, sizes)
     projs = Tuple(_build_projection(spec, reg, positions, arch, N) for spec in projspecs)
     labels = isempty(projspecs) ? nothing :
-        Tuple((spec.src === :__poisson__ ? :poisson : spec.src) => spec.dst for spec in projspecs)
+        Tuple(_source_name(spec) => spec.dst for spec in projspecs)
     return DewdropNetwork(
         model, N; input = in_, tspan = tspan, arch = arch,
         schedule = schedule, projections = projs, drive = drive, subpops = reg, positions = positions,
