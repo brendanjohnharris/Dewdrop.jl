@@ -16,7 +16,8 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 # `b`/`stream` (scalar: b=1, stream=0, matching the 4-arg RNG; batched: b, streams[b]). `m` is the
 # neuron's own model (`:noise` needs `_tau`); `v` the membrane; `t = t0 + n * dt` the current time.
 # No kick below reads `v`. One that does gets the voltage at the start of the step from the fused and batched kernels,
-# but from Serial and Turbo the voltage after the jumps that came before it in the step.
+# but from Serial and Turbo the voltage after the jumps that came before it in the step. (The kick of a `SynapticInput`
+# gets the voltage at the start of the step on every path.)
 @inline stim_ctx(m, v, i, b, n, t, dt, stream) = (; m, v, i, b, n, t, dt, stream)
 
 # The current step's simulation time, from the step count (so no accumulated-float drift under Float32).
@@ -267,7 +268,9 @@ _upload_f(::CPU, f) = f
 
 An external input current evaluated LIVE at every step from `f(t)` (space-uniform), `f(i, t)` (per neuron
 `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a batch; 1 in a single run), folded into
-`itot`. Pure and stateless. `f` may use numbers and arrays; a network built for the GPU copies those that `f`
+`itot`. `f` is called in the first of the forms `f(i, t)`, `f(t)`, and `f(i, t, b)` that it has a method for, so a
+function with an optional third argument (`f(i, t, b = 1)`) or with any number of arguments (`f(args...)`) does not
+receive the member. Pure and stateless. `f` may use numbers and arrays; a network built for the GPU copies those that `f`
 captures to the device (write `f` in a `let` block or a function, since it does not capture global variables; a
 callable struct needs `Adapt.@adapt_structure`). For recorded / tabulated signals use [`TimedArray`](@ref); for common
 analytic shapes see [`ramp`](@ref) / [`step_input`](@ref) / [`sinusoid`](@ref) / [`pulses`](@ref).

@@ -329,12 +329,12 @@ _materialize_member(m, alg, tspan) = throw(
 )
 
 # Equality by content. Members built one by one hold equal data in distinct arrays, and on a device even the
-# same host array is uploaded once per member.
+# same host array is uploaded once per member. `isequal`: 0.0 and -0.0 can give different results, a NaN and itself cannot.
 _same(a::AbstractArray, b::AbstractArray) =
-    a === b || (size(a) == size(b) && on_architecture(CPU(), a) == on_architecture(CPU(), b))
+    a === b || (size(a) == size(b) && isequal(on_architecture(CPU(), a), on_architecture(CPU(), b)))
 function _same(a, b)
     a === b && return true
-    (typeof(a) === typeof(b) && fieldcount(typeof(a)) > 0) || return a == b
+    (typeof(a) === typeof(b) && fieldcount(typeof(a)) > 0) || return isequal(a, b)
     return all(i -> _same(getfield(a, i), getfield(b, i)), 1:fieldcount(typeof(a)))
 end
 

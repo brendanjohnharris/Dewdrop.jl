@@ -119,6 +119,10 @@ end
         @test_throws "kick" SynapticInput(ampa, stim, 1:N)
     end
     @test_throws ArgumentError SynapticInput(ampa, ampa, 1:N)
+    for targets in ([1, 3, 5], 1:2:5, 3)                                   # not a `MethodError`
+        @test_throws "consecutive" SynapticInput(ampa, poisson, targets)
+    end
+    @test_throws "kick" drive!(network(; tspan = (0.0, 60.0)), :E, ampa, FunctionalCurrent(t -> 1.0))       # before `build`
     for kw in ((;), (; batch = 2))
         start(net) = init(net, alg; kw...)
         @test_throws "neurons 1:6" start(_innet(ampa, poisson; targets = 1:7))
@@ -131,7 +135,7 @@ end
         @test_throws "must be empty" start(one(Projection(SynapticInput(ampa, poisson, 1:N), conn)))
         @test_throws "cannot wrap" start(one(_input(SynapticInput(ampa, poisson, 1:N), poisson, 1:N, N)))
         for plasticity in (STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0), STD(; U = 0.5, τD = 100.0))
-            @test_throws ArgumentError start(one(Projection(SynapticInput(ampa, poisson, 1:N), Dewdrop._empty_csr(Dewdrop.CPU(), N); plasticity)))
+            @test_throws "external drive" start(one(Projection(SynapticInput(ampa, poisson, 1:N), Dewdrop._empty_csr(Dewdrop.CPU(), N); plasticity)))
         end
     end
     # a run may not be stepped past the data of its input
@@ -220,4 +224,53 @@ Dewdrop.stim_kick(s::TableKick, x) = s.table[x.i, x.n + 1]
         end
     end
     @test occursin("rate=0.4", sprint(show, SynapticInput(ampa, PoissonDrive(; rate = 0.4, weight = 1.0), 1:6)))
+end
+
+@testset "a step with an input allocates nothing" begin
+    poisson, alg = PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3), FixedStep(0.1)
+    dual = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
+    cases = (
+        (ConductanceSynapse(; τ = 5.0, Erev = 0.0), poisson, Serial()), (DeltaSynapse(), poisson, Serial()), (dual, poisson, Serial()),
+        (CurrentSynapse(; τ = 5.0), InhomogeneousPoisson((i, t) -> 0.1i + t / 200; weight = 1.0, seed = 6), Serial()), (dual, poisson, Fused()),
+    )
+    @testset "$(nameof(typeof(syn))), $(nameof(typeof(stim))), $backend" for (syn, stim, backend) in cases
+        warm = init(_innet(syn, stim), alg; backend)
+        step!(warm)
+        @test @allocated(step!(warm)) == 0
+    end
+end
+
+struct ReadsV <: Dewdrop.AbstractStimulus end                 # a kick that depends on the voltage
+Dewdrop.stim_point(::Type{ReadsV}) = Val(:kick)
+Dewdrop.stim_kick(::ReadsV, x) = x.v / 100
+
+@testset "every jump of a step is taken from the voltage at its start" begin
+    jumps = (_input(DeltaSynapse(), FunctionalKick(t -> 1.0), 1:6, 6), _input(DeltaSynapse(), ReadsV(), 1:6, 6))
+    net(projections) = DewdropNetwork(_inlif(), 6; input = 150.0, tspan = (0.0, 60.0), projections)
+    ref = _involts(net(jumps); backend = Fused())
+    @test _involts(net(jumps); batch = 2)[:, 1, :] == ref
+    for order in (jumps, reverse(jumps))                      # `≈`: the paths add the jumps in another order
+        @test _involts(net(order); backend = Serial()) ≈ ref rtol = 1.0e-12
+    end
+end
+
+@testset "an input is a projection by itself" begin
+    N, ampa, stim = 6, ConductanceSynapse(; τ = 5.0, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3)
+    net(; kw...) = DewdropNetwork(_inlif(), N; input = 150.0, tspan = (0.0, 60.0), kw...)
+    input = SynapticInput(ampa, stim, 2:5)
+    ref = _involts(_innet(ampa, stim; targets = 2:5))
+    @test _involts(net(; projection = input)) == ref
+    conn = fixed_prob(Dewdrop.CPU(), N, N, 0.5; weight = 1.0, delay = steps(3), seed = 1)
+    @test net(; projections = (input, Projection(DeltaSynapse(), conn))).projections[1].conn isa Dewdrop.SparseCSR
+    @test Array(solve!(init(net(; projection = input, arch = InputDevice()), FixedStep(0.1); batch = 2)).state.state.V)[:, 1] == ref[:, end]
+    @test_throws "connectome" net(; projection = ampa)        # a synapse between neurons needs its connections
+    extconn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 5, 0.5, 1)]; npre = 1, npost = N)             # and so may the other sources
+    replay = net(; projection = SpikeSourceArray(DeltaSynapse(), extconn, fill(true, 1, 600))).projections[1]
+    @test replay.synapse isa SpikeSourceArray && Dewdrop.nedges(replay.conn) == 0
+end
+
+@testset "a batch keeps no delay ring for an input" begin
+    ig = init(_innet(ConductanceSynapse(; τ = 5.0, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0)), FixedStep(0.1); batch = 3)
+    @test size(ig.syns[1].inner.buf.slots) == (0, 3, 1)
+    @test size(ig.syns[1].inner.acc.g) == (6, 3)
 end

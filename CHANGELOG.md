@@ -13,6 +13,8 @@ All notable changes to Dewdrop.jl are documented here.
 - `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
   kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
   `drive!(nb, target, synapse, stimulus)`.
+- A `SynapticInput`, `PoissonSource`, or `SpikeSourceArray` is a `projection` of a `DewdropNetwork` by itself, without
+  an empty connectome around it.
 - The function of a stimulus may capture arrays on the GPU; they are copied to the device.
 - `scatter = :auto` counts the members of a batch, so that a GPU batch takes the compacted scatter once that is
   faster: with 2e6 edges and 16 members on an L40S, a step takes 28 µs instead of 106 µs. The results are the same.
@@ -37,6 +39,8 @@ All notable changes to Dewdrop.jl are documented here.
 - `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
   number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.
 - A `MultiModel` with an empty group runs on the GPU.
+- A `batch(…)` takes members that differ in the sign of a zero for different: where a mode takes a stimulus, a
+  projection, or a model from the first member, it refuses them. Such members ran with those of the first.
 - The function of a stimulus may be a composition of a function of the time, such as `FunctionalCurrent(abs ∘ sin)`.
 - The advisor suggests `scatter = :compacted` only to a run that forced `:edge` where `:auto` would not. It did so
   for every sparsely firing GPU network with more than 1e6 edges, although the compacted scatter was 2.7 times

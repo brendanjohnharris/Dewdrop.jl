@@ -127,8 +127,8 @@ end
 An external drive that replays a fixed spike pattern (rather than drawing them): `spikes` is an `n_ext × nsteps`
 boolean matrix (virtual source × step), scattered each step through `extconn` (an `n_ext × N` CSR of per-edge
 weights + delays) into the wrapped `synapse`'s state. Deterministic (no RNG); the postsynaptic kinetics are
-exactly `synapse`'s, so it composes with any synapse family + per-edge delays. Add to a network as
-`Projection(SpikeSourceArray(...), Dewdrop._empty_csr(arch, N))`; batched runs share the pattern across columns.
+exactly `synapse`'s, so it composes with any synapse family + per-edge delays. Give it to a [`DewdropNetwork`](@ref)
+as a `projection`; batched runs share the pattern across columns.
 """
 struct SpikeSourceArray{S <: AbstractSynapseModel, C, SP} <: AbstractSynapseModel
     synapse::S       # inner postsynaptic synapse model (its kinetics define the response)

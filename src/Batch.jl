@@ -166,11 +166,11 @@ end
 # (see `_batch_plastic_supported`) add their own method, e.g. STD in Plasticity.jl.
 _make_batched_synstate(arch, m, conn, ::Nothing, ::Type{T}, N, B, dt, over) where {T} =
     _make_batched_synstate(arch, m, conn, T, N, B, dt, over)
-function _make_batched_synstate(arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over) where {T}
+function _make_batched_synstate(arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over; ringrows = N) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, Int(N), Int(B)), zero(T)), length(names)))
     buf = BatchedRing(
-        arch, T, N, B, maximum(conn.delay; init = 0);
+        arch, T, ringrows, B, maximum(conn.delay; init = 0);
         scale = fixedpoint_scale(conn.post, conn.weight, N)
     )
     return BatchedSyn(m, acc, buf, conn, _build_coeffs(arch, m, dt, Int(B), over, T))
@@ -588,6 +588,7 @@ function _batched_init(
     # STDP in the ensemble batch needs per-column (nedges,B) weights + traces (a follow-on); the
     # shared-CSR batch deliberately keeps one immutable weight set. Rules that never mutate weights
     # (STD: only a per-member (N,B) resource) opt in via `_batch_plastic_supported`.
+    foreach(p -> p.plasticity === nothing || _check_plastic_wrappable(p.synapse), prob.projections)   # as a single run says
     any(p -> !(p.plasticity === nothing || _batch_plastic_supported(p.plasticity)), prob.projections) &&
         throw(ArgumentError("this plasticity rule is not supported in batched runs (per-column weights are not expressible on the shared CSR); run B sequential plastic solves instead"))
     # `model_overrides` (a NamedTuple of per-member (B) or per-(neuron,member) (N×B) field arrays) wraps the

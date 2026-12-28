@@ -696,7 +696,7 @@ end
     for mode in (:shared, :multirun, :block)
         UPLOADS[] = 0
         @test solve(batch(nets), FixedStep(0.1); mode, progress = false).mode === mode
-        @test UPLOADS[] ≤ 4
+        @test UPLOADS[] ≤ length(nets)                        # the `stimuli` of a member at most; its input through a synapse never again
     end
 end
 
@@ -713,4 +713,16 @@ end
         @test run(mode; syn_overrides = nothing).mode === mode
     end
     @test run(:shared; swept...).spike_counts == run(:fused; swept...).spike_counts
+end
+
+@testset "members that differ in the sign of a zero differ" begin
+    net(a) = DewdropNetwork(
+        _lif(), 2; input = 0.3, tspan = (0.0, 5.0),
+        projection = Projection(SynapticInput(DeltaSynapse(), FunctionalKick((i, t) -> copysign(0.1, a[i])), 1:2), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
+    )
+    nets = [net([0.0, 0.0]), net([-0.0, -0.0])]
+    for mode in (:shared, :fused)                             # either would give both members the input of the first
+        @test_throws ArgumentError solve(batch(nets), FixedStep(0.1); mode, progress = false)
+    end
+    @test Dewdrop._same(NaN, NaN) && Dewdrop._same([NaN], [NaN]) && !Dewdrop._same(0.0, -0.0)
 end

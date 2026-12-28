@@ -198,7 +198,9 @@ Attach a streaming external Poisson drive to the `target` sub-population: `n_ext
 (rate `rate` Hz) wired to `target` by `fixed_prob(p)`, delivering through any `synapse` model (the
 postsynaptic kinetics). Appended as a drive projection (a [`PoissonSource`](@ref) over an empty outer
 CSR), materialised at [`build`](@ref) once `target`'s global range is known. `adjust` (e.g.
-[`correlate_weights`](@ref)) optionally rescales the external weights.
+[`correlate_weights`](@ref)) optionally rescales the external weights. A source reaches several neurons, and its
+spikes are the same for every member of a batch; for events drawn anew by every neuron and member, give a stimulus
+instead (`drive!(nb, target, synapse, stimulus)`).
 
 `seed` keys the wiring and `fire_seed` the firing. A drive without a `seed` gets one from its position among
 the drives of `nb`, so the drives are independent; without a `fire_seed`, `seed` keys the firing too. Drives
@@ -227,12 +229,17 @@ end
     drive!(nb, target, synapse, stimulus) -> nb
 
 Deliver `stimulus` to the `target` sub-population through any `synapse` model: a [`SynapticInput`](@ref), in which
-every neuron draws its own events. `stimulus` is a [`PoissonDrive`](@ref), an [`InhomogeneousPoisson`](@ref), a
-[`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`, with values in the unit of the synapse's weights.
-As for [`stimulate!`](@ref), its arrays and functions are indexed by the neuron in the whole network.
+every neuron, and every member of a batch, draws its own events. `stimulus` is a [`PoissonDrive`](@ref), an
+[`InhomogeneousPoisson`](@ref), a [`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`, with values in the
+unit of the synapse's weights and rates in events per unit of time (per ms, not Hz as for the virtual sources of the
+form with `rate`, `n_ext`, and `p`). As for [`stimulate!`](@ref), its arrays and functions are indexed by the neuron
+in the whole network.
+
+Two inputs whose stimuli have the same type and seed draw from one stream (see [`SynapticInput`](@ref)); give
+independent inputs different seeds.
 """
 function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, stimulus)
-    push!(nb.projspecs, _ProjSpec(:input, target, synapse, (; stimulus), nothing))
+    push!(nb.projspecs, _ProjSpec(:input, target, synapse, (; stimulus = _check_input_stimulus(stimulus)), nothing))
     return nb
 end
 export drive!

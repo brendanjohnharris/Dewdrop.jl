@@ -88,7 +88,9 @@ fig
 
 [`FunctionalCurrent`](@ref) evaluates a pure function at every step: `f(t)` (space-uniform), `f(i, t)` (per
 neuron `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a [batch](@ref "Batching and ensembles");
-1 in a single run). It is stateless. The function may use numbers and arrays. On the GPU it can only use those that it
+1 in a single run). It is called in the first of the forms `f(i, t)`, `f(t)`, and `f(i, t, b)` that it has a method
+for, so a function with an optional third argument or with any number of arguments does not receive the member.
+It is stateless. The function may use numbers and arrays. On the GPU it can only use those that it
 captures, which the network copies to the device when it is built. A function does not capture global variables, so
 write it in a `let` block or inside another function.
 
@@ -192,22 +194,24 @@ potential. In a builder, give [`drive!`](@ref) the synapse and the stimulus:
 
 ```julia
 ampa = ConductanceSynapse(τ = 5.0, Erev = 0.0)
-drive!(nb, :E, ampa, PoissonDrive(rate = 2.4, weight = 0.5))                     # 2.4 events per ms, 0.5 nS each
+drive!(nb, :E, ampa, PoissonDrive(rate = 2.4, weight = 0.5, seed = 1))           # 2.4 events per ms, 0.5 nS each
 drive!(nb, :I, ampa, InhomogeneousPoisson((i, t) -> 1 + sin(t / 50); weight = 0.5, seed = 2))
 ```
 
-Without a builder, it is the synapse of a projection with an empty connectome:
+Without a builder, it is a projection of the network:
 
 ```julia
 background = SynapticInput(ampa, PoissonDrive(rate = 2.4, weight = 0.5), 1:N)    # onto neurons 1 to N
-DewdropNetwork(m, N; input = 0.0, tspan = tspan,
-               projections = (Projection(background, Dewdrop._empty_csr(arch, N)),))
+DewdropNetwork(m, N; input = 0.0, tspan = tspan, projection = background)
 ```
 
-Every neuron draws its own events, and so does every member of a batch. Rates are in events per ms. Arrays and functions
-are indexed by the neuron in the whole network, so an array has a row for every neuron, targeted or not. Two inputs whose
-stimuli have the same type, seed, and rate deliver the same events, for example one release that opens two kinds of
-receptor.
+Every neuron draws its own events, and so does every member of a batch. Rates are in events per ms, and weights are
+plain numbers in the unit of the synapse's weights (a `PoissonDrive` reads a weight with a unit as a voltage). Arrays and
+functions are indexed by the neuron in the whole network, so an array has a row for every neuron, targeted or not.
+
+Two inputs whose stimuli have the same type and seed draw from one stream. At equal rates they deliver the same events,
+for example one release that opens two kinds of receptor; at different rates, a neuron receives no more events in a step
+from the slower than from the faster. Give independent inputs different seeds, as above.
 
 [`PoissonSource`](@ref), the form of [`drive!`](@ref) with `rate`, `n_ext` and `p`, differs in three ways: its virtual
 sources each reach several neurons and so correlate them, their spikes are the same for all members of a batch, and
@@ -224,8 +228,7 @@ spikes, so the postsynaptic kinetics are exactly the wrapped synapse's.
 extconn = Dewdrop.SparseCSR(arch, [(1, 5, 0.5, 1)]; npre = 1, npost = N)   # source 1 → neuron 5
 spikes = fill(false, 1, nsteps); spikes[1, 100:100:end] .= true
 DewdropNetwork(m, N; input = 0.0, tspan = tspan,
-    projections = (Projection(SpikeSourceArray(DeltaSynapse(), extconn, spikes),
-                              Dewdrop._empty_csr(arch, N)),))
+               projection = SpikeSourceArray(DeltaSynapse(), extconn, spikes))
 ```
 
 ## Combining stimuli

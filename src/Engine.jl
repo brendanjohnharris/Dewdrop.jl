@@ -109,8 +109,10 @@ stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 A simulation problem: `N` units of neuron `model` driven by external `input` (a scalar
 constant current, or a per-unit array) over `tspan`. An optional recurrent [`Projection`](@ref)
-adds synaptic coupling. A run starts at `tspan[1]` and takes the whole number of steps nearest to the length of
-`tspan`. The arrays of `model`, `input`, and `stimuli` move to `arch`; a connectome stays where it was built.
+adds synaptic coupling; a source that holds its own targets ([`SynapticInput`](@ref), [`PoissonSource`](@ref),
+[`SpikeSourceArray`](@ref)) is a `projection` by itself. A run starts at `tspan[1]` and takes the whole number of steps
+nearest to the length of `tspan`. The arrays of `model`, `input`, and `stimuli` move to `arch`; a connectome stays
+where it was built.
 """
 struct DewdropNetwork{M <: AbstractNeuronModel, In, A <: AbstractArchitecture, S <: Schedule, T, P <: Tuple, DR, NO, SP <: NamedTuple, PO, PG, SM <: Tuple}
     model::M
@@ -127,10 +129,14 @@ struct DewdropNetwork{M <: AbstractNeuronModel, In, A <: AbstractArchitecture, S
     projlabels::PG              # per-projection `:src => :dst` names (host metadata, from the builder), or `nothing`
     stimuli::SM                 # extra AbstractStimulus tuple (TimedArray/Functional/…); folded with input/drive/noise
 end
-# normalise the `projection` (singular) / `projections` (plural) keywords to a tuple
-_normalize_projections(p::Projection, ::Nothing) = (p,)
-_normalize_projections(::Nothing, ::Nothing) = ()
-_normalize_projections(::Nothing, ps) = Tuple(ps)
+# normalise the `projection` (singular) / `projections` (plural) keywords to a tuple. A source holds its own targets,
+# so it may come without the empty connectome of its projection.
+_normalize_projections(::Nothing, ::Nothing, arch, N) = ()
+_normalize_projections(p, ::Nothing, arch, N) = (_as_projection(p, arch, N),)
+_normalize_projections(::Nothing, ps, arch, N) = map(p -> _as_projection(p, arch, N), Tuple(ps))
+_as_projection(p::Projection, arch, N) = p
+_as_projection(s::AbstractSynapseModel, arch, N) = is_source_synapse(s) ? Projection(s, _empty_csr(arch, N)) :
+    throw(ArgumentError("a $(nameof(typeof(s))) between neurons needs their connectome: `Projection(synapse, connectome)`"))
 # normalise the subpop registry: always carry an implicit `:all` spanning the whole population, with
 # any user-named subpops layered on top (a user-supplied `:all` wins). Pure host-side metadata.
 _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
@@ -145,7 +151,7 @@ function DewdropNetwork(
     T = float_type(model)
     in_ = on_architecture(arch, to_current(input))     # per-unit input arrays move to the architecture
     model = on_architecture(arch, model)               # and so do the arrays of a Heterogeneous model or group
-    projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections))
+    projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(_stimtuple(stimuli), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
 end
@@ -468,7 +474,11 @@ end
 
 # Compile-time tuple unrolls (dispatch on each element's concrete type → no runtime dispatch).
 @inline _deliver_all!(s::Tuple, integ) = _foreach_tuple!(_deliver!, s, integ)
-@inline _deliver_jump_all!(s::Tuple, integ) = _foreach_tuple!(_deliver_jump!, s, integ)
+@inline _stage_jump!(::AbstractSynapseState, integ) = nothing      # a SynapticInput works its jumps out before any is added
+@inline function _deliver_jump_all!(s::Tuple, integ)
+    _foreach_tuple!(_stage_jump!, s, integ)
+    return _foreach_tuple!(_deliver_jump!, s, integ)
+end
 @inline _accum_all!(s::Tuple, gtot, itot, V) = _foreach_tuple!(_accumulate!, s, gtot, itot, V)
 @inline _decay_all!(s::Tuple) = _foreach_tuple!(_decay!, s)
 
