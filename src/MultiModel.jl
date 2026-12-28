@@ -30,6 +30,7 @@ end
 function MultiModel(models::AbstractVector, sizes::AbstractVector)
     isempty(models) && error("MultiModel needs at least one group")
     length(models) == length(sizes) || error("MultiModel: $(length(models)) models but $(length(sizes)) sizes")
+    any(m -> m isa MultiModel, models) && error("MultiModel: a group cannot be a MultiModel itself; list its groups in this one")
     T = float_type(first(models))
     all(m -> float_type(m) === T, models) ||
         error("MultiModel: all groups must share one float type (got $(unique(float_type.(models))))")

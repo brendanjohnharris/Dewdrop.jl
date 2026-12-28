@@ -162,3 +162,8 @@ end
         @test occursin("canonical schedule", message) && !occursin("multirun", message)            # which refuses it too
     end
 end
+
+@testset "a group is not a MultiModel itself" begin
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    @test_throws "itself" MultiModel([MultiModel([lif, lif], [1, 1]), lif], [2, 1])        # not a `MethodError` at the first step
+end

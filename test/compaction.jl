@@ -152,3 +152,11 @@ end
         @test res(:compacted, Dewdrop.GPU(), prob(small)) === :compacted
     end
 end
+
+@testset "a batch without members steps with either scatter" begin
+    conn = fixed_prob(ARCH, 4, 4, 0.5; weight = 1.0, delay = steps(1), seed = 1)
+    net = DewdropNetwork(_lif(), 4; input = 30.0, tspan = (0.0, 5.0), projection = Projection(DeltaSynapse(), conn))
+    for scatter in (:edge, :compacted)
+        @test size(solve(net, FixedStep(0.1); batch = 0, scatter, progress = false).state.state.V) == (4, 0)
+    end
+end

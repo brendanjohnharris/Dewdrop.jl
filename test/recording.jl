@@ -300,3 +300,14 @@ end
     probe = take(10; record = (r = Probe(integ -> integ.itot; n = 4),))
     @test_throws "cannot take step 11" step!(probe)
 end
+
+@testset "a trace of a projection is checked at init" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    conn = fixed_prob(Dewdrop.CPU(), 4, 4, 0.5; weight = 1.0, delay = steps(1), seed = 1)
+    net = DewdropNetwork(m, 4; input = 0.0, tspan = (0.0, 1.0), projection = Projection(DeltaSynapse(), conn))
+    for kw in ((;), (; batch = 2))
+        start(record) = init(net, FixedStep(0.1); record, kw...)
+        @test_throws "no `g`" start((; g = Trace(:g; projection = 1)))                     # a jump has no accumulator
+        @test_throws "1 projection" start((; g = Aggregate(Trace(:g; projection = 2), :mean)))
+    end
+end

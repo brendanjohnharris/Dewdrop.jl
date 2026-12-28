@@ -394,6 +394,18 @@ function _ncols(nsteps, every, bin = 1)
     return bin > 1 ? fld(nsteps, bin) : cld(nsteps, every)
 end
 
+# A trace of a projection names one of its accumulators. Checked at init: the read is first compiled at a sample.
+_check_source(m, syns) = hasproperty(m, :src) ? _check_source(m.src, syns) : nothing
+function _check_source(::SynSrc{P, V}, syns) where {P, V}
+    P in 1:length(syns) || throw(
+        ArgumentError("a monitor reads `$V` of projection $P, but the network has $(length(syns)) projection$(length(syns) == 1 ? "" : "s")")
+    )
+    names = keys(_syn_acc(syns[P]))
+    V in names || throw(
+        ArgumentError("projection $P has no `$V` to record: " * (isempty(names) ? "its synapse jumps the voltage" : "it has $(join(names, ", "))"))
+    )
+    return nothing
+end
 _srcof(t::Trace) = t.projection === nothing ? (t.var in (:gtot, :itot) ? AccumSrc{t.var}() : StateSrc{t.var}()) : SynSrc{t.projection, t.var}()
 
 # materialise a spec → a runtime monitor (called per entry of the `record` NamedTuple at init).

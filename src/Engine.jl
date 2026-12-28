@@ -303,6 +303,7 @@ function CommonSolve.init(
     itot = fill!(allocate(arch, T, N), zero(T))
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
+    foreach(m -> _check_source(m, syns), monitors)
     compaction = _make_compaction(scatter, arch, N)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)

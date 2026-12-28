@@ -487,7 +487,7 @@ function _batched_propagate_step!(c::BatchedCompactionScratch, integ)
     fill!(c.na, 0)
     _batched_compactify_kernel!(backend)(c.active, c.na, integ.spiked; ndrange = size(integ.spiked))
     copyto!(c.na_host, c.na)                      # bulk (B,)-vector DtoH into reused scratch (no scalar index)
-    max_na = maximum(c.na_host)
+    max_na = maximum(c.na_host; init = 0)         # a batch may have no members
     _bcompacted_propagate_all!(integ.syns, c.active, c.na, max_na, integ)
     return nothing
 end
@@ -634,6 +634,7 @@ function _batched_init(
     end
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
     monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, alg.dt, prob.subpops)
+    foreach(m -> _check_source(m, syns), monitors)
     # fail at init, not mid-solve: the compacted scatter has no plastic variant (STD deposits w·x)
     scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
         throw(ArgumentError("scatter = :compacted is not supported with plasticity (STD); use scatter = :edge (the default)"))

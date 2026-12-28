@@ -41,6 +41,10 @@ All notable changes to Dewdrop.jl are documented here.
 - A `MultiModel` with an empty group runs on the GPU.
 - A `batch(…)` takes members that differ in the sign of a zero for different: where a mode takes a stimulus, a
   projection, or a model from the first member, it refuses them. Such members ran with those of the first.
+- A `Trace` of a projection that lacks the variable (`Trace(:g; projection = 1)` of a `DeltaSynapse`) and a `MultiModel`
+  with a `MultiModel` as a group are refused with a message, at `init` and when the model is made. Both failed at the
+  first step.
+- A batch without members (`batch = 0`) steps with `scatter = :compacted`.
 - The function of a stimulus may be a composition of a function of the time, such as `FunctionalCurrent(abs ∘ sin)`.
 - The advisor suggests `scatter = :compacted` only to a run that forced `:edge` where `:auto` would not. It did so
   for every sparsely firing GPU network with more than 1e6 edges, although the compacted scatter was 2.7 times
