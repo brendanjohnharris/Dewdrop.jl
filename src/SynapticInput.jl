@@ -20,8 +20,8 @@ whole network, not in `targets`, and its random draws depend on its seed, the st
 batch. Neurons and members thus receive independent events, while two inputs whose stimuli have the same type and seed
 draw from one stream: at equal rates they receive the same events (one release that opens two kinds of receptor), and
 at different rates a neuron receives no more events in a step from the slower than from the faster. Give independent
-inputs different seeds. An input shares a stream in the same way with a [`PoissonDrive`](@ref) of the same seed that
-is the `drive` of the network.
+inputs different seeds, as [`drive!`](@ref) does for those left at seed 0. An input shares a stream in the same way
+with a [`PoissonDrive`](@ref) of the same seed that is the `drive` of the network.
 For sources that each reach several neurons, see [`PoissonSource`](@ref).
 """
 struct SynapticInput{S <: AbstractSynapseModel, ST} <: AbstractSynapseModel

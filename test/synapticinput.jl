@@ -274,3 +274,27 @@ end
     @test size(ig.syns[1].inner.buf.slots) == (0, 3, 1)
     @test size(ig.syns[1].inner.acc.g) == (6, 3)
 end
+
+@testset "the inputs of a builder are independent, unless they share a seed" begin
+    ampa = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
+    function events(first, second)                            # of two inputs, in each neuron and step
+        nb = network(; tspan = (0.0, 100.0))
+        population!(nb, :E, _inlif(), 200; input = 0.0)
+        drive!(nb, :E, ampa, first)
+        drive!(nb, :E, ampa, second)
+        record = (; a = Trace(:g; projection = 1), b = Trace(:g; projection = 2))
+        g = solve(build(nb), FixedStep(0.1); record, progress = false).record
+        return diff(g.a.data; dims = 2) .> 0, diff(g.b.data; dims = 2) .> 0
+    end
+    poisson(rate; kw...) = PoissonDrive(; rate, weight = 0.5, kw...)
+    varying(; kw...) = InhomogeneousPoisson((i, t) -> 0.4; weight = 0.5, kw...)
+    for (first, second) in ((poisson(0.4), poisson(0.4)), (varying(), varying()))
+        a, b = events(first, second)
+        @test 0.03 < count(a) / length(a) < 0.05              # 0.04 events per step
+        @test count(a .& b) < 0.1 * count(a)                  # 4% of them coincide by chance; all would in one stream
+    end
+    a, b = events(poisson(2.4), poisson(1.0))
+    @test count(b .& .!a) > 0.5 * count(b)                    # in one stream, the slower never has an event alone
+    a, b = events(poisson(0.4; seed = 7), poisson(0.4; seed = 7))
+    @test a == b && any(a)                                    # one release that opens two kinds of receptor
+end

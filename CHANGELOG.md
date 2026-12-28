@@ -12,7 +12,8 @@ All notable changes to Dewdrop.jl are documented here.
   a function `f(i, t, b)` of the member `b` of a batch (1 in a single run).
 - `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
   kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
-  `drive!(nb, target, synapse, stimulus)`.
+  `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus left at seed 0 gets a seed of its own, so that
+  inputs are independent unless they are given the same seed.
 - A `SynapticInput`, `PoissonSource`, or `SpikeSourceArray` is a `projection` of a `DewdropNetwork` by itself, without
   an empty connectome around it.
 - The function of a stimulus may capture arrays on the GPU; they are copied to the device.

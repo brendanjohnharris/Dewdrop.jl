@@ -194,7 +194,7 @@ potential. In a builder, give [`drive!`](@ref) the synapse and the stimulus:
 
 ```julia
 ampa = ConductanceSynapse(τ = 5.0, Erev = 0.0)
-drive!(nb, :E, ampa, PoissonDrive(rate = 2.4, weight = 0.5, seed = 1))           # 2.4 events per ms, 0.5 nS each
+drive!(nb, :E, ampa, PoissonDrive(rate = 2.4, weight = 0.5))                     # 2.4 events per ms, 0.5 nS each
 drive!(nb, :I, ampa, InhomogeneousPoisson((i, t) -> 1 + sin(t / 50); weight = 0.5, seed = 2))
 ```
 
@@ -211,7 +211,8 @@ functions are indexed by the neuron in the whole network, so an array has a row 
 
 Two inputs whose stimuli have the same type and seed draw from one stream. At equal rates they deliver the same events,
 for example one release that opens two kinds of receptor; at different rates, a neuron receives no more events in a step
-from the slower than from the faster. Give independent inputs different seeds, as above.
+from the slower than from the faster. Give independent inputs different seeds. `drive!` does so for a Poisson stimulus
+left at seed 0, from the position of its input in the builder; a `SynapticInput` made by hand keeps the seed it has.
 
 [`PoissonSource`](@ref), the form of [`drive!`](@ref) with `rate`, `n_ext` and `p`, differs in three ways: its virtual
 sources each reach several neurons and so correlate them, their spikes are the same for all members of a batch, and
