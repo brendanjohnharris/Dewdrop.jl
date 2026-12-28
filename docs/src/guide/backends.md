@@ -86,10 +86,10 @@ default):
 the device L2 (the measured crossover), keeping the GPU step on the lower envelope at every size. In a
 [batch](batching.md) of two or more members, the edge scatter visits every edge once per member, so
 `:compacted` also takes over beyond 1e7 visits per step plus 1e6 per projection: with 5e5 edges in one
-projection, from 23 members. A projection in which one neuron reaches more than 50 times the mean number of
-targets does not count, since most of its steps scatter by edge anyway. On the CPU the scatter already walks
-only spiking rows, so `:auto` is always `:edge` there. Force a mode with
-`solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
+projection, from 23 members. A projection in which one neuron reaches more than 10 times the mean number of
+targets does not count, since the compacted scatter is then the slower of the two at high firing rates (from about
+5% of the neurons in a step). On the CPU the scatter already walks only spiking rows, so `:auto` is always `:edge`
+there. Force a mode with `solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
 
 ## Guidance (the advisor)
 

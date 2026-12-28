@@ -354,8 +354,10 @@ the compacted scatter cannot drive the postsynaptic potentiation branch; a GPU r
 `:compacted` once the index footprint exceeds about half the L2 (calibrated to a measured crossover near
 1.3e7 edges at 96 MB of L2) and `:edge` below it. A batch of two or more members also takes `:compacted` beyond 1e7
 visits plus 1e6 per projection, where it saves about 14 µs per step (measured with 1 to 20 projections). Projections
-in which one neuron reaches more than 50 times the mean number of targets do not count: most of their steps scatter
-by edge in either mode.
+in which one neuron reaches more than 10 times the mean number of targets do not count. The compacted scatter takes a
+thread per target of that neuron for every neuron that fires, and is the slower of the two (by up to 24%) once those
+threads number about half the visits of the edge scatter (measured at 5 to 50 times the mean, with 16 and 64 members):
+at 10 times the mean, from about 5% of the neurons firing in a step; at 50 times, from between 1% and 2%.
 
 The firing rate is unknown at init, so the GPU threshold assumes the sparse firing typical of
 spiking networks. Pass `scatter = :edge` or `:compacted` to override it for a dense large network.
@@ -366,7 +368,7 @@ function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projectio
     src_bytes = sum(p -> nedges(p.conn) * sizeof(eltype(p.conn.src)), projections; init = 0)
     src_bytes > _l2_cache_bytes(arch) ÷ 2 && return :compacted
     members > 1 || return :edge
-    counted = [nedges(p.conn) for p in projections if 0 < p.conn.maxdeg * npre(p.conn) ≤ 50 * nedges(p.conn)]
+    counted = [nedges(p.conn) for p in projections if 0 < p.conn.maxdeg * npre(p.conn) ≤ 10 * nedges(p.conn)]
     return members * sum(counted; init = 0) > 10^7 + 10^6 * length(counted) ? :compacted : :edge
 end
 

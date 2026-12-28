@@ -136,7 +136,7 @@ end
         )
         batched(projections, members; arch = Dewdrop.GPU()) = Dewdrop._resolve_scatter(:auto, arch, projections, members)
         empty = Projection(DeltaSynapse(), Dewdrop._empty_csr(Dewdrop.CPU(), 1000))
-        hub = conns(1; maxdeg = 1001)                         # one neuron reaches more than 50 times the mean number of targets
+        hub = conns(1; maxdeg = 201)                          # one neuron reaches more than 10 times the mean number of targets
         for (projections, members) in (
                 (conns(1), 550), (conns(1; T = Int32), 550), (conns(5), 750), ((conns(1)..., empty), 550), ((conns(1)..., hub...), 550),
             )
@@ -144,7 +144,7 @@ end
             @test batched(projections, 1000; arch = Dewdrop.CPU()) === :edge
         end
         @test batched(prob(small; plastic = stdp).projections, 1000) === :edge
-        @test batched(conns(1; maxdeg = 1000), 1000) === :compacted && batched(hub, 1000) === :edge
+        @test batched(conns(1; maxdeg = 200), 1000) === :compacted && batched(hub, 1000) === :edge
         # what `:auto` compacts in a single run, it compacts in a batch
         @test batched(prob(large).projections, 1) === batched(prob(large).projections, 2) === :compacted
         # an explicit mode always passes through unchanged

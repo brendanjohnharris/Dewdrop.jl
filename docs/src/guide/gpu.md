@@ -75,9 +75,9 @@ sol = solve(prob, FixedStep(0.1); scatter = :auto)    # :auto (default) | :edge 
 
 `:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half the device
 L2, or once a batch of two or more members has more than 1e7 edges over all of them, plus 1e6 per projection (both
-measured; projections with extreme hubs do not count). Plastic (STDP, STD) projections always use `:edge`; for STDP,
-the compacted scatter cannot drive the postsynaptic-potentiation branch. The full discussion, including the L2-spill
-crossover and the CPU case, is in [choosing a backend](backends.md).
+measured; projections in which a neuron reaches more than 10 times the mean number of targets do not count). Plastic
+(STDP, STD) projections always use `:edge`; for STDP, the compacted scatter cannot drive the postsynaptic-potentiation
+branch. The full discussion, including the L2-spill crossover and the CPU case, is in [choosing a backend](backends.md).
 
 ## Batching on the device
 
