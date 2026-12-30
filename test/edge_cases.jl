@@ -79,7 +79,7 @@ end
     @testset "$name" for (name, kw) in (("scalar", (;)), ("batched", (; batch = 2)))
         start(projections...) =
             init(DewdropNetwork(m, N; input = 25.0, tspan = (0.0, 5.0), projections), FixedStep(0.1); kw...)
-        for (npre, npost) in ((40, 40), (60, 60), (40, 50), (50, 60))
+        for (npre, npost) in ((40, 40), (60, 60), (40, 50), (50, 60), (60, 50), (50, 40))     # the last two hold valid indices alone
             @test_throws "is $npre × $npost (sources × targets), but this network needs 50 × 50" start(cuba(conn(npre, npost)))
             @test_throws ArgumentError start(cuba(conn(N, N)), cuba(conn(npre, npost)))     # any of the projections
         end

@@ -13,6 +13,7 @@ Dewdrop.set_advice!(false)   # the default, restated: test/advisor.jl enables it
     include("delays.jl")
     include("scatter.jl")
     include("reproducibility.jl")   # the fixed-point ring: bit-identical across threads/backends/scatter
+    include("regressions.jl")       # calls and results that a change once broke, across the whole package
     include("schedule.jl")
     include("neurons.jl")
     include("adaptation.jl")        # AdaptLIF + AdEx (multi-state (V,w) seam)
