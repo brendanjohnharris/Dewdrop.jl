@@ -1018,3 +1018,17 @@ _level(m::_Loose) = m.cut
     foreach((name, model) -> population!(nb, name, model, 1), (:single, :double, :other), models)
     @test Array(solve(build(nb), alg; progress = false).spike_count) == [1, 0, 1]
 end
+
+@testset "the number types of the others' inputs do not change the current of a member" begin
+    lif = LIF(; map(Float32, (; τ = 0.01, EL = 0, Vθ = 0.01, Vr = 0, R = 1, tref = 0))...)
+    net(input) = DewdropNetwork(lif, 1; input, tspan = (0, 1), stimuli = ConstantCurrent(-99 // 100))
+    record = (i = Trace(:itot),)
+    run(x; kw...) = solve(x, FixedStep(1.0f0); record, progress = false, kw...)
+    nets = collect(net.((1, 0.0, 3 // 2)))
+    own = [run(n).record.i.data for n in nets]
+    for mode in (:auto, _MODES...)
+        bs = run(batch(nets); mode)
+        @test [_member(bs, b, :i) for b in 1:3] == own
+    end
+    @test run(nets[1]; batch = 3, input = [1 0.0 1.5]).record.i.data == stack(own; dims = 2)
+end

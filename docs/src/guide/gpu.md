@@ -110,7 +110,8 @@ sol = solve(prob, FixedStep(0.1f0))   # Float32 dt keeps the propagator single-p
 ```
 
 Float32 state with `Int32` indices runs roughly 1.7 to 2.4× faster than Float64 and matches the Float64
-dynamics to within ~5%.
+dynamics to within ~5%. [`convertfloat`](@ref) does not convert the function of a stimulus, which computes in the type of
+its own parameters: give [`sinusoid`](@ref) and the other input shapes `Float32` parameters too.
 
 ## The performance advisor
 

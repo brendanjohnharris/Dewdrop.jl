@@ -181,6 +181,21 @@ using CUDA
             @test Vg ≈ Vc
         end
 
+        @testset "a Float32 network computes in Float32, whatever the number type of its parameters" begin
+            alg, N, gpu = FixedStep(0.1f0), 64, Dewdrop.GPU()
+            conn = fixed_prob(gpu, N, N, 0.2; weight = 0.4f0, delay = 1.5f0, seed = 7)
+            lif = LIF(; τ = 20.0f0, EL = -60.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 1.0f0, tref = 2.0f0)
+            net(n) = DewdropNetwork(
+                lif, N; input = 11.0f0, tspan = (0.0f0, 50.0f0), arch = gpu,
+                projections = map(s -> Projection(s, conn), (CurrentSynapse(; τ = n(2)), ConductanceSynapse(; τ = n(2), Erev = n(0)))),
+                stimuli = (PoissonDrive(; rate = n(2), weight = n(1), seed = 3), WhiteNoise(n(3); seed = 3), TimedArray(n.(mod.(1:500, 7))))
+            )
+            V(n; kw...) = solve(net(n), alg; record = (; V = Trace(:V)), progress = false, kw...).record.V.data
+            for kw in ((;), (; batch = 2)), number in (Float64, Int)
+                @test V(number; kw...) == V(Float32; kw...)
+            end
+        end
+
         @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
             function ei(::Type{T}, N, IT; Tend = 150.0) where {T}
                 mm = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))

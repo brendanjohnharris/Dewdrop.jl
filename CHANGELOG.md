@@ -30,7 +30,7 @@ All notable changes to Dewdrop.jl are documented here.
 - The guide states how synaptic variables are held during a step, and how the response differs from Brian2 and
   from the exact solution. It describes `bin`, defines the windows of `Fano`, and says when `Serial` and `Fused`
   agree to the last bit: at any number of threads, except where one neuron receives several voltage jumps,
-  noises, or conductance stimuli in a step, or where the stimuli have another float type than the network.
+  noises, or conductance stimuli in a step.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.
@@ -168,6 +168,9 @@ All notable changes to Dewdrop.jl are documented here.
   which gave all members the same ones, and in `:block`.
 - Members with one neuron-model type share one kernel launch in a block batch; 64 members run in 0.9 s instead of
   9.7 s on an RTX 3070.
+- A step of a `Float32` network computes in `Float32`, whatever the number type of the parameters of its synapses and
+  stimuli. `Float64` parameters turned a part of the step into `Float64`, which the backends rounded at different
+  points. In such a network the last digits of `V` change, and about one Poisson count in 1e7.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
   rate, whose mean reaches 700 events per step, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring

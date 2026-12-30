@@ -36,9 +36,8 @@ struct Serial <: SimBackend end
 One fused pass per step: on the CPU a tight, threaded plain-Julia loop over neurons; on a GPU the
 KernelAbstractions megakernel. **Bit-identical** to `Serial` (same hooks, same order, same `libm`), except that
 several jumps on one neuron in one step (delta synapses or kicks), several noises, or several conductance stimuli
-add up in another order, and stimuli in another float type than the network are rounded at other points. Faster at
-scale (it collapses the ~10 dense phases into a single pass and threads it). The recommended performance backend;
-required for heterogeneous (`Heterogeneous`) and multi-type (`MultiModel`) models.
+add up in another order. Faster at scale (it collapses the ~10 dense phases into a single pass and threads it). The
+recommended performance backend; required for heterogeneous (`Heterogeneous`) and multi-type (`MultiModel`) models.
 """
 struct Fused <: SimBackend end
 

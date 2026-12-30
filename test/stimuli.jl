@@ -523,3 +523,63 @@ end
         @test_throws "f(i, t, b)" init(net(s), FixedStep(0.1); kw...)
     end
 end
+# A stimulus of one's own may return numbers of any type, and a conductance its two values in any container.
+struct _Given{P, V} <: AbstractStimulus
+    value::V
+end
+_Given(point, value) = _Given{point, typeof(value)}(value)
+Dewdrop.stim_point(::Type{<:_Given{P}}) where {P} = Val(P)
+Dewdrop.stim_conductance(s::_Given, x) = s.value
+Dewdrop.stim_noise(s::_Given, x) = s.value
+struct _TwoValues                                      # has no `length`
+    g::Float64
+    i::Float64
+end
+Base.iterate(s::_TwoValues, k = 1) = k == 1 ? (s.g, 2) : k == 2 ? (s.i, 3) : nothing
+struct _Whole <: Dewdrop.AbstractNeuronModel           # its voltage advances to a whole number
+    EL::Float64
+end
+Dewdrop.float_type(::_Whole) = Float64
+Dewdrop.statevars(::Type{_Whole}) = (:V, :refrac)
+Dewdrop.membrane_step(::_Whole, V, gtot, itot, dt) = round(Int, V + dt * itot)
+Dewdrop.threshold(::_Whole, V) = V ≥ 1.2
+Dewdrop.threshold_voltage(::_Whole) = 1.2
+Dewdrop.reset_value(::_Whole) = 0.0
+Dewdrop.refractory(::_Whole) = 0.0
+
+@testset "a conductance is any two values ($(nameof(typeof(value))))" for value in (1 => 2.0, 1:2, [1.0, 2.0], _TwoValues(1.0, 2.0))
+    function run(value; kw...)
+        net = DewdropNetwork(_slif(), 4; input = 0.0, tspan = (0.0, 1.0), stimuli = _Given(:conductance, value))
+        integ = init(net, FixedStep(0.1); kw...)
+        foreach(_ -> step!(integ), 1:3)
+        return integ.state.state.V[1], @allocated step!(integ)
+    end
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+        @test first(run(value; kw...)) == first(run((1.0, 2.0); kw...))
+    end
+    @test last(run(value; backend = Fused())) == 0
+end
+
+@testset "noise keeps its fraction beside a voltage that is a whole number" begin
+    net = DewdropNetwork(_Whole(0.0), 1; input = 8.0, tspan = (0.0, 0.125), stimuli = _Given(:noise, 0.25))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
+        @test vec(solve(net, FixedStep(0.125); progress = false, kw...).spike_count) == [1]
+    end
+    @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0)).spike_count) ≈ 1 / (1 + exp(-0.5))
+end
+
+@testset "a Float16 network takes values beyond the range of Float16" begin
+    function V(T, parts)
+        lif = LIF(; map(T, (; τ = 1 / 64, EL = 0, Vθ = 2000, Vr = 0, R = 1 / 1024, tref = 0))...)
+        net = DewdropNetwork(lif, 1; input = 0.0, tspan = (0.0, 1 / 1024), parts...)
+        return only(solve(net, FixedStep(1 / 1024); progress = false).state.state.V)
+    end
+    for parts in (
+            (; stimuli = FunctionalConductance(t -> 1.0e6; Erev = -70.0)),
+            (; stimuli = ConstantCurrent.((60_000.0, 60_000.0, -60_000.0))),
+            (; stimuli = (FunctionalKick(t -> 60_000.0), FunctionalKick(t -> 60_000.0), FunctionalKick(t -> -119_000.0))),
+            (; drive = PoissonDrive(; rate = 1.0e5, weight = 1.0)), (; stimuli = InhomogeneousPoisson(1.0e5; weight = 1.0)),
+        )
+        @test V(Float64, parts) != 0 && isapprox(V(Float16, parts), V(Float64, parts); rtol = 0.01)
+    end
+end

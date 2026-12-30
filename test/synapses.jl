@@ -44,3 +44,23 @@ end
         end
     end
 end
+
+struct _CellTimes                                                 # a time constant for each neuron
+    values::Vector{Float64}
+end
+Dewdrop.synapse_decay(s::CurrentSynapse{_CellTimes}, dt) = exp.(-dt ./ s.τ.values)
+
+@testset "the coefficients of a synapse are those of its own `synapse_decay`" begin
+    lif = LIF(; τ = 1.0, EL = 0.0, Vθ = 10.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    projection = Projection(CurrentSynapse(_CellTimes([1.0, 2.0])), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
+    integ = init(DewdropNetwork(lif, 2; input = 0.0, tspan = (0.0, 1.0), projection), FixedStep(1.0); backend = Fused())
+    integ.syns[1].acc.Isyn .= 1
+    step!(integ)
+    @test integ.syns[1].acc.Isyn ≈ exp.([-1.0, -0.5])
+
+    decay(synapse, T, dt) = Dewdrop._syn_coeffs(synapse, T(dt), T).decay
+    for synapse in (τ -> CurrentSynapse(; τ), τ -> ConductanceSynapse(; τ, Erev = oftype(τ, 0)))
+        @test decay(synapse(5.3), Float32, 0.1) === decay(synapse(5.3f0), Float32, 0.1)     # a `Float32` network computes in `Float32`
+        @test decay(synapse(70_000.0), Float16, 1000) ≈ exp(-1 / 70) rtol = 1.0e-3             # beyond the range of `Float16`
+    end
+end

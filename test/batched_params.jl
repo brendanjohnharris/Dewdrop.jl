@@ -161,6 +161,17 @@ _run(model, N; kw...) = solve(_net(model, N), FixedStep(0.1); progress = false, 
             )
             @test all(bs.spike_count[:, b] == solve(f32(τr[b], τd[b]), FixedStep(0.1); progress = false).spike_count for b in 1:B)
         end
+        for synapse in (τ -> CurrentSynapse(; τ), τ -> ConductanceSynapse(; τ, Erev = 0)), T in (Float16, Float32, Float64)
+            lif = LIF(; map(T, (; τ = 20, EL = 0, Vθ = 20, Vr = 0, R = 1, tref = 2))...)      # the decay of `g` or `Isyn` alone
+            net(τ) = DewdropNetwork(lif, 1; input = T(0), tspan = (0, 8), projection = Projection(synapse(τ), SparseCSR(Dewdrop.CPU(), [(1, 1, 1.0, 1)]; npre = 1, npost = 1)))
+            function decay(τ; kw...)
+                integ = init(net(τ), FixedStep(T(1)); kw...)
+                acc = only(integ.syns[1].acc)
+                fill!(acc, 3)
+                return [(step!(integ); copy(vec(acc))) for _ in 1:8]
+            end
+            @test decay(5; batch = 2, syn_overrides = Dict(1 => (; τ = [5, 7]))) == vcat.(decay(5), decay(7))
+        end
     end
 end
 

@@ -176,15 +176,15 @@ function _make_batched_synstate(arch, m::AbstractSynapseModel, conn, ::Type{T}, 
     return BatchedSyn(m, acc, buf, conn, _build_coeffs(arch, m, dt, Int(B), over, T))
 end
 
-# The batch coefficients: the uniform per-synapse coefficients (byte-identical to the scalar path; the exact
-# `_syn_coeffs` wrapping, no blanket `T`) when nothing is swept, else a `ColCoeffs` of length-B device
-# vectors. `over` may key on a physical parameter (τ, τr, τd, Erev, …) or a derived coefficient (a, decay_r,
-# …); a physical sweep re-derives the coefficients per member through the synapse's own `_syn_coeffs`.
+# The batch coefficients: the uniform per-synapse coefficients (byte-identical to the scalar path) when nothing is
+# swept, else a `ColCoeffs` of length-B device vectors. `over` may key on a physical parameter (τ, τr, τd, Erev, …) or
+# a derived coefficient (a, decay_r, …); a physical sweep re-derives the coefficients per member through the synapse's
+# own `_syn_coeffs`.
 function _build_coeffs(arch, m, dt, B::Int, over, ::Type{T}) where {T}
     isempty(over) && return _syn_coeffs(m, dt, T)
     rows = [_coeffs_col(m, dt, over, b, T) for b in 1:B]
     ks = keys(first(rows))
-    return ColCoeffs(NamedTuple{ks}(ntuple(j -> on_architecture(arch, T[r[ks[j]] for r in rows]), length(ks))))
+    return ColCoeffs(NamedTuple{ks}(ntuple(j -> on_architecture(arch, [r[ks[j]] for r in rows]), length(ks))))
 end
 # Member `b`'s coefficient NamedTuple: rebuild the synapse model with its swept physical fields, derive the
 # coefficients, then overlay any directly-swept coefficients (e.g. `a`). An override key that is neither a

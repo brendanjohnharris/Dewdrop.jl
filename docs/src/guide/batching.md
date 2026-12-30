@@ -106,9 +106,8 @@ pure function of `(seed, step, entity, stream)`. On the CPU the batch axis is a 
 parallelisation axis (each column writes a disjoint ring slab, no atomics), so the ensemble batch is
 deterministic at any thread count.
 
-The equality is exact if the network, its synapses, and its inputs have one float type. A synapse in `Float64` with
-`syn_overrides` in a `Float32` network, for example, can differ from the scalar run in the last digit, and so can an
-`Aggregate` of a floating-point variable, which is summed in another order.
+Only an `Aggregate` of a floating-point variable can differ from the scalar run, in the last digit, since the batch sums
+it in another order.
 
 ## Block-diagonal batch
 

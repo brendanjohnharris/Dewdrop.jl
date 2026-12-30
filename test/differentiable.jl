@@ -79,6 +79,17 @@ using ForwardDiff
         end
     end
 
+    @testset "a rate may be a dual number, although a Poisson draw has no gradient" begin
+        function spikes(rate)
+            m = LIF(; τ = 1.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+            net = DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 1.0), stimuli = InhomogeneousPoisson(rate; weight = 0.1))
+            return only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 1.0)).spike_count)
+        end
+        for form in (identity, r -> fill(r, 1, 8), r -> (t -> r))
+            @test spikes(form(2.0)) > 0 && ForwardDiff.derivative(spikes ∘ form, 2.0) == 0
+        end
+    end
+
     @testset "connected surrogate-gradient training (trainable weights)" begin
         # a recurrent CUBA net at surrogate-training params. The whole net is built at eltype T so a
         # ForwardDiff `Dual` flows through the state, the synapse accumulators, the delay ring, and the

@@ -101,7 +101,7 @@ export PoissonDrive
 
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
-@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(d.rate * x.dt, d.seed, x.n, x.i, x.stream)
+@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_narrow(typeof(x.dt), d.rate) * x.dt, d.seed, x.n, x.i, x.stream)
 stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """

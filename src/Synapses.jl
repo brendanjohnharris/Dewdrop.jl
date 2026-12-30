@@ -145,8 +145,7 @@ export FrozenDualExpSynapse
 # batched (N,B) ensemble) is generated generically from five tiny trait methods per synapse; adding a
 # synapse is these methods, not four kernels. `_syn_accumulators` allows K per-target channels,
 # `_syn_membrane` reads `v` (V-dependent/nonlinear currents, e.g. NMDA), `_syn_couple` marks the
-# coupling mode. Coefficient eltypes are wrapped per synapse: CUBA/COBA keep `synapse_decay` unwrapped,
-# the dual-exp family wraps in `T`.
+# coupling mode. In a `Float32` network the coefficients are `Float32`, whatever the type of the parameters.
 
 # Init-time check of the data a source synapse holds (a replay pattern, a stimulus) against the run. The default
 # is a no-op. The stimulus seam has `stim_validate` for the same job; a synapse model needs its own hook.
@@ -168,9 +167,10 @@ _syn_couple(::Type{DeltaSynapse}) = Val(:jump)
 _syn_couple(::Type{<:DualExpSynapse}) = Val(:conductance)
 _syn_couple(::Type{<:FrozenDualExpSynapse}) = Val(:current)   # frozen current g·(Erev−V), no shunt
 
-# Per-step derived coefficients, wrapped to exactly the current stored eltype (byte-identity).
-_syn_coeffs(s::CurrentSynapse, dt, ::Type{T}) where {T} = (; decay = synapse_decay(s, dt))
-_syn_coeffs(s::ConductanceSynapse, dt, ::Type{T}) where {T} = (; decay = synapse_decay(s, dt), Erev = T(s.Erev))
+# Per-step derived coefficients. `τ` is narrowed before the `exp`, whose `Float32` method rounds unlike `Float64`'s.
+_syn_coeffs(s::CurrentSynapse, dt, ::Type{T}) where {T} = (; decay = synapse_decay(CurrentSynapse(_narrow(T, s.τ)), dt))
+_syn_coeffs(s::ConductanceSynapse, dt, ::Type{T}) where {T} =
+    (; decay = synapse_decay(ConductanceSynapse(_narrow(T, s.τ), _narrow(T, s.Erev)), dt), Erev = T(s.Erev))
 _syn_coeffs(::DeltaSynapse, dt, ::Type{T}) where {T} = (;)
 _syn_coeffs(s::DualExpSynapse, dt, ::Type{T}) where {T} =
     (; decay_r = T(exp(-dt / s.τr)), decay_d = T(exp(-dt / s.τd)), a = T(_dualexp_a(s.τr, s.τd)), Erev = T(s.Erev))

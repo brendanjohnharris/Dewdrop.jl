@@ -59,14 +59,13 @@ the per-neuron compute dominates the sparse scatter.
 ## Reproducibility
 
 - `Serial` and `Fused` are **bit-identical** to each other, at any thread count: the dense update treats every
-  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. In two
-  cases the last digit of `V` can differ and, in a long run, some of the spikes. Several voltage jumps in one
-  step (from delta synapses or kicks), several noises, or several conductance stimuli on one neuron are added
-  in different orders. Stimuli in another float type than the network, such as `Float64` kicks in a `Float32`
-  network, are rounded at different points; [`convertfloat`](@ref) converts all of them but functions and
-  ranges, so give [`sinusoid`](@ref) and the like `Float32` parameters.
-  They can also differ in the last bit if Julia compiled the package for a CPU without fused multiply-add
-  (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
+  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. The exception
+  is a neuron that receives several voltage jumps (from delta synapses or kicks), several noises, or several
+  conductance stimuli in one step: the two backends add them in different orders, so the last digit of `V` can
+  differ and, in a long run, some of the spikes. They can also differ in the last bit if Julia compiled the package
+  for a CPU without fused multiply-add (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
+- A `Float32` network computes its steps in `Float32`, whatever the number type of its parameters: `Float64`
+  coefficients of a synapse and values of a stimulus are rounded before they enter the step.
 - `Turbo` is **spike-identical** but not bit-identical: SIMD `exp` (SLEEF) differs from scalar `libm`
   `exp` at the ULP level (`max|ΔV|` ~ 1e-5 to 1e-1 over a run).
 

@@ -31,6 +31,20 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 @inline _binputval(input::AbstractVector, i, b) = @inbounds input[i]
 @inline _binputval(input::AbstractMatrix, i, b) = @inbounds input[i, b]
 
+# A `Float64` that enters the step of a `Float32` network would turn it into `Float64`, and every backend would round its
+# sums at another point; whole numbers and fractions would add up without rounding, but not in an array with a `Float64`.
+# Other mixtures stay as they are, since the narrower type may not hold the value (`Float16`) or what is needed of it
+# (the derivative of a dual number).
+@inline _narrow(::Type{Float32}, y::Union{Float64, Signed, Unsigned, Rational}) = Float32(y)     # not `false`, no contribution
+@inline _narrow(::Type, y) = y
+@inline _current(s, x) = _narrow(typeof(x.dt), stim_current(s, x))
+@inline _kick(s, x) = _narrow(typeof(x.dt), stim_kick(s, x))
+@inline _noise(s, x) = _narrow(typeof(x.dt), stim_noise(s, x))
+@inline function _conductance(s, x)
+    g, i = stim_conductance(s, x)
+    return _narrow(typeof(x.dt), g), _narrow(typeof(x.dt), i)
+end
+
 # * point-filtered tuple unrolls (compile-time, Base.tail)
 # Each point sums only its own kind; non-matching stimuli compile to a no-op (so a wrong-kind stimulus never
 # consumes an RNG counter at the wrong point). The strong-zero `false` is the additive identity: an all-absent
@@ -40,24 +54,24 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 @inline _stim_kick(::Tuple{}, x) = false
 @inline _stim_kick(rest::Tuple, x) = _kick1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
 @inline _kick1(::Val, s, r, x) = _stim_kick(r, x)
-@inline _kick1(::Val{:kick}, s, r, x) = stim_kick(s, x) + _stim_kick(r, x)
+@inline _kick1(::Val{:kick}, s, r, x) = _kick(s, x) + _stim_kick(r, x)
 
 # :noise → added to v_adv under the refractory gate
 @inline _stim_noise(::Tuple{}, x) = false
 @inline _stim_noise(rest::Tuple, x) = _noise1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
 @inline _noise1(::Val, s, r, x) = _stim_noise(r, x)
-@inline _noise1(::Val{:noise}, s, r, x) = stim_noise(s, x) + _stim_noise(r, x)
+@inline _noise1(::Val{:noise}, s, r, x) = _noise(s, x) + _stim_noise(r, x)
 
 # :current → the itot base. The first :current stimulus assigns (byte-preserving, incl. signed zero), the rest
 # add; with no :current stimulus the base is `z`, the gtot-typed zero.
 @inline _stim_itot(::Tuple{}, z, x) = z
 @inline _stim_itot(rest::Tuple, z, x) = _cur0(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), z, x)
 @inline _cur0(::Val, s, r, z, x) = _stim_itot(r, z, x)
-@inline _cur0(::Val{:current}, s, r, z, x) = _curΣ(stim_current(s, x), r, x)
+@inline _cur0(::Val{:current}, s, r, z, x) = _curΣ(_current(s, x), r, x)
 @inline _curΣ(acc, ::Tuple{}, x) = acc
 @inline _curΣ(acc, r::Tuple, x) = _cur1(stim_point(typeof(first(r))), acc, first(r), Base.tail(r), x)
 @inline _cur1(::Val, acc, s, r, x) = _curΣ(acc, r, x)
-@inline _cur1(::Val{:current}, acc, s, r, x) = _curΣ(acc + stim_current(s, x), r, x)
+@inline _cur1(::Val{:current}, acc, s, r, x) = _curΣ(acc + _current(s, x), r, x)
 
 # Fold a conductance (Δg or Δi) into an accumulator. The strong-zero `false` (an all-non-conductance unroll)
 # is the identity: returns the accumulator untouched, preserving a signed zero; unlike `x + false`, which
@@ -71,7 +85,7 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 @inline _stim_gtot(rest::Tuple, x) = _cond1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
 @inline _cond1(::Val, s, r, x) = _stim_gtot(r, x)
 @inline function _cond1(::Val{:conductance}, s, r, x)
-    (g, i) = stim_conductance(s, x)
+    (g, i) = _conductance(s, x)
     (gr, ir) = _stim_gtot(r, x)
     return (g + gr, i + ir)
 end
@@ -89,9 +103,9 @@ end
 # left-to-right. `m` is the scalar
 # model (heterogeneous forces the fused path). Per-neuron contribution via a ctx built per broadcast element
 # (isbits → allocation-free).
-@inline _cur_bc(s, m, v, i, n, t, dt) = stim_current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-@inline _kick_bc(s, m, v, i, n, t, dt) = stim_kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-@inline _noise_bc(s, m, v, i, n, t, dt) = stim_noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
 # itot base: first :current assigns, rest add; no :current → itot .= 0 (never happens: init always adds a
 # ConstantCurrent, so the assign path always runs and reproduces `itot .= input`).
@@ -138,7 +152,7 @@ end
     end
     return _sgtot!(gtot, itot, Base.tail(stims), V, m, n, t, dt)
 end
-@inline _cond_bc(s, m, v, i, n, t, dt) = stim_conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
 # :kick broadcast into V at deliver (per :kick stimulus). Reproduces `_apply_drive!` for a single PoissonDrive.
 function _apply_kicks!(stimuli, V, m, n, t, dt)
@@ -409,7 +423,7 @@ end
 Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
 @inline stim_kick(d::InhomogeneousPoisson, x) =
-    d.weight * draw_poisson(_rate_at(d.rate, x) * x.dt, d.seed, x.n, x.i, x.stream)
+    d.weight * draw_poisson(_narrow(typeof(x.dt), _rate_at(d.rate, x)) * x.dt, d.seed, x.n, x.i, x.stream)
 stim_upload(d::InhomogeneousPoisson, arch) =
     InhomogeneousPoisson((d.rate isa AbstractArray ? on_architecture : _upload_f)(arch, d.rate), d.weight, d.seed)
 function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
