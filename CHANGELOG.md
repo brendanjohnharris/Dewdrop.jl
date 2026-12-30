@@ -50,10 +50,10 @@ All notable changes to Dewdrop.jl are documented here.
 - The advisor suggests `scatter = :compacted` only to a run that forced `:edge` where `:auto` would not. It did so
   for every sparsely firing GPU network with more than 1e6 edges, although the compacted scatter was 2.7 times
   slower at 2e6 edges (L40S).
-- The refractory period after a spike is `tref`, rounded up to whole steps (in `Float32`, up to 5000 steps).
-  Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half of those
-  up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or 0.5 no
-  step was added.
+- The refractory period after a spike is `tref`, rounded up to whole steps (up to 1e6 steps in `Float32`, and 500 in
+  `Float16`). Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half
+  of those up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or
+  0.5 no step was added.
 - Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
   biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
   uniform draw next to 1 could return the cap at any mean.

@@ -141,18 +141,28 @@ The post-spike reset potential for `model`. Part of the neuron-model interface.
     refractory(model)
 
 The absolute refractory duration for `model`. Part of the neuron-model interface. The neuron is held for
-`ceil(refractory(model) / dt)` steps after a spike; a quotient within 1e-3 of a whole number counts as that number.
-In `Float32`, periods of more than 5000 steps can be off by a step.
+`ceil(refractory(model) / dt)` steps after a spike, where a quotient that rounding, or less than 1e-3, puts above a
+whole number counts as that number. A positive duration takes at least one step. Durations of more than 1e6 steps in
+`Float32`, or 500 in `Float16`, are not exact. As a number of steps, the duration has no gradient under
+[`Differentiable`](@ref).
 """
 @inline refractory(m::LIF) = m.tref
 
-# The refractory timer is a remaining time, but it must run out after a whole number of steps: rounding
-# in `tref / dt`, or in the repeated subtraction of `dt`, would otherwise add a step.
+# The refractory timer is a remaining time, but it counts whole steps: each tick finds their number anew, since the
+# rounding of a repeated `r - dt` would add up to a step. A `NaN` fails every comparison and silences the neuron for good.
 @inline function _refrac_arm(tref, dt)
     q = tref / dt
-    return oftype(dt, dt * max(ceil(q - oftype(q, 1.0e-3)), zero(q)))   # `max` turns the -0.0 of `tref = 0` into 0.0
+    k = round(q)
+    k += q - k > max(oftype(q, 1.0e-3), 3 * eps(typeof(dt)) / 2 * q)    # `tref`, `dt` and `q` are each off by `eps / 2`
+    return oftype(dt, dt * max(k, ceil(tref) > 0))                      # a dual 0 with a derivative is above 0, but not its `ceil`
 end
-@inline _refrac_tick(r, dt) = (r1 = r - dt; ifelse(r1 > dt / 2, r1, zero(r1)))   # less than half a step left is rounding
+@inline _refrac_tick(r, dt) = (k = round(r * _steps_per(dt)) - 1; oftype(r, dt * ifelse(k ≤ 0, zero(k), k)))
+@inline function _refrac_tick(r::Float16, dt::Float16)                  # from 1000 steps on, one step less may round to `r`
+    r1 = Float16(_refrac_tick(Float32(r), Float32(dt)))
+    return ifelse(r1 < r, r1, max(r - dt, zero(r)))
+end
+# Steps per unit of time, less what rounding can add to the product with `r`: a step too many would stop the timer.
+@inline _steps_per(dt) = inv(dt) * (1 - 2 * eps(typeof(dt)))
 
 # Type-stable state allocation: a SoA `Population` with one zero-initialised column per
 # `statevars(model)`. The names are carried in a `Val` so they reach the constructor as a type

@@ -155,9 +155,10 @@ using CUDA
 
         @testset "refractory period, Poisson counts, and growing STDP weights in Float32" begin
             lif(tref) = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref)
-            for (tref, k) in ((0.5f0, 5), (2.5f0, 25), (9.5f0, 95))       # fires on its first free step, `k` clamped ones after a spike
-                net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 3 * (tref + 0.1f0)), arch = Dewdrop.GPU())
-                fired = solve(net, FixedStep(0.1f0); record = (spikes = Spikes(),)).record.spikes.data
+            for (tref, dt, k) in ((0.5f0, 0.1f0, 5), (2.5f0, 0.1f0, 25), (9.5f0, 0.1f0, 95), (120.0f0, 0.01f0, 12_000))
+                net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 2.5f0 * (tref + dt)), arch = Dewdrop.GPU())
+                fired = solve(net, FixedStep(dt); record = (spikes = Spikes(),)).record.spikes.data
+                # fires on its first free step, `k` clamped ones after a spike
                 @test diff(findall(vec(fired))) == [k + 1, k + 1]
             end
 

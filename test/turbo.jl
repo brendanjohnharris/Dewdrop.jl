@@ -7,6 +7,24 @@ using Test
 # Spike-IDENTICAL to `Serial` (V differs only at the SIMD-exp ULP level), CPU-only, opt-in. NOTE: this
 # file `using LoopVectorization`, so it must come AFTER test/backends.jl (which assumes no ext).
 
+# the kernel that the guide gives as an example, as it is written there
+module TurboGuide
+    using Dewdrop
+    @neuron MyLIF begin
+        @parameters τ = 20.0f0 EL = 0.0f0 Vθ = 20.0f0 Vr = 5.0f0 R = 1.0f0 tref = 2.0f0
+        @state V refrac
+        @asymptote EL + R * I
+        @resistance R
+        @timeconstant τ
+        @threshold V ≥ Vθ
+        @reset Vr
+        @refractory tref
+    end
+    for code in eachmatch(r"```julia\r?\n(.*?)```"s, read(joinpath(pkgdir(Dewdrop), "docs", "src", "guide", "turbo.md"), String))
+        occursin("_turbo_mylif!", code[1]) && include_string(@__MODULE__, code[1])
+    end
+end
+
 @testset "Turbo backend (LoopVectorization extension)" begin
     @test Dewdrop._turbo_available()                 # the extension loaded
     @test Dewdrop.supports_turbo(AdEx) && Dewdrop.supports_turbo(LIF)
@@ -35,7 +53,13 @@ using Test
     )
     check(LIF(; τ = 20.0f0, EL = -70.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 0.1f0, tref = 2.0f0), "LIF")
 
-    @testset "refractory period lasts ceil(tref / dt) steps ($T, dt = $dt)" for T in (Float64, Float32), dt in (0.05, 0.1, 0.25, 0.5, 1.0)
+    @testset "the kernel in the guide gives the spikes of Serial (tref = $tref)" for tref in (0.0f0, 2.0f0, 120.0f0, NaN32)
+        net = DewdropNetwork(TurboGuide.MyLIF(; tref), 20; input = collect(range(15.0f0, 900.0f0; length = 20)), tspan = (0, 125))
+        fired(backend) = solve(net, FixedStep(0.01f0); backend, record = (s = Spikes(),), progress = false).record.s.data
+        @test fired(Turbo()) == fired(Serial()) && any(fired(Turbo()))
+    end
+
+    @testset "refractory period lasts ceil(tref / dt) steps ($T, dt = $dt)" for T in (Float64, Float32), dt in (0.01, 0.05, 0.1, 0.25, 0.5, 1.0)
         trefs = 0.5:0.5:20.0
         lif(tref) = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(tref))
         adex(tref) = AdEx(; C = T(200), gL = T(10), EL = T(-70), VT = T(-50), ΔT = T(2), Vr = T(-58), Vpeak = T(-40), a = T(0), b = T(0), τw = T(100), tref = T(tref))
@@ -47,9 +71,25 @@ using Test
         expected = [[ceil(Int, rationalize(t) / rationalize(dt))] for t in trefs]
         @test clamped.(lif.(trefs)) == expected
         @test clamped.(adex.(trefs)) == expected
+        for model in (lif, adex), (tref, steps) in (12_000 * dt => [1, 12_002], NaN => [1])       # a long period; held for good
+            net = DewdropNetwork(model(tref), 9; input = T(1.0e7), tspan = (0, 12_500 * dt))
+            fired = solve(net, FixedStep(T(dt)); backend = Turbo(), record = (spikes = Spikes(),), progress = false).record.spikes.data
+            @test all(row -> findall(row) == steps, eachrow(fired))
+        end
     end
 
     # COBA is handled too (the kernel reads gtot)
+    @testset "a long refractory period ends in `Float16` too" begin
+        half(M; kw...) = M(; map(Float16, values(kw))...)            # 2097 steps
+        lif = half(LIF; τ = 0.001, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = 2.098)
+        adex = half(AdEx; C = 0.001, gL = 1, EL = 0, VT = 1, ΔT = 1, Vr = 0, Vpeak = 2, a = 0, b = 0, τw = 1, tref = 2.098)
+        for model in (lif, adex)
+            net = DewdropNetwork(model, 1; input = Float16(9), tspan = (0.0, 5.0))
+            count(backend) = only(solve(net, FixedStep(Float16(0.001)); backend, progress = false).spike_count)
+            @test count(Turbo()) == count(Serial()) == 3
+        end
+    end
+
     @testset "Turbo with COBA conductance synapses" begin
         m = LIF(; τ = 20.0f0, EL = -60.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 1.0f0, tref = 5.0f0)
         conn = fixed_prob(Dewdrop.CPU(), 1000, 1000, 0.05f0; weight = 0.6f0, delay = steps(1), seed = UInt64(2))

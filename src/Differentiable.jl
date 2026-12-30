@@ -43,6 +43,13 @@ stand-in for the spike indicator, with steepness `β`. As `β → ∞` it approa
 @inline _diff_spike_aux(m, ::Nothing, s) = nothing
 @inline _diff_spike_aux(m, w, s) = w + s * spike_increment(m)
 
+# A soft spike arms the timer in part, with a derivative that counting steps would lose. Only a time that is a whole
+# number of steps but for rounding is counted, so that the neuron is held for no step more than after a hard spike.
+@inline function _soft_tick(r, dt)
+    r1, counted = r - dt, _refrac_tick(r, dt)
+    return ifelse(abs(r1 - counted) ≤ dt / 1000 + 2 * eps(typeof(r)) * r, counted, max(r1, zero(r1)))
+end
+
 # One surrogate per-neuron step. Identical to `_fused_unit!` up to the spike block (marked below), which
 # swaps the hard threshold + reset + integer count for the smooth surrogate + soft reset + real count.
 @inline function _diff_unit!(V, refrac, spiked, spike_count, stimuli, syns, m, dt, n, t, aux, β, i)
@@ -62,7 +69,7 @@ stand-in for the spike indicator, with steepness `β`. As `β → ∞` it approa
         w0 = _aux_read(aux, i)
         v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
-        r = _refrac_tick(r, dt)
+        r = _soft_tick(r, dt)
         # surrogate spike block (the only difference from `_fused_unit!`)
         s = oftype(v, r ≤ z) * surrogate_spike(m_i, v, β)            # refractory-gated smooth spike ∈ [0,1)
         v = v - s * (v - reset_value(m_i))                           # soft reset (→ hard reset as s → 1)

@@ -271,7 +271,8 @@ _run_step!(::Schedule{DEFAULT_PHASES}, integ::DewdropIntegrator) =
 @inline _step_backend!(::SimBackend, ::_KA.GPU, integ::DewdropIntegrator) = _fused_step!(integ)  # GPU = megakernel
 @inline _step_backend!(::Serial, ::_KA.CPU, integ::DewdropIntegrator) = run_phases!(integ.schedule, integ)
 @inline _step_backend!(::Fused, ::_KA.CPU, integ::DewdropIntegrator) = _tight_step!(integ)
-@inline _step_backend!(::Turbo, ::_KA.CPU, integ::DewdropIntegrator) = _turbo_step!(integ)
+@inline _step_backend!(::Turbo, ::_KA.CPU, integ::DewdropIntegrator) =
+    integ.dt isa Float16 ? _tight_step!(integ) : _turbo_step!(integ)                 # no SIMD in `Float16`
 
 # Periodic device synchronisation (safety valve for long runs)
 # The fused/batched device steps pipeline on one stream with no per-step host sync, so a long
