@@ -221,19 +221,36 @@ end
     _tight_range!(first(models), integ, st, first(r), last(r))
     return _tight_grouped!(Base.tail(models), Base.tail(ranges), integ, st)
 end
-# Thread the dense loop only with enough work per thread to amortise the per-step `@threads` dispatch
-# (~tens of µs/step of task spawn+sync). Below this, the dispatch dominates and a small net runs faster
-# single-threaded: the small-N "floor" (e.g. ~0.16 s flat for N ≤ 4000 at 16 threads). Heuristic:
-# ≥ `_TIGHT_MIN_PER_THREAD` neurons per thread. Bit-identical either way (the dense update is
-# per-neuron-independent), so this only changes speed, never results.
+# Thread the dense loop only if the work pays for the `@threads` dispatch of every step (5 µs on 2 threads, 25 µs on
+# 16). Most neurons take 7 to 40 ns each, so `_TIGHT_MIN_PER_THREAD` of them per thread are enough. The loop of a `LIF`
+# without random draws is vectorized and takes 0.5 ns, and more for each synapse and for coefficients that every neuron
+# has to compute: with a conductance, or a `τ`, `R` or `tref` of its own. Its arrays must be plain, since others (sparse,
+# or of `Real`s) take long to read. Bit-identical either way (the dense update is per-neuron-independent), so this only
+# changes speed, never results.
 const _TIGHT_MIN_PER_THREAD = 256
+_threads_pay(m, syns, stimuli, N, nt) = N ≥ _TIGHT_MIN_PER_THREAD * nt
+function _threads_pay(
+        m::Union{LIF{T}, Heterogeneous{LIF{T}}}, syns::Tuple{Vararg{SynState}}, stimuli::Tuple{ConstantCurrent}, N, nt
+    ) where {T <: Union{Float32, Float64}}
+    N ≥ _TIGHT_MIN_PER_THREAD * nt || return false
+    pays(ns) = N * ns ≥ 1000 * (10 + nt)
+    ns = 0.5 + 0.85 * length(syns)
+    (pays(ns) || !(_plain(m) && _plain(only(stimuli).input))) && return true
+    return pays(ns + (T === Float32 ? 2.0 : 7.8)) && (_varies(m) || any(_shunts, syns))
+end
+_plain(::Union{Number, LIF}) = true
+_plain(a::AbstractArray) = a isa Union{StridedArray, AbstractRange} && isbitstype(eltype(a))
+_plain(h::Heterogeneous) = all(_plain, values(h.params))
+_varies(::LIF) = false
+_varies(h::Heterogeneous) = any(k -> k in (:τ, :R, :tref), keys(h.params))
+_shunts(s::SynState) = _syn_couple(typeof(s.model)) === Val(:conductance)
 
 function _tight_range!(m, integ::DewdropIntegrator, st, lo::Int, hi::Int)
     V, refrac, spiked, spike_count = st.V, st.refrac, integ.spiked, integ.spike_count
     stimuli, syns, dt, n = integ.stimuli, integ.syns, integ.dt, integ.n
     itotarr, gtotarr = _accum_sinks(integ)
     t, aux = _step_time(integ), _aux_col(st, m)
-    if integ.threaded && Threads.nthreads() > 1 && (hi - lo + 1) ≥ Threads.nthreads() * _TIGHT_MIN_PER_THREAD
+    if integ.threaded && Threads.nthreads() > 1 && _threads_pay(m, syns, stimuli, hi - lo + 1, Threads.nthreads())
         Threads.@threads for i in lo:hi
             _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
         end

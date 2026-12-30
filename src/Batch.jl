@@ -884,7 +884,7 @@ end
 function _bmaterialize(spec::Spikes, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)
     buf = BatchedWindow(
-        arch, spec.bin > 1 ? UInt16 : Bool, (_nsel(N, idx), Int(B)),
+        arch, _spiketype(spec.bin), (_nsel(N, idx), Int(B)),
         _ncols(nsteps, spec.every, spec.bin)
     )
     return BatchedPerUnit(SpikeSrc(), idx, buf, spec.every, spec.bin)

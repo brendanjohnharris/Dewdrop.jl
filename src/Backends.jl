@@ -101,7 +101,7 @@ function _resolve_backend(::Auto, prob)
     prob.arch isa GPU && return Fused()                       # the GPU path is the megakernel
     _is_hetero(prob.model) && return Fused()                  # Heterogeneous/MultiModel need the fused per-neuron path
     # Canonical CPU → the single-pass fused tight loop: bit-identical to Serial but ~2× the multi-pass
-    # broadcast, and work-aware; it gates its own threading on neurons-per-thread, so it runs
+    # broadcast, and work-aware; it gates its own threading on the work per step, so it runs
     # single-threaded for small nets (no `@threads`-dispatch floor) and threads only once the work pays
     # for it. So it is the right pick at every size; Serial stays available for non-canonical schedules
     # (and explicitly, as the allocation-free reproducible baseline).

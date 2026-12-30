@@ -35,7 +35,9 @@ occasion you need to name it; being the default, you usually do not.
 [`Auto`](@ref) (the default) resolves to:
 
 - `Fused` for the default [`Schedule`](@ref), on the CPU and the GPU and at every network size. On the CPU it
-  threads over the neurons from 256 neurons per thread; on a single thread it takes about as long as `Serial`;
+  threads over the neurons once that is faster: from 256 neurons per thread, or, for [`LIF`](@ref) neurons without
+  random input, from between 1,000 and 50,000 neurons, depending on their synapses and the number of threads. On a
+  single thread it takes about as long as `Serial`;
 - `Serial` for any other schedule on the CPU. On a GPU, too, such a schedule runs phase by phase.
 
 `Turbo` is never chosen automatically (it is not bit-identical); request it explicitly.

@@ -94,6 +94,51 @@ using Test
     # (the Turbo backend, numerics + with-extension error paths, is tested in test/turbo.jl,
     # which loads LoopVectorization; it must run AFTER this file, which assumes the ext is dormant.)
 
+    @testset "the tight loop starts threads only for enough work" begin
+        nt = Threads.nthreads()
+        adex = AdEx(; C = 281.0, gL = 30.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -60.0, Vpeak = -40.0, a = 4.0, b = 80.0, τw = 144.0, tref = 2.0)
+        coba = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
+        function threads(model, N; synapses = (), kw...)     # does a step start tasks? they are what it allocates
+            projections = map(s -> Projection(s, Dewdrop._empty_csr(Dewdrop.CPU(), N)), synapses)
+            net = DewdropNetwork(model, N; input = 0.0, tspan = (0.0, 10.0), projections, kw...)
+            integ = init(net, FixedStep(0.1); backend = Fused())
+            foreach(_ -> step!(integ), 1:3)
+            return (@allocated step!(integ)) > 0
+        end
+        @test !threads(m, 1024 * nt)                         # 0.5 ns per neuron: a few µs in all, less than the threads cost
+        @test !threads(Heterogeneous(m; Vθ = fill(20.0, 1024 * nt)), 1024 * nt)
+        @test !threads(m, 256 * nt; synapses = (CurrentSynapse(; τ = 5.0),))
+        @test !threads(m, 2; synapses = fill(DeltaSynapse(), 32))             # nor does the decision itself allocate
+        if nt > 1                                            # and they do start where they pay
+            many = 4000 * (10 + nt)
+            @test threads(m, many) && threads(m, many; synapses = (coba,))
+            @test threads(adex, 256 * nt) && threads(m, 256 * nt; drive = PoissonDrive(; rate = 1.0, weight = 0.1))
+        end
+        half = LIF(; map(Float16, (; τ = 20, EL = 0, Vθ = 20, Vr = 0, R = 1, tref = 2))...)
+        varied(key) = Heterogeneous(m; key => fill(getfield(m, key), 8))
+        function pays(model; synapses = (), input = 0.0)     # for any number of neurons and threads
+            projections = map(s -> Projection(s, Dewdrop._empty_csr(Dewdrop.CPU(), 8)), synapses)
+            g = init(DewdropNetwork(model, 8; input, tspan = (0.0, 1.0), projections), FixedStep(0.1))
+            return (N, nt) -> Dewdrop._threads_pay(g.model, g.syns, g.stimuli, N, nt)
+        end
+        each(arrays) = [f for a in arrays for f in (pays(m; input = a), pays(Heterogeneous(m; EL = a)))]
+        cheap = (pays.((m, varied(:Vθ), varied(:EL)))..., each((ones(8), ones(Int, 8), range(0.0, 1.0; length = 8), 1:8, view(ones(8, 2), :, 2)))...)
+        slow = (view(ones(8), [1:8;]), Real[ones(8);], Union{Float32, Float64}[ones(8);])      # these may take long to read
+        costly = (pays.((adex, half, Heterogeneous(adex; b = fill(80.0, 8))))..., each(slow)...)
+        middling = (pays.(varied.((:τ, :R, :tref)))..., pays(m; synapses = (coba,)))
+        for nt in (2, 4, 8, 16, 32, 64, 128)
+            @test !any(f -> f(256 * nt - 1, nt), (cheap..., costly..., middling...))
+            @test all(f -> f(256 * nt, nt), costly)
+            @test all(f -> f(max(256 * nt, 1000 * (10 + nt)), nt), middling)
+            @test !any(f -> f(1000 * (10 + nt), nt), cheap) && all(f -> f(4000 * (10 + nt), nt), cheap)
+        end
+        kinds = (DeltaSynapse(), CurrentSynapse(; τ = 5.0), CurrentSynapse(; τ = 5.0f0), coba, FrozenDualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0))
+        many = pays(m; synapses = [kinds[mod1(j, 5)] for j in 1:40])
+        bytes(f, N, nt) = @allocated f(N, nt)
+        foreach(N -> bytes(many, N, 2), (128, 4096))
+        @test bytes(many, 128, 2) ≤ 32 && bytes(many, 4096, 2) ≤ 32 && !many(128, 2) && many(4096, 2)     # no more than its answer
+    end
+
     @testset "allocation-free Serial dense phases" begin
         # unconnected net → no sparse scatter (the threaded scatter allocates the @threads tasks at
         # >1 thread regardless of backend); this isolates the Serial dense-phase allocation-free guarantee.

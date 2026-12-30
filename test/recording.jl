@@ -114,6 +114,13 @@ using GPUArrays
             @test r.record.s.every == k && r.record.s.bin == k    # `every` = steps per column
         end
 
+        # a neuron that fires in every step fills the widest bins
+        always = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0), 1; input = 1.0e6, tspan = (0.0, 7000.0))
+        for kw in ((;), (; batch = 2)), (bin, count) in (65_535 => UInt16(65_535), 65_536 => UInt32(65_536), 70_000 => UInt32(70_000))
+            counts = solve(always, FixedStep(0.1); record = (s = Spikes(; bin),), progress = false, kw...).record.s.data
+            @test unique(counts) == [count] && eltype(counts) === typeof(count)
+        end
+
         bv = solve(
             prob, FixedStep(dt); record = (
                 v = Trace(:V; bin = 10),

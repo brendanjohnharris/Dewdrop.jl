@@ -292,7 +292,7 @@ end
     Spikes(; of=:all, bin=1)
 
 Record spikes for the selected units: a `Neuron × Time` boolean raster at `bin = 1`, or per-window
-spike counts (`UInt16`) when `bin > 1`, each column summing `bin` steps.
+spike counts (`UInt16`, or `UInt32` from `bin = 65536`) when `bin > 1`, each column summing `bin` steps.
 
 `every > 1` is refused here; see `bin`. A `bin > 1` discards spike times within a window,
 so [`raster`](@ref) and the statistics built on it require an unbinned recording.
@@ -415,13 +415,12 @@ function _materialize(spec::Trace, arch, ::Type{T}, N, nsteps, subpops) where {T
     buf = WindowBuffer(arch, T, _nsel(N, idx), _ncols(nsteps, spec.every, spec.bin))
     return PerUnitMonitor(_srcof(spec), idx, buf, spec.every, spec.bin)
 end
-# A binned spike column holds a count, which `Bool` cannot: `UInt16` is one byte more per element
-# than the raster it replaces and cannot overflow at any usable bin width (refractoriness bounds a
-# neuron's count at bin/t_ref).
+# A binned spike column holds a count, of at most one spike per step.
+_spiketype(bin) = bin == 1 ? Bool : bin ≤ typemax(UInt16) ? UInt16 : UInt32
 function _materialize(spec::Spikes, arch, ::Type{T}, N, nsteps, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)
     buf = WindowBuffer(
-        arch, spec.bin > 1 ? UInt16 : Bool, _nsel(N, idx),
+        arch, _spiketype(spec.bin), _nsel(N, idx),
         _ncols(nsteps, spec.every, spec.bin)
     )
     return PerUnitMonitor(SpikeSrc(), idx, buf, spec.every, spec.bin)

@@ -25,7 +25,7 @@ network's [architecture](backends.md) without you copying anything by hand.
 | monitor | records | shape of `sol.record.<name>.data` |
 |---|---|---|
 | [`Trace`](@ref)`(var; of, projection, every)` | a per-unit state, synaptic, or accumulator variable | `Neuron × Time` |
-| [`Spikes`](@ref)`(; of, bin)` | the spike mask, or spike counts if `bin > 1` | `Neuron × Time` (`Bool` or `UInt16`) |
+| [`Spikes`](@ref)`(; of, bin)` | the spike mask, or spike counts if `bin > 1` | `Neuron × Time` (`Bool`, `UInt16`, or `UInt32`) |
 | [`Aggregate`](@ref)`(inner, reducer; every)` | an inner monitor reduced over its units, one scalar per step | `1 × Time` |
 | [`Probe`](@ref)`(f; n, every)` | an arbitrary `f(integrator)` returning a length-`n` vector | `n × Time` |
 

@@ -124,6 +124,8 @@ All notable changes to Dewdrop.jl are documented here.
 - A neuron model keeps its values where its constructor changes the arguments, such as a percentage that is stored as a
   fraction. Populations of a builder and members of a `batch(…)` (modes `:auto` and `:fused`) that differ in such a
   model were made anew from their stored fields, which changed them again. `:fused` now refuses such members.
+- `Spikes(; bin)` counts in `UInt32` from `bin = 65536`. A neuron that fired on all 65536 steps was recorded with 0
+  spikes.
 - A builder accepts several populations with `Heterogeneous` models, and a block batch accepts `Heterogeneous`
   and `MultiModel` members.
 - `batch(net; param = values)` sweeps `input` together with model parameters, and networks with a
@@ -176,6 +178,8 @@ All notable changes to Dewdrop.jl are documented here.
 - In a block batch, the `projection` of a monitor counts the projections of the member that `of` selects, as in the
   other modes. It counted those of the stacked network, whose number depends on what the members share. One monitor of
   several members needs members that share the projection.
+- `Fused` starts threads for `LIF` neurons without random input only if the network is large enough to gain from them: a
+  step of 1024 neurons without synapses takes 0.5 µs instead of 8 µs on 4 threads.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
   rate, whose mean reaches 700 events per step within the run, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring

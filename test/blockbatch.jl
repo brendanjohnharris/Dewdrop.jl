@@ -121,7 +121,7 @@ _solve(net) = solve(net, FixedStep(0.1); progress = false)
     end
 
     @testset "large multirun members keep the order of voltage jumps" begin
-        N = Threads.nthreads() * Dewdrop._TIGHT_MIN_PER_THREAD + 1
+        N = 1000 * (10 + Threads.nthreads())                     # enough for threads of its own
         p = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, 2, 0.1, 1)]; npre = N, npost = N))
         # Neuron 1 fires at once. Adding 0.1 twice to -70 rounds differently from adding 0.2.
         net = DewdropNetwork(_lif(), N; input = [100.0; zeros(N - 1)], tspan = (0.0, 0.2), projections = (p, p))
