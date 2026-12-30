@@ -65,6 +65,8 @@ the per-neuron compute dominates the sparse scatter.
   in different orders. Stimuli in another float type than the network, such as `Float64` kicks in a `Float32`
   network, are rounded at different points; [`convertfloat`](@ref) converts all of them but functions and
   ranges, so give [`sinusoid`](@ref) and the like `Float32` parameters.
+  They can also differ in the last bit if Julia compiled the package for a CPU without fused multiply-add
+  (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
 - `Turbo` is **spike-identical** but not bit-identical: SIMD `exp` (SLEEF) differs from scalar `libm`
   `exp` at the ULP level (`max|ΔV|` ~ 1e-5 to 1e-1 over a run).
 

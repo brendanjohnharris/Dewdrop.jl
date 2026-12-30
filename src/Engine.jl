@@ -199,6 +199,7 @@ mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, MO, CO, BK, S
     const sync_every::Int        # periodic device-sync cadence for long runs (0 = never); see Fused.jl
     const compaction::CO         # CompactionScratch (scatter = :compacted) or `nothing`; see Compaction.jl
     const backend::BK            # resolved execution backend (Serial/Fused/Turbo); routes the step, see Fused.jl
+    const threaded::Bool         # false when the batch already occupies the CPU threads
     const subpops::SP            # named-subpopulation registry (host-side metadata; travels onto the solution)
     const positions::PO          # per-neuron positions (host-side metadata; travels onto the solution)
     const progress::PG           # the `progress` kwarg spec (:auto/Bool/String/Int); host-side, read by solve!
@@ -210,7 +211,7 @@ Adapt.adapt_structure(to, integ::DewdropIntegrator) = DewdropIntegrator(
     integ.n, integ.t, integ.t0, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
     adapt(to, integ.spike_count), adapt(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
     adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
-    integ.backend, integ.subpops, integ.positions, integ.progress,
+    integ.backend, integ.threaded, integ.subpops, integ.positions, integ.progress,
 )
 
 # `input` / `streams` / `syn_overrides` / `model_overrides` are per-member data and only the batched
@@ -247,8 +248,11 @@ Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`so
 `solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. `advise` is accepted, so
 that `init` takes every keyword of `solve`, but has no effect: the advisor runs after a `solve`.
 """
-function CommonSolve.init(
-        prob::DewdropNetwork, alg::FixedStep;
+CommonSolve.init(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _init(prob, alg, true; kwargs...)
+
+# Propagate the default scatter mode so the compiler knows the type of the compaction scratch.
+Base.@constprop :aggressive function _init(
+        prob::DewdropNetwork, alg::FixedStep, threaded::Bool;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
@@ -312,7 +316,7 @@ function CommonSolve.init(
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
         0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
-        gtot, itot, monitors, Int(sync_every), compaction, bk,
+        gtot, itot, monitors, Int(sync_every), compaction, bk, threaded,
         prob.subpops, prob.positions, progress,
     )
 end

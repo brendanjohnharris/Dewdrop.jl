@@ -120,6 +120,19 @@ _solve(net) = solve(net, FixedStep(0.1); progress = false)
         @test mixed.mode == :multirun && nmembers(mixed) == 2
     end
 
+    @testset "large multirun members keep the order of voltage jumps" begin
+        N = Threads.nthreads() * Dewdrop._TIGHT_MIN_PER_THREAD + 1
+        p = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, 2, 0.1, 1)]; npre = N, npost = N))
+        # Neuron 1 fires at once. Adding 0.1 twice to -70 rounds differently from adding 0.2.
+        net = DewdropNetwork(_lif(), N; input = [100.0; zeros(N - 1)], tspan = (0.0, 0.2), projections = (p, p))
+        own = _solve(net)
+        members = batch(fill(net, Threads.nthreads() + 1))       # one more than fits: it runs with threads of its own
+        for threads in (false, true, :auto)
+            bs = solve(members, FixedStep(0.1); mode = :multirun, threads, progress = false)
+            @test all(s -> isequal(s.state.state.V, own.state.state.V) && s.spike_count == own.spike_count, bs.raw)
+        end
+    end
+
     @testset "mismatched projection structure errors clearly" begin
         a = network(; tspan = (0.0, 20.0)); population!(a, :E, _lif(), 4; input = 0.3)
         @test_throws ErrorException Dewdrop._block_diagonal([_mk(0.3), build(a)])

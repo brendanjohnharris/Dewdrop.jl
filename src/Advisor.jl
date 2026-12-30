@@ -158,8 +158,10 @@ end
 # `solve` over a Dewdrop problem replicates the CommonSolve default (`solve! ∘ init`) and then runs
 # the advisor on the (problem, solution). `advise = false` disables it for this call (and skips the
 # runtime device reduction); `kwargs` (record/v0/batch/…) flow to `init`.
-function CommonSolve.solve(prob::DewdropNetwork, alg::FixedStep; advise::Bool = true, kwargs...)
-    sol = solve!(init(prob, alg; kwargs...))
+CommonSolve.solve(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _solve(prob, alg, true; kwargs...)
+
+function _solve(prob::DewdropNetwork, alg::FixedStep, threaded::Bool; advise::Bool = true, kwargs...)
+    sol = solve!(_init(prob, alg, threaded; kwargs...))
     advise && _run_advisor(prob, sol, get(kwargs, :scatter, :auto))   # honour the run's actual scatter in the advice
     return sol
 end

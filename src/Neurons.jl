@@ -115,10 +115,10 @@ One exact linear-propagator update toward the fixed point `V∞`:
 # (external input, synaptic current, and (for the adaptation models) the adaptation current
 # `-w` and AdEx's exponential term). With no conductance (gtot = 0) this is the plain exact
 # propagator. Lives here (not in Engine.jl) so the adaptation models in Adaptation.jl can reuse it.
-@inline function _coba_step(V, EL, R, τ, gtot, itot, dt)
+@inline function _coba_step(V, EL, R, τ, gtot, itot, dt, decay = exp)
     denom = 1 + R * gtot
     V∞ = (EL + R * itot) / denom
-    return V∞ + (V - V∞) * exp(-dt * denom / τ)
+    return V∞ + (V - V∞) * decay(-dt * denom / τ)
 end
 
 # Threshold / reset / refractory

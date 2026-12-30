@@ -104,7 +104,7 @@ end
     # `sync = false`: this scatter and the next read of `s.buf` run on the same device stream, so ordering
     # already guarantees visibility. Synchronising here instead would drain the pipeline every step (twice
     # over for a two-drive net) and leave the GPU step launch-bound.
-    scatter!(s.buf, s.extconn, s.spiked, n; sync = false)
+    _scatter_nosync!(s.buf, s.extconn, s.spiked, integ)
     return nothing
 end
 
@@ -195,7 +195,7 @@ end
 @inline function _synprestep!(s::SpikeSourceArrayState, integ)
     n = integ.n
     s.spiked .= view(s.spikes, :, n + 1)
-    scatter!(s.buf, s.extconn, s.spiked, n; sync = false)
+    _scatter_nosync!(s.buf, s.extconn, s.spiked, integ)
     return nothing
 end
 @inline _deliver!(s::SpikeSourceArrayState, integ) = _deliver!(s.inner, integ)

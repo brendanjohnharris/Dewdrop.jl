@@ -118,6 +118,7 @@ All notable changes to Dewdrop.jl are documented here.
 - A threaded `:multirun` runs each member on its default backend, as the member's own solve does, so plain and
   `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
   adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
+  Members start threads of their own only where the batch leaves some idle.
 - A builder accepts several populations with `Heterogeneous` models, and a block batch accepts `Heterogeneous`
   and `MultiModel` members.
 - `batch(net; param = values)` sweeps `input` together with model parameters, and networks with a

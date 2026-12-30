@@ -475,7 +475,7 @@ end
 # Mode A-lite (multi-run): B separate scalar solves, each with its own model and projections. Members that
 # share a connectome share its resolved arrays: Mode-A memory (O(edges)) with no kernel changes.
 # The B solves are independent and a shared connectome is read-only, so `threads` runs them in parallel
-# (outer over members; a large member also threads over its neurons). `threads = :auto` threads when there are
+# (a large member can also use spare threads). `threads = :auto` threads when there are
 # ≥2 members and >1 thread.
 function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :auto, kwargs...)
     runs = map(enumerate(_resolve_members(nets, alg))) do (b, net)
@@ -486,14 +486,17 @@ function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :a
     v0s = _member_v0(v0, nets, streams, v0_seed)
     dothread = threads === true || (threads === :auto && length(nets) ≥ 2 && Threads.nthreads() > 1)
     sols = Vector{Any}(undef, length(nets))
+    run!(b, inner) = (sols[b] = _solve(runs[b], alg, inner; v0 = v0s[b], kwargs...))
     if dothread
-        Threads.@threads for b in eachindex(runs)
-            sols[b] = solve(runs[b], alg; v0 = v0s[b], kwargs...)
+        full = length(runs) - length(runs) % Threads.nthreads()
+        Threads.@threads for b in 1:full
+            run!(b, false)                                    # the members occupy every thread
+        end
+        Threads.@threads for b in (full + 1):length(runs)
+            run!(b, true)                                     # fewer members than threads: they share the spare ones
         end
     else
-        for b in eachindex(runs)
-            sols[b] = solve(runs[b], alg; v0 = v0s[b], kwargs...)
-        end
+        foreach(b -> run!(b, true), eachindex(runs))
     end
     return BatchSolution([collect(s.spike_count) for s in sols], duration(first(sols)), :multirun, sols)
 end

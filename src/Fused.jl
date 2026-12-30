@@ -42,9 +42,10 @@ end
 @inline _syn_one(s::AbstractSynapseState, x, vj, gtot, itot) = _syn_one(s, x.i, x.n, x.v, vj, gtot, itot)
 
 # Read and clear neuron `i`'s due ring-buffer slot at step `n` (the per-projection "deliver"); shared
-# by every `_syn_one` below. `_slotof` (Delays.jl) is the same 1-based slot math the scatter uses.
+# by every `_syn_one` below. Both operands are nonnegative, so unsigned remainder lets LLVM
+# move the division out of the CPU loop even with an inlined exponential.
 @inline function _ring_take!(buf, i, n)
-    slot = _slotof(n, buf.L)
+    slot = buf.slots isa Array ? signed(unsigned(n) % unsigned(buf.L)) + 1 : _slotof(n, buf.L)
     @inbounds due = _fp_value(buf.slots[i, slot], buf.scale)   # ring holds fixed-point counts
     @inbounds buf.slots[i, slot] = zero(eltype(buf.slots))
     return due
@@ -93,6 +94,12 @@ end
 @inline _accum_sinks(::Val{true}, integ) = (integ.itot, integ.gtot)
 @inline _accum_sinks(::Val{false}, integ) = (nothing, nothing)
 
+# Inline exp in the CPU LIF loop to avoid spilling the synapse state across a call per neuron.
+@inline _inline_exp(x) = @inline exp(x)
+@inline _fused_advance(V, m, v, w, gtot, itot, dt) = _advance_unit(m, v, w, gtot, itot, dt)
+@inline _fused_advance(::Vector, m::LIF{T}, v, ::Nothing, gtot, itot, dt) where {T <: Union{Float32, Float64}} =
+    (_coba_step(v, m.EL, m.R, m.τ, gtot, itot, dt, _inline_exp), nothing)
+
 @inline function _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
     @inbounds begin
         v0 = V[i]
@@ -119,7 +126,7 @@ end
         # subthreshold (V, aux) advance + SDE noise (refractory clamps V to reset, no noise). For a
         # V-only model `aux` is `nothing`, which reduces to a plain `membrane_step`.
         w0 = _aux_read(aux, i)
-        v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
+        v_adv, w_adv = _fused_advance(V, m_i, v, w0, gtot, itot, dt)
         # :noise under the refractory gate; ctx carries the advanced v
         v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
         r = _refrac_tick(r, dt)
@@ -180,7 +187,7 @@ end
 # Scatter without the per-step host synchronisation (the launch-bound round-trip). Stream
 # ordering keeps the next step's deliver correct; the host only reads at flush / solve-end.
 @inline _propagate_nosync!(syn::AbstractSynapseState, integ) =
-    (scatter!(syn.buf, syn.conn, integ.spiked, integ.n; sync = false); nothing)
+    _scatter_nosync!(syn.buf, syn.conn, integ.spiked, integ)
 @inline _propagate_all_nosync!(s::Tuple, integ) = _foreach_tuple!(_propagate_nosync!, s, integ)
 
 # One fused device step: dense megakernel → sparse scatter → monitors (the count is already in
@@ -226,7 +233,7 @@ function _tight_range!(m, integ::DewdropIntegrator, st, lo::Int, hi::Int)
     stimuli, syns, dt, n = integ.stimuli, integ.syns, integ.dt, integ.n
     itotarr, gtotarr = _accum_sinks(integ)
     t, aux = _step_time(integ), _aux_col(st, m)
-    if Threads.nthreads() > 1 && (hi - lo + 1) ≥ Threads.nthreads() * _TIGHT_MIN_PER_THREAD
+    if integ.threaded && Threads.nthreads() > 1 && (hi - lo + 1) ≥ Threads.nthreads() * _TIGHT_MIN_PER_THREAD
         Threads.@threads for i in lo:hi
             _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
         end
