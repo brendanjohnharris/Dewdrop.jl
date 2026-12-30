@@ -173,10 +173,13 @@ All notable changes to Dewdrop.jl are documented here.
 - A step of a `Float32` network computes in `Float32`, whatever the number type of the parameters of its synapses and
   stimuli. `Float64` parameters turned a part of the step into `Float64`, which the backends rounded at different
   points. In such a network the last digits of `V` change, and about one Poisson count in 1e7.
+- In a block batch, the `projection` of a monitor counts the projections of the member that `of` selects, as in the
+  other modes. It counted those of the stacked network, whose number depends on what the members share. One monitor of
+  several members needs members that share the projection.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
   rate, whose mean reaches 700 events per step within the run, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
-  can hold, at least `2^29` times the larger of `Aplus` and `Aminus`.
+  can hold: at least `2^19` times the larger of `Aplus` and `Aminus`, and `2^9` times the largest weight at the start.
 - `Float32` parameters of `AdEx`, `STD`, `STDP`, and the input shapes stay `Float32` beside integers and defaults,
   and those of `@neuron` models beside integers; they became `Float64`.
 - A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single

@@ -502,9 +502,16 @@ end
     bounded = [mk(6, onto1(3, 4.1), rule(0.02; wmax = 8.0)), mk(6, onto1(5, 2.46), rule(0.02; wmax = 8.0))]
     # many weak synapses count by the largest weight of the projection, which is another one in the stack
     unbounded = [mk(1501, [onto1(1500, 1.0e-6); (1, 2, 1.0, 5)], rule(2.0e-4)), mk(6, onto1(1, 1.9), rule(2.0e-4))]
+    # rings of one scale, whose limits are 2^20 for 2 synapses and 2^10 for 2048 weak ones
+    limited = [mk(3, onto1(2, 1.0), rule(2.0^-10)), mk(2049, onto1(2048, 2.0^-10), rule(2.0^-10))]
     alike = [mk(6, onto1(3, w), rule(0.02; wmax = 8.0)) for w in (4.1, 2.3)]
-    for (nets, nproj) in (bounded => 2, unbounded => 2, alike => 1)
-        @test length(Dewdrop._block_diagonal(nets).projections) == nproj
+    sparse = [mk(8, onto1(k, 1.0), rule(0.02)) for k in (5, 7)]
+    ring(syn) = (syn.base.buf.scale, syn.rule.wmin, syn.rule.wmax)
+    for (nets, nproj) in (bounded => 2, unbounded => 2, limited => 2, alike => 1, sparse => 1)
+        stack, place = Dewdrop._stack_members(nets)
+        @test length(stack.projections) == nproj
+        rings = map(ring, init(stack, alg).syns)
+        @test all(b -> rings[place[b]] == ring(only(init(nets[b], alg).syns)), eachindex(nets))
         bs = run(batch(nets))
         @test bs.mode === :block
         @test all(b -> _member(bs, b, :v) == run(nets[b]).record.v.data, eachindex(nets))
@@ -672,6 +679,43 @@ end
     @test_throws ArgumentError run(differ; mode = :block)        # two projections: `1` is member 1's
     bs = run(differ; mode = :multirun)
     @test [_member(bs, 1), _member(bs, 2)] == own
+end
+
+@testset "a block network records a projection of one member under the member's own number" begin
+    conn(seed) = fixed_prob(Dewdrop.CPU(), 4, 4, 0.8; weight = 4.0, delay = steps(2), seed = UInt64(seed), allow_self = true)
+    mk(τ; seed = 2) = DewdropNetwork(                            # the members share projection 1, and 2 only at equal τ
+        _lif(), 4; input = 0.3, tspan = (0.0, 50.0),
+        projections = (Projection(CurrentSynapse(; τ = 5.0), conn(1)), Projection(CurrentSynapse(; τ), conn(seed)))
+    )
+    trace(of, projection) = Trace(:Isyn; of, projection)
+    run(x, spec; kw...) = solve(x, FixedStep(0.1); record = (x = spec,), progress = false, kw...)
+    nets = [mk(5.0), mk(9.0), mk(5.0; seed = 3)]
+    own = [run(net, trace(:all, j)).record.x.data for net in nets, j in 1:2]
+    @test allunique(own[:, 2])
+    block(spec) = run(batch(nets), spec; mode = :block).raw.record.x.data
+    for (b, of) in ((1, 1:4), (2, 5:8), (3, 9:12)), j in 1:2
+        @test block(trace(Symbol(:member, b), j)) == block(trace(of, j)) == own[b, j]
+        @test block(trace([last(of)], j)) == own[b, j][[4], :]
+        @test vec(block(Aggregate(trace(Symbol(:member, b), j), sum))) ≈ vec(sum(own[b, j]; dims = 1))
+    end
+    @test block(trace(:all, 1)) == block(trace(Colon(), 1)) == reduce(vcat, own[:, 1])              # one projection for all
+    @test block(trace([1:4; 9:12], 2)) == [own[1, 2]; own[3, 2]]                                    # members 1 and 3 share it
+    for of in (:all, Colon(), 1:12, 4:5, [1, 5])                                                    # in two projections
+        @test_throws "mode = :multirun" block(trace(of, 2))
+        @test_throws "mode = :multirun" block(Aggregate(trace(of, 2), sum))
+    end
+    for j in (0, 3)                                              # 3 is a projection of the stacked network alone
+        @test_throws "projection $j" block(trace(:member1, j))
+    end
+
+    # a member without neurons has projections of its own too
+    function unconnected(n, synapse)
+        projection = Projection(synapse, Dewdrop._empty_csr(Dewdrop.CPU(), n))
+        return DewdropNetwork(_lif(), n; input = 0.3, tspan = (0.0, 50.0), projections = (projection, projection))
+    end
+    nets = [unconnected(1, ConductanceSynapse(; τ = 5.0, Erev = 0.0)), unconnected(0, CurrentSynapse(; τ = 5.0))]
+    @test size(block(trace(:member2, 2))) == (0, 500)
+    @test_throws "has no `g`" block(Trace(:g; of = :member2, projection = 2))
 end
 
 const UPLOADS = Ref(0)

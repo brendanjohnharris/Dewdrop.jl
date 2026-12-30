@@ -144,7 +144,9 @@ vary one population of several, or a frozen builder, use a generator.
 | `:block` | distinct topology, or [`STDP`](@ref) | block-diagonal stack, one scalar solve |
 
 The realised mode is `bs.mode`; the underlying solution(s) are in `bs.raw` for full access (e.g. the
-block solution exposes `memberB` subpopulations via `bs.raw[:member2]`).
+block solution exposes `memberB` subpopulations via `bs.raw[:member2]`). A monitor of the block network selects a
+member in the same way, and numbers the projections as the member does: `Trace(:Isyn; of = :member2, projection = 1)`
+records the first projection of member 2. One monitor can record several members only if they share that projection.
 
 A member gives the same result in every mode. Its stimuli see its own neuron indices, and it draws its
 random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensemble batch: member 1

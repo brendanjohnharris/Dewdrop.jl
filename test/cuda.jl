@@ -197,6 +197,35 @@ using CUDA
             end
         end
 
+        @testset "pulses, rate tables, and a member's projection act as on the CPU" begin
+            alg = FixedStep(0.1f0)
+            lif = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
+            table = hcat(fill(3.0f0, 40, 100), fill(NaN32, 40))       # the run does not reach the last column
+            driven(arch, rates = table) = DewdropNetwork(
+                lif, 40; input = 0.0f0, tspan = (0.3f0, 10.3f0), arch, stimuli = (
+                    pulses(; amplitude = 8.0f0, period = 0.7f0, width = 0.3f0, t0 = 0.6f0),
+                    InhomogeneousPoisson(rates; weight = 9.0f0, seed = 3),
+                )
+            )
+            run(args...) = solve(driven(args...), alg; record = (i = Trace(:itot), s = Spikes()), progress = false).record
+            c = run(Dewdrop.CPU())
+            for rates in (table, permutedims(table)', PermutedDimsArray(permutedims(table), (2, 1)))
+                g = run(Dewdrop.GPU(), rates)
+                @test g.i.data == c.i.data && sum(g.i.data[1, :] .> 0) == 42
+                @test g.s.data == c.s.data && any(g.s.data)
+                integ = init(driven(Dewdrop.GPU(), rates), alg)
+                solve!(integ)
+                @test_throws ArgumentError step!(integ)
+            end
+
+            conn(arch) = fixed_prob(arch, 40, 40, 0.3; weight = 4.0f0, delay = steps(5), seed = 1)
+            coupled(arch, τ) = DewdropNetwork(lif, 40; input = 25.0f0, tspan = (0.0f0, 50.0f0), arch, projection = Projection(CurrentSynapse(; τ), conn(arch)))
+            Isyn(net; kw...) = solve(net, alg; record = (; i = Trace(:Isyn; projection = 1, kw...)), progress = false)
+            nets = [coupled(Dewdrop.GPU(), τ) for τ in (5.0f0, 9.0f0)]
+            second = solve(batch(nets), alg; mode = :block, record = (; i = Trace(:Isyn; of = :member2, projection = 1)), progress = false)
+            @test second.raw.record.i.data == Isyn(nets[2]).record.i.data != Isyn(nets[1]).record.i.data
+        end
+
         @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
             function ei(::Type{T}, N, IT; Tend = 150.0) where {T}
                 mm = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))

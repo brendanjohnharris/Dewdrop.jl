@@ -45,8 +45,9 @@ Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-|
 pre-after-post pairing depresses by `Aminus·exp(-|Δt|/τminus)`; weights are clamped to `[wmin, wmax]`.
 
 The delay ring of the projection has a fixed range. `init` therefore narrows wider bounds, such as the infinite
-defaults, to the largest weight that the ring can hold on all synapses of a neuron at once: at least `2^29` (5e8)
-times the larger of `Aplus` and `Aminus`, and `2^19` (5e5) times the largest weight at the start.
+defaults, to the largest weight that the ring can hold on all synapses of a neuron at once: at least `2^19` (5e5)
+times the larger of `Aplus` and `Aminus`, and `2^9` (5e2) times the largest weight at the start (or, for a rule in
+`Float16`, the largest number of that type).
 
 Pairings are timed at the two somata: `Δt = t_post - t_pre`, with the transmission `delay` playing no
 part. A synapse physically sits between the somata, so the interval it sees is
@@ -97,17 +98,19 @@ _check_plastic_wrappable(syn) = _plastic_wrappable(syn) ||
     throw(ArgumentError("plasticity is not supported on an external drive model ($(nameof(typeof(syn)))); attach it to a network projection"))
 
 # The delay ring keeps its scale for the whole run, so it is sized for the weights the rule allows. Bounds that are
-# infinite, or so wide that they would cost the resolution, count as 2^20 times a weight at the start or a single
-# update, and are then narrowed to what the ring holds if every synapse of a neuron has that weight.
+# infinite, or so wide that they would cost the resolution, count as 2^11 times a weight at the start or a single
+# update, and are then narrowed to what the ring holds if every synapse of a neuron has that weight. A larger factor
+# rounds weak synapses beside strong ones (2^20: 1e-6 to 9.5e-7, beside 1000 of weight 1).
 function _fit_ring(rule, post, w, N)
     eltype(w) <: Base.IEEEFloat || return rule, _FP_DEFAULT_SCALE        # a value ring has no limit
     bound = max(abs(rule.wmin), abs(rule.wmax))
     least = max(abs(rule.Aplus), abs(rule.Aminus), maximum(abs, w; init = zero(eltype(w))) / 2^10)   # keeps the limit above all of `w`
     targets = on_architecture(CPU(), post)
-    scale = fixedpoint_scale(targets, w, N; reach = x -> max(x, min(bound, 2.0^20 * max(x, least))))
+    scale = fixedpoint_scale(targets, w, N; reach = x -> max(x, min(bound, 2.0^11 * max(x, least))))
     indegree = zeros(Int, N)
     foreach(p -> indegree[p] += 1, targets)
     top = typemax(FPCount) / (2 * scale * maximum(indegree; init = 0))
+    top = min(2.0^floor(log2(top)), floatmax(float(typeof(rule.wmax))))  # a power of two is the same for similar members of a batch
     return _setparams(rule, (; wmin = max(rule.wmin, -top), wmax = min(rule.wmax, top))), scale
 end
 

@@ -159,18 +159,21 @@ _host_edges(conn::SparseCSR) = (Array(conn.src), Array(conn.post), Array(conn.we
 # Those get one projection per member, each offset into its block (see `_block_diagonal`).
 _block_mergeable(s::AbstractSynapseModel) = !is_source_synapse(s)
 
-# The fixed-point scale that `init` gives the delay ring of a projection over `N` neurons of float type `T`.
-_delay_scale(::Union{Nothing, STD}, conn, ::Type, N) = fixedpoint_scale(conn.post, conn.weight, N)
-_delay_scale(rule::AbstractPlasticityRule, conn, ::Type{T}, N) where {T} =
-    last(_fit_ring(rule, conn.post, clamp.(conn.weight, T(rule.wmin), T(rule.wmax)), N))
+# What `init` fits to the delay ring of a projection over `N` neurons of float type `T`: its fixed-point scale and, if
+# the weights learn, their bounds.
+_ring_fit(::Union{Nothing, STD}, conn, ::Type, N) = (; scale = fixedpoint_scale(conn.post, conn.weight, N))
+function _ring_fit(rule::AbstractPlasticityRule, conn, ::Type{T}, N) where {T}
+    fitted, scale = _fit_ring(rule, conn.post, clamp.(conn.weight, T(rule.wmin), T(rule.wmax)), N)
+    return (; scale, fitted.wmin, fitted.wmax)
+end
 
-# The fixed-point scale a member needs in a stacked projection, given its `own` and the `coarsest` one of all
-# members. Scales are powers of two, so constant weights that are whole counts at the coarsest scale deliver
-# the same values there as at their own: such members (`Float32` weights, mostly) can share one projection.
-function _block_scale(p::Projection, own, coarsest)
-    own == coarsest && return own
+# The fit a member needs in a stacked projection, given its `own` and the `coarsest` scale of all members. Scales are
+# powers of two, so constant weights that are whole counts at the coarsest scale deliver the same values there as at
+# their own: such members (`Float32` weights, mostly) can share one projection.
+function _block_fit(p::Projection, own, coarsest)
+    own.scale == coarsest && return own
     whole = p.plasticity === nothing && all(w -> isinteger(w * coarsest), Array(p.conn.weight))
-    return whole ? coarsest : own
+    return whole ? (; scale = coarsest) : own
 end
 
 # Shift a synapse's internal wiring into member b's block: targets += `off`, post-dimension grows to `Ntot`.
@@ -234,7 +237,10 @@ cross-member edges), so the scalar engine runs the B members independently. Memb
 of projections. Stimuli see the neuron index within the member, and member `b` draws from the random stream
 `streams[b]`. Per-member ranges are recorded as `memberK` subpops.
 """
-function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(length(nets) - 1))
+_block_diagonal(nets::AbstractVector{<:DewdropNetwork}; kw...) = first(_stack_members(nets; kw...))
+
+# The block network, and where it holds the projections of the members: `place[b, j]` for projection `j` of member `b`.
+function _stack_members(nets; streams = 0:(length(nets) - 1))
     isempty(nets) && error("batch needs at least one member")
     B = length(nets)
     arch = first(nets).arch
@@ -251,19 +257,20 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
     input = reduce(vcat, [_expand_input(net.input, net.n) for net in nets])
     # Stacked projections: members share one projection over their concatenated, offset edges when they agree in
     # everything the projection holds once. That is the synapse and the learning rule (otherwise members
-    # differing in a constant would all run member 1's), and the weight type and fixed-point scale of the delay
-    # ring (otherwise the last bits of a member's input would depend on the others). A non-mergeable synapse (a
+    # differing in a constant would all run member 1's), and the weight type, scale and weight limits of the
+    # delay ring (otherwise a member's input would depend on the others). A non-mergeable synapse (a
     # streaming drive) always gets one projection per member, offset into its block, so every member is driven
     # by its own source rather than member 1's.
     cells = on_architecture(arch, [(; i, b, stream = Int(streams[b])) for b in 1:B for i in 1:Ns[b]])
-    projlist = Projection[]
+    projlist, place = Projection[], zeros(Int, B, nproj)
     Ts = [float_type(net.model) for net in nets]
-    scales = IdDict{Any, Float64}()        # members may share a connectome
+    fits = IdDict{Any, NamedTuple}()       # members may share a connectome
     for j in 1:nproj
         ps = [net.projections[j] for net in nets]
         own = map(ps, Ts, Ns) do p, T, N
-            get!(() -> _delay_scale(p.plasticity, p.conn, T, N), scales, (p.conn, p.plasticity, T))
+            get!(() -> _ring_fit(p.plasticity, p.conn, T, N), fits, (p.conn, p.plasticity, T))
         end
+        coarsest = minimum(fit -> fit.scale, own)
         function stack(bs)
             p = ps[first(bs)]
             edges = reduce(vcat, [_offset_edges(ps[b].conn, offs[b]) for b in bs])
@@ -273,25 +280,29 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
         shared = map(1:B) do b
             p = ps[b]
             _block_mergeable(p.synapse) || return b
-            return (p.synapse, p.plasticity, eltype(p.conn.weight), _block_scale(p, own[b], minimum(own)))
+            return (p.synapse, p.plasticity, eltype(p.conn.weight), _block_fit(p, own[b], coarsest))
         end
         for key in unique(shared)
             bs = findall(isequal(key), shared)
             proj = stack(bs)
-            # under STDP the scale also depends on the largest weight of the projection, which another member may hold
-            same = proj.plasticity === nothing || _delay_scale(proj.plasticity, proj.conn, float_type(model), Ntot) == own[first(bs)]
-            same ? push!(projlist, proj) : append!(projlist, [stack([b]) for b in bs])
+            # under STDP the fit also depends on the largest weight of the projection, which another member may hold
+            same = proj.plasticity === nothing || _ring_fit(proj.plasticity, proj.conn, float_type(model), Ntot) == own[first(bs)]
+            for (members, p) in (same ? [(bs, proj)] : [([b], stack([b])) for b in bs])
+                push!(projlist, p)
+                place[members, j] .= length(projlist)
+            end
         end
     end
     projs = Tuple(projlist)
     subpops = NamedTuple(Symbol("member", b) => (offs[b] + 1):(offs[b] + Ns[b]) for b in 1:B)
     # The members have the same drive, noise and stimuli (`_check_uniform_members`), so member 1's serve all of
     # them, evaluated per neuron at the member's own index and stream.
-    return DewdropNetwork(
+    net = DewdropNetwork(
         model, Ntot; input = input, tspan = first(nets).tspan, arch = arch,
         schedule = first(nets).schedule, projections = projs, subpops = subpops,
         stimuli = _member_stimuli(first(nets), cells)
     )
+    return net, place
 end
 
 # the unified batch result
@@ -540,15 +551,8 @@ end
 
 # Mode B, block-diagonal: stack the B members into one network, one scalar solve.
 function _solve_block(nets, alg; streams, v0 = nothing, v0_seed, record = nothing, kwargs...)
-    stacked = _block_diagonal(_resolve_members(nets, alg); streams = streams)
-    nproj, nstacked = length(nets[1].projections), length(stacked.projections)
-    # projection `i` of a member is that of the stacked network only if the members share every projection
-    nstacked != nproj && record !== nothing && any(_reads_projection, values(record)) && throw(
-        ArgumentError(
-            "cannot record projection `i` of every member: the members do not share their $nproj projections, " *
-                "and the block network has $nstacked. Use mode = :multirun"
-        )
-    )
+    stacked, place = _stack_members(_resolve_members(nets, alg); streams)
+    record === nothing || (record = map(spec -> _stacked_spec(spec, stacked, place), record))
     v0s = _member_v0(v0, nets, streams, v0_seed)
     v = first(v0s) isa AbstractVector ? reduce(vcat, v0s) : v0
     sol = solve(stacked, alg; v0 = v, record = record, kwargs...)
@@ -560,9 +564,25 @@ function _solve_block(nets, alg; streams, v0 = nothing, v0_seed, record = nothin
     )
 end
 
-_reads_projection(spec) = false
-_reads_projection(t::Trace) = t.projection !== nothing
-_reads_projection(a::Aggregate) = _reads_projection(a.inner)
+# A monitor names projection `j` of a member; that of the block network names the one that holds `j` of all it records.
+_stacked_spec(spec, net, place) = spec
+_stacked_spec(a::Aggregate, net, place) = Aggregate(_stacked_spec(a.inner, net, place), a.reducer, a.every, a.bin)
+function _stacked_spec(t::Trace, net, place)
+    j = t.projection
+    j === nothing && return t
+    j in axes(place, 2) ||
+        throw(ArgumentError("a monitor reads `$(t.var)` of projection $j, but a member of the batch has $(size(place, 2))"))
+    of = _resolve_of(CPU(), t.of, net.subpops)
+    reads(name) = of isa Colon || t.of === name || any(in(net.subpops[name]), of)      # by name, a member without neurons too
+    held = unique(place[b, j] for b in axes(place, 1) if reads(Symbol("member", b)))
+    length(held) > 1 && throw(
+        ArgumentError(
+            "cannot record projection $j of these members in one monitor, since they do not share it. Give each member a " *
+                "monitor of its own (`of = :member1`), or use mode = :multirun"
+        )
+    )
+    return Trace(t.var, t.of, get(held, 1, place[1, j]), t.every, t.bin)
+end
 
 """
     solve(b::NetworkBatch, alg; tspan = nothing, mode = :auto, streams = 0:(B - 1), v0 = nothing,
