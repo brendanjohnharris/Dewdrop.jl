@@ -80,6 +80,7 @@ end
 _make_batched_synstate(arch, s::SynapticInput, conn, ::Type{T}, N, B, dt, over) where {T} =       # the ring is never read
     _input_state(s, conn, _make_batched_synstate(arch, s.synapse, conn, T, N, B, dt, over; ringrows = 0))
 _step_limit(s::SynapticInputState, nsteps) = _step_limit(s.stimulus, nsteps)
+_check_rates(s::SynapticInputState, columns, dt) = _check_rates(s.stimulus, columns, dt)
 @inline _syn_acc(s::SynapticInputState) = _syn_acc(s.inner)
 
 # the weight that arrives in the cell of context `x` (`stim_ctx`)

@@ -116,6 +116,9 @@ end
         sol = solve(prob, FixedStep(0.1); backend = Turbo(), record = (i = Trace(:itot),))
         @test vec(sol.record.i.data) == [2.0, 2.0, 2.0]
         @test sol.tspan == (0.0, 0.3)
+        late = DewdropNetwork(prob.model, 1; input = 0.0, tspan = (0.69, 3.19), stimuli = step_input(; amplitude = 2.0, t0 = 1.59))
+        i = solve(late, FixedStep(0.1); backend = Turbo(), record = (i = Trace(:itot),)).record.i.data
+        @test findfirst(>(0), vec(i)) == 10                      # step 10 starts at 1.59, up to rounding
     end
 
     @testset "with-extension error paths" begin

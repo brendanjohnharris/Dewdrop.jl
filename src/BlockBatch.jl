@@ -216,6 +216,7 @@ stim_point(::Type{<:MemberStimulus{S}}) where {S} = stim_point(S)
 @inline stim_conductance(s::MemberStimulus, x) = stim_conductance(s.stimulus, _member_ctx(s.cell, x))
 @inline stim_noise(s::MemberStimulus, x) = stim_noise(s.stimulus, _member_ctx(s.cell, x))
 _step_limit(s::MemberStimulus, nsteps) = _step_limit(s.stimulus, nsteps)
+_check_rates(s::MemberStimulus, columns, dt) = _check_rates(s.stimulus, columns, dt)
 stim_upload(s::MemberStimulus, arch) = MemberStimulus(s.stimulus, on_architecture(arch, s.cell))   # the member has uploaded its own
 
 # drive, noise and stimuli in the order `_assemble_stimuli` gives them, each wrapped for `cell`; and the same for the

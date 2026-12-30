@@ -6,6 +6,8 @@
 # from one source, mirroring the synapse descriptor. The `input=` / `drive=` / `noise=` kwargs are the
 # public sugar, lowering to `ConstantCurrent` / `PoissonDrive` / `WhiteNoise`.
 
+using LinearAlgebra: Adjoint, Transpose
+
 abstract type AbstractStimulus end
 Base.Broadcast.broadcastable(s::AbstractStimulus) = Ref(s)
 
@@ -263,9 +265,18 @@ struct _PerMember{F}
     f::F
 end
 Adapt.@adapt_structure _PerMember
+# A function of the time since `t0` that jumps, such as a `step_input`. The time of a step is rounded and can fall just
+# short of a jump at its start, so the function also takes the time by which it may be short: 1e-3 of a step, or more
+# where rounding can make more.
+struct _Jumps{F, T}
+    f::F
+    t0::T
+end
+Adapt.@adapt_structure _Jumps
+@inline (u::_Jumps)(i, t) = u.f(t - u.t0, zero(t))
 _innermost(f) = f
 _innermost(f::ComposedFunction) = _innermost(f.inner)              # a composition itself accepts any arguments
-_lift_it(f::Union{_Uniform, _PerMember}) = f
+_lift_it(f::Union{_Uniform, _PerMember, _Jumps}) = f
 function _lift_it(f)
     g, t = _innermost(f), oneunit(Float64)
     applicable(g, 1, t) && return f
@@ -278,6 +289,12 @@ function _lift_it(f)
 end
 @inline _call_it(f, x) = f(x.i, x.t)
 @inline _call_it(u::_PerMember, x) = u.f(x.i, x.t, x.b)
+@inline function _call_it(u::_Jumps, x)
+    s, run = x.t - u.t0, x.n * x.dt
+    # in units of `eps / 2`: `dt` and its product, the time and the jump, the start of the run, the period and `s` itself
+    δ = eps(typeof(x.t)) * (run + abs(x.t) + abs(x.t - run) / 2 + abs(s))
+    return u.f(s, clamp(δ, x.dt / 1000, x.dt / 2))
+end
 # On the CPU a function keeps the arrays it holds, which the caller may change between steps; a device needs its own.
 _upload_f(arch, f) = on_architecture(arch, f)
 _upload_f(::CPU, f) = f
@@ -408,8 +425,8 @@ live function `rate(t)` / `rate(i, t)` / `rate(i, t, b)`, with `b` the member of
 counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). A per-neuron vector
 that is zero outside a subpopulation targets the drive to that subpopulation.
 
-`init` refuses a scalar or an array whose largest mean, `rate · dt`, is 700 or more events per step. The rates of a
-function are not checked: from a mean of about 745, each draw is the rounded mean, without fluctuations.
+`init` refuses a scalar or an array whose largest mean in the run, `rate · dt`, is 700 or more events per step. The
+rates of a function are not checked: from a mean of about 745, each draw is the rounded mean, without fluctuations.
 """
 struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     rate::R
@@ -432,10 +449,20 @@ function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
         throw(ArgumentError("InhomogeneousPoisson rate vector length $(length(d.rate)) ≠ N = $N"))
     d.rate isa AbstractMatrix && (size(d.rate, 1) != N || size(d.rate, 2) < nsteps) &&
         throw(ArgumentError("InhomogeneousPoisson rate matrix $(size(d.rate)) must be N × ≥nsteps = $N × $nsteps"))
-    d.rate isa Union{Number, AbstractArray} &&                    # a function's rates are only known as the run goes
+    d.rate isa Union{Number, AbstractVector} &&                   # a function's rates are only known as the run goes
         _check_poisson_mean("InhomogeneousPoisson", maximum(d.rate; init = zero(dt)), dt)
-    return nothing
+    return _check_rates(d, 1:nsteps, dt)
 end
+# The rates of a table count as they are used: `init` checks the columns of the run, and `step!` each one after them.
+_check_rates(s, columns, dt) = nothing
+_check_rates(d::InhomogeneousPoisson{<:AbstractMatrix}, columns, dt) =
+    _check_poisson_mean("InhomogeneousPoisson", maximum(_columns(d.rate, columns); init = zero(dt)), dt)
+# A device reduces a view of an array, but not of a wrapped one: that of a transposed array is a view of the array itself,
+# and any other goes to the host.
+_columns(a, js) = view(a isa DenseArray ? a : on_architecture(CPU(), a), :, js)
+_columns(
+    a::Union{Adjoint{<:Real, <:DenseMatrix}, Transpose{<:Real, <:DenseMatrix}, PermutedDimsArray{<:Any, 2, (2, 1), <:Any, <:DenseMatrix}}, js
+) = view(parent(a), js, :)
 _step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
 
@@ -447,18 +474,19 @@ A linear ramp from `from` (at `t0`) to `to` (at `t1`), flat outside `[t0, t1]`.
 """
 function ramp(; t1, to, t0 = 0, from = 0)
     t0, t1, from, to = _promote_float(t0, t1, from, to)
-    t1 == t0 && return FunctionalCurrent(t -> ifelse(t < t0, from, to))   # zero width: a step, not 0/0
+    t1 == t0 && return step_input(; amplitude = to, t0, base = from)      # zero width: a step, not 0/0
     return FunctionalCurrent(t -> from + (to - from) * clamp((t - t0) / (t1 - t0), zero(t), oneunit(t)))
 end
 
 """
     step_input(; amplitude, t0 = 0, base = 0) -> FunctionalCurrent
 
-A step from `base` to `amplitude` at time `t0`.
+A step from `base` to `amplitude` at time `t0`. The first simulation step with `amplitude` is the one that starts at `t0`,
+or before it by no more than rounding (in `Float32`, about 2e-7 of the time) or 1e-3 of a step.
 """
 function step_input(; amplitude, t0 = 0, base = 0)
     amplitude, t0, base = _promote_float(amplitude, t0, base)
-    return FunctionalCurrent(t -> ifelse(t < t0, base, amplitude))
+    return FunctionalCurrent(_Jumps((s, δ) -> ifelse(s < -δ, base, amplitude), t0))
 end
 
 """
@@ -475,11 +503,18 @@ end
     pulses(; amplitude, period, width, t0 = 0, base = 0) -> FunctionalCurrent
 
 A periodic train of rectangular pulses of height `amplitude` and duration `width`, one per `period`, starting
-at `t0` (value `base` between pulses).
+at `t0` (value `base` between pulses). Edges are placed as in [`step_input`](@ref).
 """
 function pulses(; amplitude, period, width, t0 = 0, base = 0)
     amplitude, period, width, t0, base = _promote_float(amplitude, period, width, t0, base)
-    return FunctionalCurrent(t -> ifelse(t ≥ t0 && mod(t - t0, period) < width, amplitude, base))
+    return FunctionalCurrent(
+        _Jumps(t0) do s, δ
+            p = mod(max(s, zero(s)), period)
+            ε = min(δ, abs(period - width) / 2)                          # leaves a short gap in place
+            on = p < max(width - ε, δ) || p ≥ period - ε                 # a short pulse is not lost at the start of a step
+            ifelse(width > 0 && s ≥ -δ && on, amplitude, base)
+        end
+    )
 end
 export ramp, step_input, sinusoid, pulses
 

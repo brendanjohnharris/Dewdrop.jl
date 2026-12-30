@@ -385,7 +385,7 @@ _check_drive(d::PoissonDrive, dt) = _check_poisson_mean("PoissonDrive", d.rate, 
 _check_drive(d, dt) = throw(ArgumentError("`drive` takes a PoissonDrive; give a $(nameof(typeof(d))) through `stimuli =`"))
 function _check_poisson_mean(name, rate, dt)
     λ = rate * dt
-    λ < 700 || throw(
+    isless(λ, 700) || throw(                                      # refuses `NaN` and `missing` as well
         ArgumentError(
             "$name mean events/step λ = rate*dt = $λ is too large (≥ 700): the Poisson " *
                 "sampler underflows. `rate` is in events per unit time matching `dt` " *
@@ -595,12 +595,15 @@ _covered_tspan(integ) = (integ.t0, integ.n == integ.nsteps ? integ.tend : integ.
 
 # The number of steps for which `x` (a stimulus, synapse state or monitor) holds data or has room.
 _step_limit(x, nsteps) = typemax(Int)
-_check_room(x, integ) = integ.n < _step_limit(x, integ.nsteps) || throw(
-    ArgumentError(
-        "cannot take step $(integ.n + 1): the run was set up for $(integ.nsteps) steps, and an input or monitor of it " *
-            "($(nameof(typeof(x)))) covers only $(_step_limit(x, integ.nsteps)). Give the network a longer `tspan`."
+function _check_room(x, integ)
+    integ.n < _step_limit(x, integ.nsteps) || throw(
+        ArgumentError(
+            "cannot take step $(integ.n + 1): the run was set up for $(integ.nsteps) steps, and an input or monitor of it " *
+                "($(nameof(typeof(x)))) covers only $(_step_limit(x, integ.nsteps)). Give the network a longer `tspan`."
+        )
     )
-)
+    return _check_rates(x, (integ.n + 1):(integ.n + 1), integ.dt)
+end
 @noinline function _check_extra_step(integ)
     _foreach_tuple!(_check_room, integ.stimuli, integ)
     _foreach_tuple!(_check_room, integ.syns, integ)

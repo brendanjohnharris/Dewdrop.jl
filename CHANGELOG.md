@@ -87,6 +87,8 @@ All notable changes to Dewdrop.jl are documented here.
 - A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a
   `step_input` from `t = 0` could miss its first step, and a window that is not a whole number of steps was
   shifted. The `tspan` of a solution is the window that its steps cover.
+- `step_input`, `pulses`, and a `ramp` of zero width switch in the step that starts at the given time. The time of a
+  step is rounded, which could delay a switch by a step: 118 of 420 pulse trains differed from exact arithmetic.
 - `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
   does not cover the step. It read out of bounds or dropped the sample.
 - A monitor refuses `of` indices outside `1:N`, and a Boolean mask, whose entries it read as the indices 0 and 1.
@@ -172,7 +174,7 @@ All notable changes to Dewdrop.jl are documented here.
   stimuli. `Float64` parameters turned a part of the step into `Float64`, which the backends rounded at different
   points. In such a network the last digits of `V` change, and about one Poisson count in 1e7.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
-  rate, whose mean reaches 700 events per step, as it does for `drive =`.
+  rate, whose mean reaches 700 events per step within the run, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
   can hold, at least `2^29` times the larger of `Aplus` and `Aminus`.
 - `Float32` parameters of `AdEx`, `STD`, `STDP`, and the input shapes stay `Float32` beside integers and defaults,

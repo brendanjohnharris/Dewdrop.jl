@@ -123,6 +123,10 @@ sinusoid(amplitude = 0.2, freq = 5, offset = 0.3)
 pulses(amplitude = 0.5, period = 0.1, width = 0.02)
 ```
 
+`step_input`, `pulses`, and a `ramp` of zero width switch in the step that starts at the given time. The time of a step
+is rounded, so a function of your own that switches at `t_on` should compare with a margin (`t > t_on - dt / 2`);
+`t ≥ t_on` can be a step late.
+
 !!! note "Functional vs. tabulated"
     Use a `FunctionalCurrent` for closed-form / analytic signals (no memory, evaluated live). For recorded or
     precomputed data, use a [`TimedArray`](@ref): it reads a device array by step index rather than

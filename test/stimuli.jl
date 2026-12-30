@@ -118,6 +118,28 @@ const SARCH = Dewdrop.CPU()
         @test start(InhomogeneousPoisson(Any[1, 2.0, 3.0f0]; weight = 0.1)).nsteps == 10
     end
 
+    @testset "a rate table may hold anything after the run (last rate = $last)" for last in (7000.0, NaN, missing)
+        table = InhomogeneousPoisson([0.0 200.0 last]; weight = 2.0, seed = 42)              # rates of three steps
+        through = Projection(SynapticInput(DeltaSynapse(), table, 1:1), Dewdrop._empty_csr(SARCH, 1))
+        net(nsteps; kw...) = DewdropNetwork(_slif(), 1; input = 0.0, tspan = (0.0, 0.1 * nsteps), kw...)
+        for input in ((; stimuli = table), (; projection = through)), kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+            for stack in (identity, n -> Dewdrop._block_diagonal([n, n]))
+                haskey(kw, :batch) && stack !== identity && continue
+                integ = init(stack(net(2; input...)), FixedStep(0.1); kw...)
+                step!(integ)
+                @test all(==(0), integ.spike_count)
+                step!(integ)
+                @test all(==(1), integ.spike_count)
+                @test_throws "is too large" step!(integ)       # refused before anything is drawn
+                @test integ.n == 2
+            end
+            @test_throws "is too large" init(net(3; input...), FixedStep(0.1); kw...)
+        end
+        for mode in (:shared, :multirun, :block)
+            @test solve(batch([net(2; stimuli = table), net(2; stimuli = table)]), FixedStep(0.1); mode, progress = false).spike_counts == [[1], [1]]
+        end
+    end
+
     @testset "SpikeSourceArray: replay, deterministic, generic synapse, batched" begin
         N = 4; dt = 0.1; tspan = (0.0, 200.0); nsteps = 2000
         extconn = Dewdrop.SparseCSR(SARCH, [(1, 1, 25.0, 1)]; npre = 1, npost = N)   # 1 source → neuron 1
@@ -394,6 +416,58 @@ end
     end
 end
 
+# A shape that jumps at the start of a step has jumped in that step, however the two times are rounded.
+@testset "an input shape jumps at the step that starts at its time ($T)" for T in (Float64, Float32)
+    quiet = LIF(; τ = T(1), EL = T(0), Vθ = T(1.0e6), Vr = T(0), R = T(1), tref = T(0))
+    function on(stimuli, t0, dt, nsteps; var = :itot, kw...)                          # times are rational numbers
+        prob = DewdropNetwork(quiet, 1; input = T(0), tspan = (T(t0), T(t0 + nsteps * dt)), stimuli)
+        trace = solve(prob, FixedStep(T(dt)); record = (; x = Trace(var)), progress = false, kw...).record.x.data
+        return reshape(trace, :, nsteps)[1, :] .> 0
+    end
+    amplitude, n = T(1), 0:99
+    wrong = Tuple{Symbol, Float64, Float64, Int}[]
+    for t0 in (-1000, -100, -1 // 2, 0, 13 // 50, 69 // 100, 13 // 10, 100),
+            dt in (1 // 100, 1 // 50, 1 // 20, 1 // 10, 1 // 8, 1 // 5, 1 // 4, 1 // 2, 1), k in (1, 2, 3, 7, 9, 10, 33, 50, 77)
+
+        at = T(t0 + k * dt)
+        for (name, shape, expected) in (
+                (:step_input, step_input(; amplitude, t0 = at), n .≥ k),
+                (:ramp, ramp(; to = amplitude, t0 = at, t1 = at), n .≥ k),
+                (:pulses, pulses(; amplitude, t0 = at, period = T(10 * dt), width = T(3 * dt)), (n .≥ k) .& (mod.(n .- k, 10) .< 3)),
+            )
+            on(shape, t0, dt, 100) == expected || push!(wrong, (name, t0, dt, k))
+        end
+    end
+    @test isempty(wrong)
+    pulse(period, width; t0 = 0) = pulses(; amplitude, t0 = T(t0), period = T(period), width = T(width))
+    far = T === Float32 ? 2^20 : 2^49                                                 # where `T` resolves a single step
+    for t0 in (far, -far - 1)
+        for shape in (step_input(; amplitude, t0 = T(t0 + 1 // 4)), ramp(; to = amplitude, t0 = T(t0 + 1 // 4), t1 = T(t0 + 1 // 4)))
+            @test on(shape, t0, 1 // 8, 4) == [false, false, true, true]
+        end
+        @test on(pulse(1 // 4, 1 // 8; t0), t0, 1 // 8, 4) == [true, false, true, false]
+    end
+    late = T === Float32 ? 100_000 : 100_000 * 2^29                                   # `T` tells a quarter of a step from its rounding
+    for shape in (step_input(; amplitude, t0 = T(late + 1 // 32)), ramp(; to = amplitude, t0 = T(late + 1 // 32), t1 = T(late + 1 // 32)))
+        @test on(shape, late, 1 // 8, 4) == [false, true, true, true]
+    end
+    @test on(pulse(1 // 4, 1 // 16; t0 = late + 1 // 32), late, 1 // 8, 4) == falses(4)
+    @test findfirst(on(step_input(; amplitude, t0 = T(100_000 + 1 // 32)), 0, 1 // 8, 800_010)) == 800_002
+    @test on(pulse(2 // 5, 1.0e-5), 128, 1 // 10, 1000) == (mod.(0:999, 4) .== 0)     # shorter than the rounding of the time
+    for width in (1 // 1000, 2.0^-14, 1.0e-6)                                         # pulses far shorter than a step
+        @test on(pulse(1 // 4, width), 0, 1 // 8, 6) == [true, false, true, false, true, false]
+        @test on(pulse(1 // 4, 1 // 4 - T(width)), 0, 1 // 8, 6) == trues(6)
+        @test on(pulse(1 // 4, width; t0 = 1 // 16), 0, 1 // 8, 6) == falses(6)
+    end
+    @test sum(on(pulse(1 // 4, 0.05), 0, 1 // 8, 2^20)) == 2^19                       # over a long run
+    @test !any(on(pulse(1, 0; t0 = 1.59), 69 // 100, 1 // 10, 25)) && sum(on(pulse(1, 1; t0 = 1.59), 69 // 100, 1 // 10, 25)) == 16
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+        @test on(step_input(; amplitude, t0 = T(far + 1 // 4)), far, 1 // 8, 4; var = :V, kw...) == [false, false, true, true]
+        @test findfirst(on(step_input(; amplitude, t0 = T(1.59)), 69 // 100, 1 // 10, 25; var = :V, kw...)) == 10
+        @test findfirst(on(step_input(; amplitude, t0 = T(1.6)), 69 // 100, 1 // 10, 25; var = :V, kw...)) == 11      # not before its time
+    end
+end
+
 @testset "convertfloat keeps the application point of a TimedArray" begin
     for as in (:current, :kick), data in (ones(100), ones(4, 100))
         ta = Dewdrop.convertfloat(Float32, TimedArray(data; as))
@@ -523,6 +597,23 @@ end
         @test_throws "f(i, t, b)" init(net(s), FixedStep(0.1); kw...)
     end
 end
+
+@testset "a rate table may be a view of an array on a device ($(nameof(typeof(rates))))" for rates in (
+        [1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0]', transpose([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0]),
+        PermutedDimsArray([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0], (2, 1)),
+        view([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0; 9.0f9 9.0f9]', :, 1:4),
+        PermutedDimsArray([1.0f0 2.0f0 1.0f0 0.0f0; 1.0f0 1.0f0 0.0f0 700.0f0], (1, 2)),
+        PermutedDimsArray(transpose([1.0f0 2.0f0 1.0f0 0.0f0; 1.0f0 1.0f0 0.0f0 700.0f0]), (2, 1)),
+    )
+    m = LIF(; τ = 1.0f0, EL = 0.0f0, Vθ = 10.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
+    start(rate, arch) = init(DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0, 2.0), arch, stimuli = InhomogeneousPoisson(rate; weight = 0.5f0)), FixedStep(1.0))
+    for integ in (start(rates, StimDevice()), adapt(JLArray, start(rates, SARCH)))
+        foreach(_ -> step!(integ), 1:3)                                # the third column is one step past the run
+        @test Array(integ.state.state.V) == foldl((g, _) -> (step!(g); g), 1:3; init = start(Matrix(rates), SARCH)).state.state.V
+        @test_throws "is too large" step!(integ)
+    end
+end
+
 # A stimulus of one's own may return numbers of any type, and a conductance its two values in any container.
 struct _Given{P, V} <: AbstractStimulus
     value::V
