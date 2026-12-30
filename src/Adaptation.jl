@@ -145,10 +145,10 @@ end
 
 # per-neuron heterogeneity hooks (see Heterogeneous.jl). A scalar model resolves to
 # itself per-neuron (bit-identical, zero-cost), is not heterogeneous, and rests at its leak reversal `EL`,
-# or at its reset voltage if it has no such field.
+# or at its reset voltage if it has no such property.
 @inline _resolve(m::AbstractNeuronModel, i) = m
 @inline _is_hetero(::AbstractNeuronModel) = false
-@inline _resting(m::AbstractNeuronModel) = _resting(m, Val(hasfield(typeof(m), :EL)))
+@inline _resting(m::AbstractNeuronModel) = _resting(m, Val(hasproperty(m, :EL)))
 @inline _resting(m, ::Val{true}) = m.EL
 @inline _resting(m, ::Val{false}) = reset_value(m)
 

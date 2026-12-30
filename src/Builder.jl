@@ -287,7 +287,7 @@ function _combine_models(models::Vector, sizes::Vector{Int}, arch::AbstractArchi
     groups = reduce(vcat, [_model_groups(m, (e - n + 1):e, last(ends)) for (m, e, n) in zip(models, ends, sizes)])
     base = first(groups).base
     all(g -> typeof(g.base) === typeof(base), groups) || return _multi_model(groups, arch)
-    varies(f) = any(g -> haskey(g.params, f) || getfield(g.base, f) != getfield(base, f), groups)
+    varies(f) = any(g -> haskey(g.params, f) || !isequal(getfield(g.base, f), getfield(base, f)), groups)     # tells -0.0 from 0.0
     fields = filter(varies, fieldnames(typeof(base)))           # identical across groups → stays scalar
     isempty(fields) && return base                              # all fields identical → homogeneous
     arrays = map(f -> reduce(vcat, [get(() -> fill(getfield(g.base, f), g.n), g.params, f) for g in groups]), fields)

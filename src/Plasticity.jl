@@ -103,10 +103,11 @@ function _fit_ring(rule, post, w, N)
     eltype(w) <: Base.IEEEFloat || return rule, _FP_DEFAULT_SCALE        # a value ring has no limit
     bound = max(abs(rule.wmin), abs(rule.wmax))
     least = max(abs(rule.Aplus), abs(rule.Aminus), maximum(abs, w; init = zero(eltype(w))) / 2^10)   # keeps the limit above all of `w`
-    scale = fixedpoint_scale(post, w, N; reach = x -> max(x, min(bound, 2.0^20 * max(x, least))))
+    targets = on_architecture(CPU(), post)
+    scale = fixedpoint_scale(targets, w, N; reach = x -> max(x, min(bound, 2.0^20 * max(x, least))))
     indegree = zeros(Int, N)
-    foreach(p -> indegree[p] += 1, Array(post))
-    top = typemax(FPCount) / (2 * scale * maximum(indegree))
+    foreach(p -> indegree[p] += 1, targets)
+    top = typemax(FPCount) / (2 * scale * maximum(indegree; init = 0))
     return _setparams(rule, (; wmin = max(rule.wmin, -top), wmax = min(rule.wmax, top))), scale
 end
 

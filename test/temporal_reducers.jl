@@ -192,3 +192,14 @@ end
     foreach(_ -> step!(integ), 1:50)
     @test_throws "cannot take step 51: the run was set up for 50 steps" step!(integ)
 end
+
+@testset "Fano takes widths in Float32 as the decimals they stand for" begin
+    m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 1.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
+    for dt in (1 // 100, 1 // 20, 1 // 10, 3 // 10), D in (Float32, Float64)
+        widths = [12 // 10, 3 // 2, 5 // 2, 47 // 10, 10 // 1]
+        prob = DewdropNetwork(m, 4; input = 0.0f0, tspan = (0.0f0, Float32(3001 * dt)), drive = PoissonDrive(; rate = Float32(0.35 / dt), weight = 2.0f0, seed = 1))
+        r = solve(prob, FixedStep(Float32(dt)); batch = 1, record = (s = Spikes(), f = Fano(; taus = D.(widths .* dt)))).record
+        ref = [fano_exact(r.s.data[i, 1, :], w) for i in 1:4, _ in 1:1, w in widths]
+        @test maximum(abs, r.f.data ./ ref .- 1) < 8 * eps(Float32)
+    end
+end

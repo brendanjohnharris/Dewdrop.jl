@@ -186,6 +186,10 @@ end
 Adapt.@adapt_structure ConstantCurrent
 stim_point(::Type{<:ConstantCurrent}) = Val(:current)
 @inline stim_current(c::ConstantCurrent, x) = _binputval(c.input, x.i, x.b)
+# A single row or column of `N` values is a per-neuron vector; other matrices hold one column per batch member.
+_per_neuron(x, N) = x
+_per_neuron(x::AbstractMatrix, N) = length(x) == N && 1 in size(x) ? vec(x) : x
+_per_neuron(c::ConstantCurrent, N) = ConstantCurrent(_per_neuron(c.input, N))
 stim_upload(c::ConstantCurrent, arch) = ConstantCurrent(on_architecture(arch, to_current(c.input)))
 function stim_validate(c::ConstantCurrent, N, nsteps, dt)
     c.input isa AbstractArray && size(c.input, 1) != N &&         # `_batched_init` checks the columns of a matrix
@@ -251,6 +255,7 @@ _lift_it(f::Union{_Uniform, _PerMember}) = f
 function _lift_it(f)
     g, t = _innermost(f), oneunit(Float64)
     applicable(g, 1, t) && return f
+    f isa ComposedFunction || !applicable(g, t) || return _Uniform(f)     # the common case, before the slow `methods`
     takes(T...) = !isempty(methods(g, Tuple{T...}))                # at any time: a method may serve Float32 or dual numbers alone
     pair = takes(Int, Real)
     f isa ComposedFunction && pair && return f                     # it was always called as `f(i, t)`

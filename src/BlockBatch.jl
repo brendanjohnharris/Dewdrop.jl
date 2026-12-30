@@ -113,8 +113,9 @@ function _respec(net::DewdropNetwork; kw...)
         schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
         positions = keep(:positions), projlabels = keep(:projlabels), stimuli = keep(:stimuli),
     )
-    # the projections of a network are uploaded already, and a second upload of a `SynapticInput` could change it
-    return DewdropNetwork((f === :projections ? keep(f) : getfield(new, f) for f in fieldnames(DewdropNetwork))...)
+    # the projections and stimuli of a network are uploaded already, and a second upload could change them
+    uploaded(f) = f === :projections || (f === :stimuli && !haskey(over, f))
+    return DewdropNetwork((uploaded(f) ? keep(f) : getfield(new, f) for f in fieldnames(DewdropNetwork))...)
 end
 
 function batch(base; cartesian::Bool = false, kw...)
@@ -500,7 +501,7 @@ end
 # Fused Mode A, per-member params in the (N,B) megakernel: one shared connectome, a `BatchedModel` with
 # per-member override arrays, one fused launch. Best of both (fused throughput + O(edges) memory); needs a
 # uniform model type across members.
-function _solve_fused(nets, alg; kwargs...)
+function _solve_fused(nets, alg; input = nothing, kwargs...)
     B = length(nets)
     base = first(nets)
     M = typeof(base.model)
@@ -515,9 +516,9 @@ function _solve_fused(nets, alg; kwargs...)
     overrides = Pair{Symbol, Any}[]
     for f in fieldnames(M)
         vals = [getfield(net.model, f) for net in nets]
-        all(==(first(vals)), vals) || push!(overrides, f => collect(vals))   # only the fields that vary
+        all(isequal(first(vals)), vals) || push!(overrides, f => collect(vals))   # only the fields that vary
     end
-    inputmat = reduce(hcat, [_expand_input(net.input, net.n) for net in nets])
+    inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
     prob = _respec(base)
     # Hand the overrides to `solve` rather than wrapping the model here: it uploads them to `arch`,
     # which a `BatchedModel` built from host vectors would not survive on a GPU.
@@ -570,8 +571,8 @@ The result of a member does not depend on the mode. Member `b` draws its random 
 the stream `streams[b]`: member 1 equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the
 same draws. The spikes of a [`PoissonSource`](@ref) follow its seed alone. `v0` is a scalar, a `(lo, hi)` interval, a
 vector over the neurons of a member (the same for all) or of all members in a row, or an `(N, B)` matrix. Other
-keywords, such as `record` and `sync_every`, go to the underlying `solve`; `syn_overrides` needs `:shared` or
-`:fused`, and `model_overrides`, and `input` for members that share one, need `:shared`.
+keywords, such as `record` and `sync_every`, go to the underlying `solve`; `syn_overrides`, and `input` for
+members that share one, need `:shared` or `:fused`, and `model_overrides` needs `:shared`.
 """
 function CommonSolve.solve(
         b::NetworkBatch, alg::FixedStep; tspan = nothing, mode::Symbol = :auto,
@@ -586,12 +587,13 @@ function CommonSolve.solve(
     _check_uniform_members(nets)
     foreach(net -> _check_member_input(net, alg, B), nets)
     m = mode === :auto ? _choose_mode(nets) : mode
-    for k in (:input, :model_overrides, :syn_overrides)
-        syn = k === :syn_overrides
-        given = syn ? get(kwargs, k, nothing) !== nothing : haskey(kwargs, k)
-        given && m !== :shared && !(syn && m === :fused) && throw(
+    data = (:input, :model_overrides, :syn_overrides)
+    kwargs = NamedTuple(k => v for (k, v) in kwargs if !(k in data && v === nothing))      # `nothing` is the default
+    for k in filter(in(keys(kwargs)), data)
+        fused = k !== :model_overrides                      # there `:fused` holds the members' own parameters
+        m === :shared || (fused && m === :fused) || throw(
             ArgumentError(
-                "`$k` needs members with one " * (syn ? "connectome (mode = :shared or :fused)" : "model and connectome (mode = :shared)") *
+                "`$k` needs members with one " * (fused ? "connectome (mode = :shared or :fused)" : "model and connectome (mode = :shared)") *
                     ", but this batch runs with mode = :$m; give each member its own values instead"
             )
         )

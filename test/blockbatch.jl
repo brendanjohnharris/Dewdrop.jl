@@ -539,7 +539,9 @@ end
     @test_throws ArgumentError run(batch(net(); input = I); input = 0.5)
     @test run(alike; model_overrides = (; τ)).spike_counts == run(batch(net(); τ)).spike_counts
     @test run(alike; input = repeat(I', 4)).spike_counts == run(batch(net(); input = I)).spike_counts
-    for mode in (:fused, :multirun, :block), kw in ((; input = 0.5), (; model_overrides = (; τ)))
+    @test run(alike; mode = :fused, input = repeat(I', 4)).spike_counts == run(batch(net(); input = I)).spike_counts
+    @test_throws ArgumentError run(batch(net(); input = I, τ); mode = :fused, input = 0.5)      # the members' inputs differ
+    for (mode, kw) in ((:multirun, (; input = 0.5)), (:block, (; input = 0.5)), ((m, (; model_overrides = (; τ))) for m in (:fused, :multirun, :block))...)
         @test_throws ArgumentError run(alike; mode, kw...)
     end
     @test_throws ArgumentError run(batch(DewdropNetwork[]))
@@ -725,4 +727,59 @@ end
         @test_throws ArgumentError solve(batch(nets), FixedStep(0.1); mode, progress = false)
     end
     @test Dewdrop._same(NaN, NaN) && Dewdrop._same([NaN], [NaN]) && !Dewdrop._same(0.0, -0.0)
+end
+
+@testset "a single column of `ConstantCurrent` serves every member" begin
+    current = collect(range(0.3, 0.6; length = 6))
+    net(c) = DewdropNetwork(_lif(), 6; input = 0.0, tspan = (0.0, 50.0), stimuli = ConstantCurrent(c))
+    alone = _solve(net(current)).spike_count
+    @test !allequal(alone)
+    for mode in (:shared, :multirun, :block)
+        @test solve(batch(fill(net(reshape(current, 6, 1)), 2)), FixedStep(0.1); mode, progress = false).spike_counts == [alone, alone]
+    end
+end
+
+@testset "`input` replaces the shared one of members with parameters of their own" begin
+    base = _mk(0.3)
+    input = [0.3; 0.4; 0.5; 0.6; 0.7; 0.8;; 0.8; 0.7; 0.6; 0.5; 0.4; 0.3]
+    own = [_solve(Dewdrop._respec(base; model = Dewdrop._setparams(base.model, (; τ)), input = input[:, b])).spike_count for (b, τ) in enumerate((20.0, 30.0))]
+    @test own[1] != own[2]
+    @test solve(batch(base; τ = [20.0, 30.0]), FixedStep(0.1); mode = :fused, input, progress = false).spike_counts == own
+end
+
+@testset "a keyword that is `nothing` is absent ($mode)" for mode in (:shared, :multirun, :fused, :block)
+    b = batch([_mk(0.3)])
+    result(; kw...) = solve(b, FixedStep(0.1); mode, progress = false, kw...).spike_counts
+    @test result(; input = nothing, model_overrides = nothing, syn_overrides = nothing) == result()
+end
+
+struct _Doubled <: AbstractStimulus     # its upload changes it, which shows a second one
+    amplitude::Float64
+end
+Dewdrop.stim_point(::Type{_Doubled}) = Val(:current)
+Dewdrop.stim_current(s::_Doubled, x) = s.amplitude
+Dewdrop.stim_upload(s::_Doubled, arch) = _Doubled(2 * s.amplitude)
+
+@testset "a rebuilt network keeps its uploaded stimuli" begin
+    net = DewdropNetwork(_lif(), 2; input = 0.0, tspan = (0.0, 50.0), stimuli = _Doubled(0.15))
+    @test only(Dewdrop._respec(net; tspan = (0.0, 20.0)).stimuli) == only(net.stimuli) == _Doubled(0.3)
+    @test all(n -> only(n.stimuli) == _Doubled(0.3), batch(net; τ = [20.0, 30.0]).members)
+end
+
+@neuron _Signed begin
+    @parameters τ = 1.0 R = 1.0 side = 0.0
+    @state V refrac
+    @asymptote R * I
+    @resistance R
+    @timeconstant τ
+    @threshold V ≥ 2 + copysign(1.0, side)
+    @reset 0.0
+    @refractory 0.0
+end
+
+@testset "a block batch keeps the sign of a zero parameter" begin
+    nets = [DewdropNetwork(_Signed(; side), 1; input = 2.0, tspan = (0.0, 5.0)) for side in (0.0, -0.0)]
+    own = [solve(net, FixedStep(1.0)).spike_count for net in nets]
+    @test own[1] != own[2]
+    @test solve(batch(nets), FixedStep(1.0); mode = :block, progress = false).spike_counts == own
 end

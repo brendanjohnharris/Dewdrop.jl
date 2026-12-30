@@ -150,6 +150,16 @@ using GPUArrays
         @test_throws ErrorException cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
         @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
+        @test_throws "`record.v` holds no spikes" susceptibility(ref; name = :v)
+
+        # A probe or an aggregate may hold spikes, and any signal has a spectrum.
+        ro = solve(prob, FixedStep(dt); record = (s = Spikes(), p = Probe(i -> i.spiked; n = 4), a = Aggregate(Spikes(), :sum), v = Trace(:V)))
+        @test mua(ro; name = :p) == mua(ro; name = :a) == mua(ro; name = :s)
+        @test susceptibility(ro; name = :p) == susceptibility(ro; name = :s)
+        @test power_spectrum(ro; name = :p) == power_spectrum(ro; name = :s)
+        @test power_spectrum(ro; name = :v) == power_spectrum(ro.record.v.data; dt = ro.dt)
+        @test_throws "holds no spikes" raster(ro; name = :p)
+        @test_throws "holds no spikes" susceptibility(ro; name = :a)      # one row: the synchrony of the neurons is lost
 
         B = 3                                             # the batched path mirrors the scalar one
         ba = solve(

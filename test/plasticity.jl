@@ -242,3 +242,11 @@ end
     @test STD(; τD = 100.0f0) === STD(; U = 0.2f0, τD = 100.0f0)    # both defaults take the type of the other
     @test STD() isa STD{Float64}
 end
+
+@testset "STDP: a network without neurons runs" begin
+    rule = STDP(; Aplus = 0.01, Aminus = 0.01, τplus = 20.0, τminus = 20.0)
+    none = SparseCSR(Dewdrop.CPU(), Tuple{Int, Int, Float64, Int}[]; npre = 0, npost = 0)
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    net = DewdropNetwork(m, 0; input = 0.0, tspan = (0.0, 1.0), projection = Projection(DeltaSynapse(), none; plasticity = rule))
+    @test isempty(solve(net, FixedStep(1.0)).spike_count)
+end

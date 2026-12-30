@@ -64,3 +64,24 @@ end
     @test fired(lif) == fired(map(Float64, lif))
     @test fired(lif; batch = 2) == [fired(lif) fired(lif)]
 end
+
+@testset "unsigned parameters beside negative ones" begin
+    same(a, b) = typeof(a) == typeof(b) && all(f -> getfield(a, f) === getfield(b, f), fieldnames(typeof(a)))
+    lif(T) = LIF(; τ = T(20), EL = -60, Vθ = -50, Vr = -60, R = T(1), tref = T(2))
+    @test same(lif(UInt), lif(Float64))
+    @test Dewdrop._promote_float(UInt8(200), -70, 0.1f0) === (200.0f0, -70.0f0, 0.1f0)
+    @test Dewdrop._promote_float(1 // 5, 2) === (0.2, 2.0)
+end
+
+# a neuron model that offers its leak reversal as a property alone
+struct _Leaky <: Dewdrop.AbstractNeuronModel
+    rest::Float64
+end
+Base.getproperty(m::_Leaky, s::Symbol) = s === :EL ? getfield(m, :rest) : getfield(m, s)
+Base.propertynames(::_Leaky) = (:rest, :EL)
+Dewdrop.reset_value(::_Leaky) = -70.0
+
+@testset "a neuron starts at its leak reversal, stored or computed" begin
+    @test (@inferred Dewdrop._resting(_Leaky(-60.0))) == -60.0
+    @test (@inferred Dewdrop._resting(LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0))) == -65.0
+end

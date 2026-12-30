@@ -312,12 +312,23 @@ end
         @test follows(net(1.5, pair), exact)
     end
 
+    @testset "a row or a column of N currents is a per-neuron current" begin
+        current = [10.0, 14.0, 18.0]
+        spikes(; input = 0.0, batch = nothing, kw...) = solve(DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 8.0, Vr = 0.0, R = 1.0, tref = 2.0), 3; input, tspan = (0.0, 100.0), kw...), FixedStep(0.1); batch).spike_count
+        ref = spikes(input = current)
+        @test allunique(ref)
+        for c in (current', reshape(current, 1, 3), reshape(current, 3, 1))
+            @test spikes(input = c) == spikes(stimuli = ConstantCurrent(c)) == ref
+            @test spikes(; batch = 2, stimuli = ConstantCurrent(c)) == [ref ref]
+        end
+    end
+
     # unchecked, the `@inbounds` read runs past the end of the vector and returns whatever is there
     @testset "a per-neuron current of the wrong length is refused" begin
         for prob in (net(ones(N - 1), nothing), net(0.0, ConstantCurrent(ones(N - 1)))), batch in (nothing, 2)
             @test_throws ArgumentError solve(prob, FixedStep(dt); batch)
         end
-        for sz in ((N - 1, 2), (N, 1), (N, 3))                # a matrix must be N × B
+        for sz in ((N - 1, 2), (N, 3))                        # a matrix must be N × B
             @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(sz))), FixedStep(dt); batch = 2)
         end
         @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))

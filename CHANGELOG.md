@@ -64,8 +64,9 @@ All notable changes to Dewdrop.jl are documented here.
   times too large. A window that ends with the run counts; it was left out. A `τ` shorter than `dt` is refused.
 - `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
   fifth of the firing rate.
-- `raster` and the spike statistics refuse a `name` that belongs to another kind of record; `mua(sol; name = :V)`
-  returned a sum of voltages.
+- `raster` and the spike statistics refuse a `name` that belongs to a record without spikes; `mua(sol; name = :V)`
+  returned a sum of voltages. `mua` and `susceptibility` still take a `Probe`, `mua` an `Aggregate`, and
+  `power_spectrum` any signal.
 - `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
   unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
@@ -140,7 +141,8 @@ All notable changes to Dewdrop.jl are documented here.
 - The worked example in the neuron macro guide spikes, and its `QuadIF` model is simulated.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
-  `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
+  `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`. A matrix with
+  a single row or column of `N` values counts as a vector.
 - A vector `ConstantCurrent` in `stimuli =` moves to the device with `arch = GPU()`. It stayed on the host, so
   the kernel failed to compile.
 - A `ConstantCurrent` in `stimuli =` takes `Unitful` currents, as `input =` does.

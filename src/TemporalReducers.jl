@@ -235,13 +235,17 @@ Adapt.adapt_structure(to, m::StreamingFano) = StreamingFano(
     adapt(to, m.close_k), m.close_off,
 )
 
+# A time in Float64; `0.1f0` stands for 0.1.
+_decimal(t) = Float64(t)
+_decimal(t::Union{Float16, Float32}) = isfinite(t) ? Float64(rationalize(t)) : Float64(t)
+
 # `nrec` upper-bounds the number of recorded samples (the `update!` step index `s ∈ 1:nrec`). Whether a window
 # closes depends only on `(τ, s)`, not on the neuron or member, so we precompute, per step, exactly which
 # timescales close a window. Each step then folds only its few closing τ's instead of launching a thread per
 # (i,b,τ) that re-derives the identical test and mostly exits. An edge that falls on a step is decided by the
 # last digit, so the windows are laid out in Float64, from `taus` and `dt` as given, whatever the state type `T`.
 function StreamingFano(arch, ::Type{T}, n_out::Integer, B::Integer, taus, dt::Real, nrec::Integer) where {T}
-    step = dt isa Union{Float16, Float32} ? Float64(rationalize(dt)) : Float64(dt)   # `0.1f0` stands for 0.1
+    step = _decimal(dt)
     widths = map(taus) do τ                                  # in steps
         w = Float64(τ) / step
         isapprox(w, round(w); rtol = 2 * eps(Float32)) ? round(w) : w   # `taus` may have been Float32
@@ -307,8 +311,9 @@ function result(m::StreamingFano, nseen::Integer)
     close_k = Array(m.close_k)
     foreach(k -> nbs[k] += 1, @view close_k[1:m.close_off[min(nseen + 1, end)]])
     if nseen + 2 ≤ length(m.close_off)                        # windows that end with the run: no later step folds them
-        cum = Array(m.cum); cum_last = Array(m.cum_last)
-        for k in @view close_k[(m.close_off[nseen + 1] + 1):m.close_off[nseen + 2]]
+        closing = @view close_k[(m.close_off[nseen + 1] + 1):m.close_off[nseen + 2]]
+        cum, cum_last = isempty(closing) ? (nothing, nothing) : (Array(m.cum), Array(m.cum_last))    # large copies
+        for k in closing
             c = cum .- @view cum_last[:, :, k]
             sumc[:, :, k] .+= c; sumc2[:, :, k] .+= c .* c; nbs[k] += 1
         end
@@ -391,7 +396,7 @@ On-device analogue of `TimeseriesTools.fano_factor(spikes, taus)` (fixed grid al
 Result is `(n_out, B, ntau)`. `every > 1` is refused: a stride drops spikes.
 
 Window `j = 0, 1, …` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
-that is a multiple of `dt` gives windows of `τ/dt` steps. A window counts once a later step is recorded.
+that is a multiple of `dt` gives windows of `τ/dt` steps. The last one counts if it is complete.
 """
 struct Fano
     of::Any
@@ -401,7 +406,7 @@ struct Fano
 end
 function Fano(; of = :all, taus, transient::Integer = 0, every::Integer = 1)
     _check_reduction(Int(every), 1, true, "Fano", _NO_STRIDE)
-    return Fano(of, collect(Float64, taus), Int(transient), Int(every))
+    return Fano(of, Float64[_decimal(τ) for τ in taus], Int(transient), Int(every))
 end
 
 export MADev, Welch, SpikeRate, Fano
