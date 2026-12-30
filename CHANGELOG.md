@@ -119,6 +119,9 @@ All notable changes to Dewdrop.jl are documented here.
   `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
   adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
   Members start threads of their own only where the batch leaves some idle.
+- A neuron model keeps its values where its constructor changes the arguments, such as a percentage that is stored as a
+  fraction. Populations of a builder and members of a `batch(…)` (modes `:auto` and `:fused`) that differ in such a
+  model were made anew from their stored fields, which changed them again. `:fused` now refuses such members.
 - A builder accepts several populations with `Heterogeneous` models, and a block batch accepts `Heterogeneous`
   and `MultiModel` members.
 - `batch(net; param = values)` sweeps `input` together with model parameters, and networks with a

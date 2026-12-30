@@ -711,8 +711,11 @@ end
     for mode in (:shared, :multirun, :block)
         UPLOADS[] = 0
         @test solve(batch(nets), FixedStep(0.1); mode, progress = false).mode === mode
-        @test UPLOADS[] ≤ length(nets)                        # the `stimuli` of a member at most; its input through a synapse never again
+        @test UPLOADS[] ≤ (mode === :shared ? 0 : length(nets))             # `stimuli`, wrapped for its member; an input through a synapse never
     end
+    UPLOADS[] = 0
+    batch(nets[1]; τ = [20.0, 30.0]), Dewdrop._respec(nets[1]; tspan = (0.0, 1.0))
+    @test UPLOADS[] == 0
 end
 
 @testset "synapse parameters per member need members with one connectome" begin
@@ -790,9 +793,228 @@ end
     @refractory 0.0
 end
 
-@testset "a block batch keeps the sign of a zero parameter" begin
+@testset "a batch keeps the sign of a zero parameter" begin
     nets = [DewdropNetwork(_Signed(; side), 1; input = 2.0, tspan = (0.0, 5.0)) for side in (0.0, -0.0)]
     own = [solve(net, FixedStep(1.0)).spike_count for net in nets]
     @test own[1] != own[2]
-    @test solve(batch(nets), FixedStep(1.0); mode = :block, progress = false).spike_counts == own
+    for mode in (:auto, :fused, :multirun, :block)
+        @test solve(batch(nets), FixedStep(1.0); mode, progress = false).spike_counts == own
+    end
+end
+
+# Neurons that jump to `target` in every step and fire from `_level` on.
+abstract type _Jumper <: Dewdrop.AbstractNeuronModel end
+Dewdrop.statevars(::Type{<:_Jumper}) = (:V, :refrac)
+Dewdrop.float_type(::_Jumper) = Float64
+Dewdrop.membrane_step(m::_Jumper, V, gtot, itot, dt) = m.target + itot
+Dewdrop.threshold(m::_Jumper, V) = V ≥ _level(m)
+Dewdrop.reset_value(::_Jumper) = 0.0
+Dewdrop.refractory(::_Jumper) = 0.0
+Dewdrop._resting(::_Jumper) = 0.0
+
+# One stores a percentage as a fraction, the other derives a field: neither constructor gives a model back from its fields.
+struct _Percent <: _Jumper
+    target::Float64
+    fraction::Float64
+    _Percent(target, percent) = new(target, percent / 100)
+end
+struct _Derived <: _Jumper
+    target::Float64
+    percent::Float64
+    fraction::Float64
+    _Derived(target, percent) = new(target, percent, percent / 100)
+end
+_level(m::Union{_Percent, _Derived}) = m.fraction
+
+@testset "members keep their models, although the constructor changes its arguments ($M)" for M in (_Percent, _Derived)
+    alg = FixedStep(1.0)
+    net(percent) = DewdropNetwork(M(0.6, percent), 1; input = 0.0, tspan = (0.0, 1.0))
+    nets = [net(50), net(80)]
+    own = [solve(n, alg; progress = false).spike_count for n in nets]
+    @test own == [[1], [0]]
+    for mode in (:auto, :multirun, :block)
+        @test solve(batch(nets), alg; mode, progress = false).spike_counts == own
+    end
+    @test_throws "mode = :multirun" solve(batch(nets), alg; mode = :fused, progress = false)
+    nb = network(; tspan = (0.0, 1.0))
+    foreach(percent -> population!(nb, Symbol(:p, percent), M(0.6, percent), 1), (50, 80))
+    @test solve(build(nb), alg; progress = false).spike_count == [1, 0]
+
+    alike = [net(50), net(50)]                                # nothing to rebuild: one plain model serves them all
+    @test Dewdrop._block_diagonal(alike).model === M(0.6, 50)
+    for mode in (:auto, _MODES...)
+        @test solve(batch(alike), alg; mode, progress = false).spike_counts == [[1], [1]]
+    end
+end
+
+struct _InPlace <: _Jumper
+    target::Float64
+    levels::Vector{Float64}
+    _InPlace(target, percents) = new(target, percents ./= 100)
+end
+struct _InPlaceAdapted{A} <: _Jumper                          # `Adapt` calls the constructor that changes the array
+    target::Float64
+    levels::A
+    _InPlaceAdapted{A}(target, levels) where {A} = new{A}(target, levels)
+    _InPlaceAdapted(target, percents) = new{typeof(percents)}(target, percents ./= 100)
+end
+Adapt.@adapt_structure _InPlaceAdapted
+_level(m::Union{_InPlace, _InPlaceAdapted}) = only(m.levels)
+
+@testset "a batch leaves alone an array that the constructor of a model changes" begin
+    alg = FixedStep(1.0)
+    net(model) = DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0))
+    table(target) = net(_InPlace(target, [80.0]))
+    alone(net) = solve(net, alg; progress = false).spike_count
+    for (nets, modes) in (
+                [table(0.6), table(0.6)] => (:auto, _MODES...), [table(0.6), table(0.9)] => (:auto, :multirun, :block),
+                [table(0.6), net(_Percent(0.6, 80))] => (:auto, :multirun, :block),
+            ), mode in modes
+        own = alone.(nets)
+        @test solve(batch(nets), alg; mode, progress = false).spike_counts == own == alone.(nets)
+        @test nets[1].model.levels == [0.8]
+    end
+    @test_throws "mode = :multirun" solve(batch([table(0.6), table(0.9)]), alg; mode = :fused, progress = false)
+    for mode in (:auto, _MODES...), targets in ((0.6, 0.6), (0.6, 0.9))
+        mode === :shared && !allequal(targets) && continue
+        models = [_InPlaceAdapted(target, [80.0]) for target in targets]
+        nets = net.(models)
+        @test solve(batch(nets), alg; mode, progress = false).spike_counts == [[Int(target > 0.8)] for target in targets] == alone.(nets)
+        @test all(n.model === m && m.levels == [0.8] for (n, m) in zip(nets, models))
+    end
+    nb = network(; tspan = (0.0, 1.0))
+    foreach(target -> population!(nb, Symbol(:p, target), _InPlaceAdapted(target, [80.0]), 1), (0.6, 0.9))
+    population!(nb, :other, _Percent(0.9, 80), 1)
+    @test solve(build(nb), alg; progress = false).spike_count == [0, 1, 1]
+end
+
+struct BatchDevice <: Dewdrop.AbstractArchitecture end
+Dewdrop.array_type(::BatchDevice) = JLArray
+struct _Checked{A} <: _Jumper                                 # reads its array, which a device forbids
+    target::Float64
+    levels::A
+    function _Checked{A}(target, levels) where {A}
+        levels[1] > 0 || throw(ArgumentError("a level must be positive"))
+        return new{A}(target, levels)
+    end
+    _Checked(target, levels) = new{typeof(levels)}(target, levels)
+end
+Adapt.@adapt_structure _Checked
+_level(m::_Checked) = @inbounds m.levels[1]
+
+@testset "`:fused` takes a model that reads its array when it is made ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
+    levels = Dewdrop.on_architecture(arch, [0.8])
+    nets = [DewdropNetwork(_Checked(target, levels), 1; input = 0.0, tspan = (0.0, 1.0), arch) for target in (0.6, 0.9)]
+    for mode in (:auto, :fused)
+        bs = solve(batch(nets), FixedStep(1.0); mode, progress = false)
+        @test bs.mode === :fused && Array.(bs.spike_counts) == [[0], [1]]
+    end
+    tables = [DewdropNetwork(_Checked(0.6, Dewdrop.on_architecture(arch, [level])), n; input = 0.0, tspan = (0.0, 1.0), arch) for (level, n) in ((0.8, 1), (0.4, 2))]
+    for mode in (:auto, :block, :multirun)                    # each member with a table of its own
+        @test Array.(solve(batch(tables), FixedStep(1.0); mode, progress = false).spike_counts) == [[0], [1, 1]]
+    end
+end
+
+struct _Ranged <: _Jumper                                     # takes other arguments than its fields
+    target::Float64
+    levels::StepRange{Int, Int}
+    _Ranged(levels) = new(0.0, levels)
+end
+_level(m::_Ranged) = first(m.levels)
+
+@testset "`:fused` needs no constructor for models of equal content" begin
+    conn = SparseCSR(Dewdrop.CPU(), [(1, 1, 2.0, 1)]; npre = 1, npost = 1)
+    net(levels, τ) = DewdropNetwork(_Ranged(levels), 1; input = 2.0, tspan = (0.0, 3.0), projection = Projection(CurrentSynapse(; τ), conn))
+    record = (i = Trace(:Isyn; projection = 1),)
+    run(x; kw...) = solve(x, FixedStep(1.0); record, progress = false, kw...)
+    τ, ranges = [1.0, 2.0], (1:1:1, 1:2:1)                    # equal, but not identical
+    bs = run(batch([net(levels, 1.0) for levels in ranges]); syn_overrides = Dict(1 => (; τ)))
+    @test bs.mode === :fused
+    @test [_member(bs, b, :i) for b in 1:2] == [run(net(ranges[b], τ[b])).record.i.data for b in 1:2]
+end
+
+struct _Either <: _Jumper                                     # a field of two number types
+    target::Float64
+    cut::Union{Float32, Float64}
+    fraction::Float64
+    _Either(target, cut, percent) = new(target, cut, percent / 100)
+end
+_level(m::_Either) = m.cut + m.fraction
+
+@testset "a group keeps the number type of its per-neuron values" begin
+    alg = FixedStep(1.0)
+    fine = Heterogeneous(_Either(1.5, 1.0f0, 50.0); cut = [1.00000001], fraction = [50.0])     # just above `target`
+    plain = _Either(1.5, 1.0f0, 0.0)
+    nets = [DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0)) for model in (fine, plain)]
+    own = [solve(net, alg; progress = false).spike_count for net in nets]
+    @test own == [[0], [1]]
+    for mode in (:auto, :block, :multirun)
+        @test solve(batch(nets), alg; mode, progress = false).spike_counts == own
+    end
+    nb = network(; tspan = (0.0, 1.0))
+    population!(nb, :fine, fine, 1)
+    population!(nb, :plain, plain, 1)
+    @test solve(build(nb), alg; progress = false).spike_count == [0, 1]
+end
+
+struct _Kinetics
+    τ::Union{Float32, Float64, Vector{Float32}, Vector{Float64}}
+end
+struct _Decaying <: _Jumper
+    target::Float64
+    kinetics::_Kinetics
+end
+_level(m::_Decaying) = exp(-inv(only(m.kinetics.τ)))          # 0.81873077 for 5.0f0, and 0.81873075 for 5.0
+
+@testset "equal numbers of two types are two values" begin
+    alg = FixedStep(1.0)
+    for τs in ((5.0f0, 5.0), ([5.0f0], [5.0]))
+        nets = [DewdropNetwork(_Decaying(0.81873076, _Kinetics(τ)), 1; input = 0.0, tspan = (0.0, 1.0)) for τ in τs]
+        for mode in (:auto, :fused, :multirun, :block)
+            @test solve(batch(nets), alg; mode, progress = false).spike_counts == [[0], [1]]
+        end
+        @test_throws "same `model`" solve(batch(nets), alg; mode = :shared, progress = false)
+    end
+
+    lif(τ) = LIF(; map(BigFloat, (; τ, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = 0))...)
+    nets = [DewdropNetwork(lif(τ), 1; input = big(2.0), tspan = (0, 3)) for τ in (1, 5)]
+    for mode in (:auto, :fused)
+        bs = solve(batch(nets), FixedStep(big(1.0)); mode, progress = false)
+        @test bs.mode === :fused && bs.spike_counts == [[3], [0]]
+    end
+end
+
+@testset "the arrays of a model move to the network ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
+    lif = LIF(; τ = 20.0, EL = 0.0, Vθ = 10.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    for home in (Dewdrop.CPU(), BatchDevice())
+        h = Heterogeneous(lif; Vθ = Dewdrop.on_architecture(home, [10.0, 50.0]))
+        nb = network(; tspan = (0.0, 100.0), arch)
+        population!(nb, :E, h, 2; input = 20.0)
+        for net in (DewdropNetwork(h, 2; input = 20.0, tspan = (0.0, 100.0), arch), build(nb))
+            @test net.model.params.Vθ isa Dewdrop.array_type(arch)
+            @test Array(solve(net, FixedStep(0.1); progress = false).spike_count .> 0) == [true, false]
+        end
+        mixed = DewdropNetwork(MultiModel([h, LIF(20.0, 0.0, 10.0, 0.0, 1.0, 0.0)], [2, 0]), 2; input = 20.0, tspan = (0.0, 100.0), arch)
+        @test mixed.model.models[1].params.Vθ isa Dewdrop.array_type(arch)
+        @test Array(solve(mixed, FixedStep(0.1); progress = false).spike_count .> 0) == [true, false]
+    end
+end
+
+struct _Loose <: _Jumper                                      # a field of two number types, which no device array can hold
+    target::Float64
+    cut::Union{Float32, Float64}
+end
+_level(m::_Loose) = m.cut
+
+@testset "a group keeps an array of one number type ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
+    alg = FixedStep(1.0)
+    cuts(T, x) = Dewdrop.on_architecture(arch, T[x])
+    models = (Heterogeneous(_Loose(1.0, 1.0f0); cut = cuts(Float32, 0.5)), Heterogeneous(_Loose(1.0, 1.0f0); cut = cuts(Float64, 1.00000001)), _Percent(0.6, 50))
+    nets = [DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0), arch) for model in models]
+    for mode in (:auto, :block, :multirun)
+        @test Array.(solve(batch(nets), alg; mode, progress = false).spike_counts) == [[1], [0], [1]]
+    end
+    nb = network(; tspan = (0.0, 1.0), arch)
+    foreach((name, model) -> population!(nb, name, model, 1), (:single, :double, :other), models)
+    @test Array(solve(build(nb), alg; progress = false).spike_count) == [1, 0, 1]
 end

@@ -103,15 +103,14 @@ _apply_sweep(base, nt::NamedTuple) = throw(
     )
 )
 # Rebuild a network with named fields replaced, carrying every other field through. The one place that
-# knows `DewdropNetwork`'s field list, so a new field cannot be silently dropped by a mode's rebuild
-# every mode's rebuild.
+# knows `DewdropNetwork`'s field list, so a new field cannot be silently dropped by a mode's rebuild.
 function _respec(net::DewdropNetwork; kw...)
     over = NamedTuple(kw)
     keep(f) = haskey(over, f) ? over[f] : getfield(net, f)
     new = DewdropNetwork(
         keep(:model), net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
         schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
-        positions = keep(:positions), projlabels = keep(:projlabels), stimuli = keep(:stimuli),
+        positions = keep(:positions), projlabels = keep(:projlabels), stimuli = get(over, :stimuli, nothing),
     )
     # the projections and stimuli of a network are uploaded already, and a second upload could change them
     uploaded(f) = f === :projections || (f === :stimuli && !haskey(over, f))
@@ -331,11 +330,13 @@ _materialize_member(m, alg, tspan) = throw(
 
 # Equality by content. Members built one by one hold equal data in distinct arrays, and on a device even the
 # same host array is uploaded once per member. `isequal`: 0.0 and -0.0 can give different results, a NaN and itself cannot.
+# So can 5.0 and 5.0f0, in an array too.
 _same(a::AbstractArray, b::AbstractArray) =
-    a === b || (size(a) == size(b) && isequal(on_architecture(CPU(), a), on_architecture(CPU(), b)))
+    a === b || (eltype(a) === eltype(b) && size(a) == size(b) && isequal(on_architecture(CPU(), a), on_architecture(CPU(), b)))
 function _same(a, b)
     a === b && return true
-    (typeof(a) === typeof(b) && fieldcount(typeof(a)) > 0) || return isequal(a, b)
+    typeof(a) === typeof(b) || return !(a isa Number) && isequal(a, b)
+    (fieldcount(typeof(a)) == 0 || a isa Union{BigInt, BigFloat}) && return isequal(a, b)          # a big number holds a pointer
     return all(i -> _same(getfield(a, i), getfield(b, i)), 1:fieldcount(typeof(a)))
 end
 
@@ -410,9 +411,17 @@ function _choose_mode(nets)
     all(n -> n.subpops == nets[1].subpops && !(n.model isa MultiModel), nets) || return :multirun
     all(n -> n.model === nets[1].model, nets) && return :shared   # same model too → fused Mode-0 ensemble
     # shared connectome, per-member model: prefer fused Mode A (one launch, O(edges)) if the model type is
-    # uniform; else the shared-connectome multi-run.
+    # uniform and can be rebuilt with the members' values; else the shared-connectome multi-run.
     M = typeof(nets[1].model)
-    return (all(n -> typeof(n.model) === M, nets) && _fusable_model(M)) ? :fused : :multirun
+    fuses = _fusable_model(M) && all(n -> typeof(n.model) === M, nets) &&
+        (isempty(_swept_fields(nets)) || all(n -> _rebuilds(n.model), nets))
+    return fuses ? :fused : :multirun
+end
+
+# The fields in which the models of the members differ, all of one type.
+function _swept_fields(nets)
+    model = nets[1].model
+    return filter(f -> !all(n -> _same(getfield(n.model, f), getfield(model, f)), nets), fieldnames(typeof(model)))
 end
 
 # `:fused` diffs the model's own fields, while `_resolve_member` (src/Batch.jl) matches those override keys
@@ -516,16 +525,15 @@ function _solve_fused(nets, alg; input = nothing, kwargs...)
             "underlying $(nameof(_leaf_model(M))) fields, so the wrapper's own fields would be silently " *
             "ignored and every member would run member 1's parameters. Use mode = :multirun."
     )
-    overrides = Pair{Symbol, Any}[]
-    for f in fieldnames(M)
-        vals = [getfield(net.model, f) for net in nets]
-        all(isequal(first(vals)), vals) || push!(overrides, f => collect(vals))   # only the fields that vary
-    end
+    fields = _swept_fields(nets)
+    model_overrides = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
+    isempty(fields) || all(net -> _rebuilds(net.model), nets) ||
+        error(":fused rebuilds the model of each member from its fields, but the constructor of $M changes them. Use mode = :multirun.")
     inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
     prob = _respec(base)
     # Hand the overrides to `solve` rather than wrapping the model here: it uploads them to `arch`,
     # which a `BatchedModel` built from host vectors would not survive on a GPU.
-    bsol = solve(prob, alg; batch = B, input = inputmat, model_overrides = NamedTuple(overrides), kwargs...)
+    bsol = solve(prob, alg; batch = B, input = inputmat, model_overrides, kwargs...)
     return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, :fused, bsol)
 end
 

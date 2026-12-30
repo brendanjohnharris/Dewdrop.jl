@@ -44,6 +44,7 @@ function MultiModel(models::AbstractVector, sizes::AbstractVector)
 end
 export MultiModel
 Adapt.@adapt_structure MultiModel                              # moves each group model (isbits) + the ranges
+_upload_model(arch::CPU, mm::MultiModel) = MultiModel(map(m -> _upload_model(arch, m), mm.models), mm.ranges)
 Base.Broadcast.broadcastable(m::MultiModel) = Ref(m)
 
 # union of the groups' statevars, first-seen order (so :V, :refrac lead). Not in the inner loop:

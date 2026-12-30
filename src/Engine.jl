@@ -150,7 +150,7 @@ function DewdropNetwork(
     )
     T = float_type(model)
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
-    model = on_architecture(arch, model)               # and so do the arrays of a Heterogeneous model or group
+    model = _upload_model(arch, model)                 # and so do the arrays of a Heterogeneous model or group
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
