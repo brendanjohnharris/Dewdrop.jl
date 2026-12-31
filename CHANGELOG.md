@@ -344,6 +344,15 @@ that had been configured. Each now has a regression test.
   per-unit source, but validated only that the inner `every`/`bin` were unset, and `Probe` carries those
   fields too: `Aggregate(Probe(f; n), :mean)` constructed and then died mid-solve on `inner.of`, a field
   `Probe` does not have. This is the condition `_check_accum_record` already documents itself as relying on.
+- `power_spectrum` of a solution, and the `bin` of `mua` and `susceptibility`, use the sampling interval of the
+  record. With `every = 10`, a rhythm of 10 Hz appeared at 100 Hz, and bins of 10 ms held 100 ms. A `bin` shorter than
+  the interval is refused.
+- A parameter sweep, with `batch(net; …)` or `model_overrides`, refuses a model whose constructor changes its arguments
+  (a percentage stored as a fraction, for example). Each sweep applied the constructor again, so members ran with other
+  parameters than their own.
+- `freeze` copies the arrays given to the builder. A change to an input array after `freeze` changed the frozen network.
+- A network refuses a `Schedule` without the phase `:record`. The run left every spike count at zero and the monitors
+  empty.
 
 ### Changed
 

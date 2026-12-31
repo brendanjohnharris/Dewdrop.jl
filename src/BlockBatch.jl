@@ -62,7 +62,19 @@ function _setparams(x, nt::NamedTuple)
         f = fieldname(T, i)
         haskey(nt, f) ? convert(fieldtype(T, i), nt[f]) : getfield(x, i)
     end
+    _check_keeps(T, vals)
     return T(vals...)
+end
+# The fields of a model reach its constructor again, which may convert or derive them. It gets copies, since it may
+# also change an array.
+function _check_keeps(T, vals, advice = "make each member with a generator, `batch(f, base; n)`")
+    new = T(deepcopy(vals)...)
+    all(i -> _same(getfield(new, i), vals[i]), eachindex(vals)) || throw(
+        ArgumentError(
+            "a sweep makes each $(nameof(T)) from the fields of another, but its constructor changes them; $advice"
+        )
+    )
+    return nothing
 end
 # The fields of the wrapper itself (`params`, `models`, …) are replaced whole.
 function _setparams(m::Union{Heterogeneous, MultiModel}, nt::NamedTuple)

@@ -21,3 +21,13 @@ using Test
     @test Dewdrop.Schedule(:a, :b) != Dewdrop.Schedule(:b, :a)
     @test Dewdrop.Schedule(:a, :b) == Dewdrop.Schedule(:a, :b)
 end
+
+@testset "a network refuses a schedule that records nothing" begin
+    lif = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
+    net(phases...) = DewdropNetwork(lif, 1; input = 20.0, tspan = (0.0, 100.0), schedule = Schedule(phases...))
+    count(net) = only(solve(net, FixedStep(0.1); progress = false).spike_count)
+    default = Dewdrop.phases(Dewdrop.default_schedule())
+    @test count(net(default...)) > 0
+    @test count(net(:integrate, :threshold, :reset, :record)) == count(net(default...))    # nothing to deliver
+    @test_throws "`:record`" net(:deliver, :integrate, :threshold, :reset, :propagate)
+end

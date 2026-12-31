@@ -148,6 +148,9 @@ function DewdropNetwork(
         projection = nothing, projections = nothing, drive = nothing, noise = nothing,
         subpops = nothing, positions = nothing, projlabels = nothing, stimuli = nothing
     )
+    :record in phases(schedule) || throw(
+        ArgumentError("the schedule $(phases(schedule)) has no phase `:record`, which counts the spikes and fills the monitors; add it")
+    )
     T = float_type(model)
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
     model = _upload_model(arch, model)                 # and so do the arrays of a Heterogeneous model or group

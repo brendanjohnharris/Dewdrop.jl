@@ -11,7 +11,7 @@
 An ordered, inspectable sequence of within-step phase names (`Symbol`s), carried in the
 type so the engine can unroll them at compile time. The engine executes the phases in
 order each fixed-`dt` step. Two schedules are equal iff their phase sequences are equal
-(order matters).
+(order matters). A network needs the phase `:record`, which counts the spikes and fills the monitors.
 """
 struct Schedule{P} end
 Schedule(phases::Tuple{Vararg{Symbol}}) = Schedule{phases}()

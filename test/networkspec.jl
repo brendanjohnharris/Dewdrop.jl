@@ -174,3 +174,24 @@ end
     end
     @test build(wired()).projections[1].conn.weight === conn.weight   # without a hook there is nothing to copy
 end
+
+@testset "a frozen network keeps the arrays it was given" begin
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    input, Vθ, drive = [25.0, 30.0], [-50.0, -52.0], [0.0, 5.0]
+    conn = SparseCSR(CPU(), [(1, 2, 1.0, 1)]; npre = 2, npost = 2)
+    nb = network(; tspan = (0.0, 100.0))
+    population!(nb, :E, Heterogeneous(lif; Vθ), 2; input)
+    project!(nb, :E => :E, CurrentSynapse(; τ = 5.0); connectivity = conn)
+    stimulate!(nb, ConstantCurrent(drive))
+    spec = freeze(nb)
+    count() = solve(spec, FixedStep(0.1); progress = false).spike_count
+    before = count()
+    @test all(>(0), before)
+    for a in (input, Vθ, drive, conn.weight)                   # each of them changes the spikes of `nb`
+        kept = copy(a)
+        a .= a === Vθ ? 0.0 : 100.0
+        @test count() == before
+        @test solve(build(nb), FixedStep(0.1); progress = false).spike_count != before
+        a .= kept
+    end
+end

@@ -168,3 +168,23 @@ end
     @test eltype(Dewdrop.coarsegrain(S .> 30, 4)) === Int
     @test size(Dewdrop.coarsegrain(S, 5)) == (5, 2)        # the trailing remainder is discarded
 end
+
+@testset "statistics take the sampling interval from the record" begin
+    lif = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e3, Vr = -65.0, R = 1.0, tref = 2.0)
+    wave = FunctionalCurrent(t -> 5sinpi(2 * 0.01 * t))        # 10 Hz, with time in ms
+    net = DewdropNetwork(lif, 2; input = 0.0, tspan = (0.0, 2000.0), stimuli = wave)
+    spikes(every) = Probe(g -> fill(g.n % 20 == 0, 2); n = 2, every)       # both neurons, every 2 ms
+    record = (; v = Trace(:V), v10 = Trace(:V; every = 10), a10 = Aggregate(Trace(:V), :mean; every = 10), p = spikes(1), p10 = spikes(10))
+    sol = solve(net, FixedStep(0.1); record, progress = false)
+    for name in (:v, :v10, :a10)
+        psd, freqs = power_spectrum(sol; name)
+        half = 2:(length(psd) ÷ 2)
+        @test freqs[half[argmax(psd[half])]] ≈ 0.01
+    end
+    for name in (:p, :p10)
+        bins = mua(sol; name, bin = 100.0)
+        @test length(bins) == 20
+        @test susceptibility(sol; name, bin = 100.0) == 0      # both neurons are active in every bin
+    end
+    @test_throws "shorter than the time between" mua(sol; name = :p10, bin = 0.1)
+end

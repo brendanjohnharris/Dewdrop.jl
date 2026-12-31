@@ -132,7 +132,8 @@ firing_rate(bs, 2)    # member 2's rates
 ```
 
 A sweep over a built network sets `input` or a parameter of its neuron model, for every neuron. To
-vary one population of several, or a frozen builder, use a generator.
+vary one population of several, a frozen builder, or a model whose constructor changes its arguments, use
+a generator.
 
 `solve(::NetworkBatch, …; mode = :auto)` routes by what varies (force a mode with `mode = …`):
 

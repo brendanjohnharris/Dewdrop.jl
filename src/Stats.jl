@@ -29,15 +29,24 @@ end
 # extract a Neuron×Time spike raster (Bool) from the solution's Spikes monitor, restricted to subpop
 # `of`. Requires a full `Spikes()` recording (idx = Colon) when slicing a named subpop. A probe asked for by
 # `name` may hold spikes too, and an aggregate their sum.
-function _spike_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
+_spike_raster(sol::DewdropSolution; kw...) = first(_sampled_raster(sol; kw...))
+# The raster, and the time between its columns, which `every` makes longer than a step.
+function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
     res = _find_spikes(sol.record, name, kinds)
     res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
     _require_unbinned(res, "this statistic")
     data = res.data                                   # (neuron × time), over the recorded set res.idx
-    of === :all && return data
+    interval = res.every * sol.dt
+    of === :all && return data, interval
     r = _subrange(sol.subpops, of)
     res.idx isa Colon || error("subpop slicing (`of = :$of`) needs a full `Spikes()` recording (idx = :all)")
-    return @view data[r, :]
+    return view(data, r, :), interval
+end
+# `bin` is in units of time. A bin holds at least one sample, so a finer one than the record allows is refused.
+function _bin_samples(S, interval, bin)
+    k = round(Int, bin / interval)
+    k ≥ 1 || throw(ArgumentError("`bin = $bin` is shorter than the time between recorded samples ($interval)"))
+    return coarsegrain(S, k; dims = 2)
 end
 
 """
@@ -98,8 +107,8 @@ function susceptibility(S::AbstractMatrix)
     return _popvar(ρ)
 end
 function susceptibility(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    S = _spike_raster(sol; of = of, name = name)
-    bin === nothing || (S = coarsegrain(S, round(Int, bin / sol.dt); dims = 2))
+    S, interval = _sampled_raster(sol; of = of, name = name)
+    bin === nothing || (S = _bin_samples(S, interval, bin))
     return susceptibility(S)
 end
 export susceptibility
@@ -113,8 +122,8 @@ raster). `bin` (in time units) coarse-grains time first.
 """
 mua(S::AbstractMatrix) = vec(sum(S; dims = 1))
 function mua(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    S = _spike_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate))
-    bin === nothing || (S = coarsegrain(S, round(Int, bin / sol.dt); dims = 2))
+    S, interval = _sampled_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate))
+    bin === nothing || (S = _bin_samples(S, interval, bin))
     return mua(S)
 end
 export mua
@@ -211,7 +220,8 @@ export cv_isi
 
 Bartlett-averaged power spectral density of a Neuron×Time raster: split time into `n_segments`
 segments, form the periodogram `|FFT|²/seg` of each, average over segments and neurons. Returns the
-PSD and the `fftfreq` frequency axis (from the segment length and `dt`).
+PSD and the `fftfreq` frequency axis (from the segment length and `dt`). The `sol` form takes `dt` from the record,
+so a stride (`every`) lowers the highest frequency but moves no peak.
 
 `dt` sets the frequency axis only; the periodogram is not scaled by it, so the values are per-bin
 power rather than a density per unit frequency. This follows the reference `stats.py` (see
@@ -232,8 +242,8 @@ function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt::Real = 1
     return psd, _fftfreq(seg, dt)
 end
 function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
-    S = _spike_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate, :trace))
-    return power_spectrum(S; n_segments = n_segments, dt = sol.dt)
+    S, interval = _sampled_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate, :trace))
+    return power_spectrum(S; n_segments = n_segments, dt = interval)
 end
 export power_spectrum
 
