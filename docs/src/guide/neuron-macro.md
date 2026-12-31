@@ -131,6 +131,9 @@ Two further methods are optional. `Dewdrop._resting(m)` returns the voltage at w
 the field `EL`, or `reset_value(m)` for a model without one, such as `QuadIF` (`v0 = …` in [`solve`](@ref)
 overrides both). `Dewdrop._tau(m)` returns the membrane time constant, which [`WhiteNoise`](@ref) requires.
 
+If the constructor derives a field or rescales an argument, define [`Dewdrop.rebuild`](@ref)
+to support per-neuron values and parameter sweeps. See [changing fields of a custom model](models.md#Changing-fields-of-a-custom-model).
+
 Models that carry an auxiliary state variable (a spike-triggered adaptation current or conductance,
 like the built-in [`AdaptLIF`](@ref), [`AdEx`](@ref) and [`FNSNeuron`](@ref)) add a third state column
 and hook into an internal aux-state seam (the `w`-first split) rather than `membrane_step` alone. That

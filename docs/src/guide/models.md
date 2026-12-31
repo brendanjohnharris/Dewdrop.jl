@@ -7,10 +7,9 @@ end
 
 # Neuron and synapse models
 
-A model in Dewdrop is a small isbits parameter struct plus pure, scalar, allocation-free functions
-for its dynamics, threshold and reset: "model as code". The same struct runs unchanged on the CPU
-or GPU and across every [backend](backends.md); only the parameters live in it, so a model is
-trivially copyable, `Adapt`-movable, and reproducible. This page tours the built-in zoo.
+A neuron model is a struct of parameters with pure, scalar functions for its dynamics, threshold and
+reset. It can hold arrays. On a GPU the model passed to the kernel must be an `isbits` value after
+its arrays have become device views. The same equations run on the CPU and GPU.
 
 Each model declares its per-unit state variables (the struct-of-arrays column names). Subthreshold
 dynamics use the **exact linear propagator** (Rotter-Diesmann) for the linear part, kept distinct
@@ -131,6 +130,51 @@ het  = Heterogeneous(base; Vθ = per_neuron(i -> -50.0 + 2.0 * sin(i), N))
 `Heterogeneous` model requires the canonical schedule and runs via the fused megakernel (so
 [`Auto`](@ref) selects [`Fused`](@ref)).
 
+### Changing fields of a custom model
+
+A field override is a value in the units **stored in the field**. If the constructor takes a
+percentage and stores a fraction, set `gain = 0.8` for 80%. To apply overrides to such a model,
+define [`Dewdrop.rebuild`](@ref). This method also serves parameter sweeps and `model_overrides`.
+
+```julia
+struct Scaled{T} <: Dewdrop.AbstractNeuronModel
+    τ::T
+    gain::T
+    Scaled(τ::T, percent) where {T} = new{T}(τ, percent / 100)
+end
+
+Dewdrop.rebuild(m::Scaled, fields) = Dewdrop.rebuild(typeof(m), fields)
+
+m = Scaled(10.0, 80)
+h = Heterogeneous(m; τ = [5.0, 10.0])      # both neurons keep gain = 0.8
+```
+
+`fields` is a named tuple of **all** fields in declaration order. Dewdrop has replaced the
+requested values and converted them to their field types. Return the same model type. The
+type form, `Dewdrop.rebuild(typeof(m), fields)`, stores the fields directly. For a field that
+depends on another, calculate it again. For example, a model with a cached decay for a step
+of 0.1 ms can use its own constructor.
+
+```julia
+struct Cached{T} <: Dewdrop.AbstractNeuronModel
+    τ::T
+    decay::T
+    Cached(τ::T) where {T} = new{T}(τ, exp(-T(0.1) / τ))
+end
+
+Dewdrop.rebuild(::Cached, fields) = Cached(fields.τ)
+```
+
+The examples show the parameter methods. Add the [neuron methods](neuron-macro.md) to run
+the models. The update method runs for each neuron, including on a GPU. Keep it pure,
+allocation-free, and valid for every array and number type the model uses.
+
+Without an update method, Dewdrop checks that the concrete type's positional constructor
+returns the same model from its own fields. It checks proposed values too, before the run.
+A constructor that changes a field or takes different arguments needs a method. The same
+rule applies to physical parameters in `syn_overrides` and to a learning rule when the
+delay ring requires narrower weight bounds.
+
 ### Mixed model types
 
 [`MultiModel`](@ref) holds an ordered set of `(model, size)` groups over one flat concatenated SoA, so
@@ -210,6 +254,11 @@ of 20 ms, the peak response to a weak input is 0.02% too small with `dt = 0.1` m
 [`convertfloat`](@ref) rebuilds any model, builder, or whole network with every floating-point leaf
 converted to a target float type, recursing through structs, tuples, named tuples and arrays.
 Integers, symbols and functions (distance kernels, weight adjusters) pass through unchanged.
+Dewdrop converts each stored value, including a cached decay, without calling the model
+constructor or the method for parameter changes. It shares arrays already in the requested
+precision. Parameters absent from the converted fields, such as a tag, stay the same.
+If a field has a fixed type such as `Float64`, or the converted fields do not determine a
+valid type, define `Dewdrop.convertfloat(::Type{T}, m::MyModel) where {T <: AbstractFloat}`.
 
 ```julia
 net32 = convertfloat(Float32, build(...))

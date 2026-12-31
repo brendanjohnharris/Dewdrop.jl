@@ -92,6 +92,19 @@ The batched path is always the fused megakernel, so `backend` does not apply; `a
 where the state lives. Each member draws an independent, bit-reproducible stream. See
 [batching & ensembles](batching.md) for per-member variation and the block-diagonal alternative.
 
+## Arrays in a neuron model
+
+Dewdrop supplies `Adapt.adapt_structure` for neuron models. It moves the fields with `Adapt`
+and keeps the stored values without calling the model constructor. A field such as `levels::A`
+with a type parameter `A` can hold a host vector, a GPU array, or the view passed to a kernel.
+Give a nested struct containing arrays its own adaptation if it needs one.
+
+A more specific `Adapt.adapt_structure` takes precedence. In particular,
+`Adapt.@adapt_structure MyModel` calls `MyModel(...)` on upload and can call it again at
+each kernel launch. Remove that declaration if the constructor changes its arguments, or
+write an adaptation that preserves the fields. A method of [`Dewdrop.rebuild`](@ref) for
+parameter changes does not override a user adaptation.
+
 ## Float32 on the GPU
 
 The device prefers single precision. Write the model in convenient `Float64` literals and switch the

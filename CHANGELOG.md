@@ -6,6 +6,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
+  and per-member parameters. The same method serves synapse parameters and learning rules.
+
 - `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
   `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
@@ -36,6 +39,12 @@ All notable changes to Dewdrop.jl are documented here.
 - The Zenodo DOI in the README.
 
 ### Fixed
+
+- `convertfloat` and the default device upload preserve stored model fields. Applying the constructor
+  twice could divide a gain by 100 again and silence a neuron. A parameter change that would leave
+  inconsistent fields now raises an `ArgumentError` before the run (#38).
+- Rebuilding a network for a batch keeps the model on its device. An input sweep could upload it
+  again and change an array of the original network (#12).
 
 - `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
   number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.

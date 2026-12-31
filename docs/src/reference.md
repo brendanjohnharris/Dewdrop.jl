@@ -83,6 +83,7 @@ The hooks a custom neuron model provides (directly or via [`@neuron`](@ref)).
 AbstractNeuronModel
 statevars
 float_type
+rebuild
 asymptote
 propagator_decay
 subthreshold_step

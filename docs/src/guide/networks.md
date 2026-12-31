@@ -144,14 +144,14 @@ that fits (see [neuron models](models.md)):
 | populations | merged model | path |
 |---|---|---|
 | one shared model (or several identical) | the bare model | homogeneous fast path |
-| same type, differing parameter values | [`Heterogeneous`](@ref) | per-neuron override arrays |
-| different model types | [`MultiModel`](@ref) | per-group launches over a union SoA |
+| one type with parameters that can share arrays | [`Heterogeneous`](@ref) | per-neuron override arrays |
+| different types or groups that must stay separate | [`MultiModel`](@ref) | one launch per group |
 
-So an `:E`/`:I` pair built from one shared model stays the homogeneous fast path (byte-identical to a
-hand-built [`DewdropNetwork`](@ref)); giving `:E` and `:I` different parameters collapses them to a
-[`Heterogeneous`](@ref); giving them different model types ([`AdEx`](@ref) vs [`LIF`](@ref)) produces a
-[`MultiModel`](@ref). The merge is automatic; you build with whatever models you declared. A population may
-itself be [`Heterogeneous`](@ref), with one value per neuron of that population.
+For example, two [`LIF`](@ref) populations with different thresholds share a model. A
+[`LIF`](@ref) population and an [`AdEx`](@ref) population stay separate. So do groups whose
+parameters would change type when combined, or whose constructor changes its arguments and
+has no [`Dewdrop.rebuild`](@ref) method. A population may itself be [`Heterogeneous`](@ref),
+with one value per neuron of that population.
 
 ## Deferred network specs
 
