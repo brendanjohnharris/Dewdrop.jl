@@ -39,12 +39,12 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 # (the derivative of a dual number).
 @inline _narrow(::Type{Float32}, y::Union{Float64, Signed, Unsigned, Rational}) = Float32(y)     # not `false`, no contribution
 @inline _narrow(::Type, y) = y
-@inline _current(s, x) = _narrow(typeof(x.dt), stim_current(s, x))
-@inline _kick(s, x) = _narrow(typeof(x.dt), stim_kick(s, x))
-@inline _noise(s, x) = _narrow(typeof(x.dt), stim_noise(s, x))
-@inline function _conductance(s, x)
+@inline _current(s, x, T = typeof(x.dt)) = _narrow(T, stim_current(s, x))
+@inline _kick(s, x, T = typeof(x.dt)) = _narrow(T, stim_kick(s, x))
+@inline _noise(s, x, T = typeof(x.dt)) = _narrow(T, stim_noise(s, x))
+@inline function _conductance(s, x, T = typeof(x.dt))
     g, i = stim_conductance(s, x)
-    return _narrow(typeof(x.dt), g), _narrow(typeof(x.dt), i)
+    return _narrow(T, g), _narrow(T, i)
 end
 
 # * point-filtered tuple unrolls (compile-time, Base.tail)
@@ -105,9 +105,11 @@ end
 # left-to-right. `m` is the scalar
 # model (heterogeneous forces the fused path). Per-neuron contribution via a ctx built per broadcast element
 # (isbits → allocation-free).
-@inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-@inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-@inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+# Round plain inputs at the network precision even when the state carries derivatives.
+# The fused smooth step keeps its original promotion of mixed inputs.
+@inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
+@inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, _kick_dt(s, dt), 0), typeof(_primal(dt)))
+@inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
 
 # itot base: first :current assigns, rest add; no :current → itot .= 0 (never happens: init always adds a
 # ConstantCurrent, so the assign path always runs and reproduces `itot .= input`).
@@ -154,7 +156,7 @@ end
     end
     return _sgtot!(gtot, itot, Base.tail(stims), V, m, n, t, dt)
 end
-@inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
 
 # :kick broadcast into V at deliver (per :kick stimulus). Reproduces `_apply_drive!` for a single PoissonDrive.
 function _apply_kicks!(stimuli, V, m, n, t, dt)
@@ -441,8 +443,9 @@ function InhomogeneousPoisson(rate; weight, seed = 0)
 end
 Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
+@inline _poisson_mean(rate, dt) = _narrow(typeof(dt), _primal(rate)) * dt
 @inline stim_kick(d::InhomogeneousPoisson, x) =
-    d.weight * draw_poisson(_narrow(typeof(x.dt), _rate_at(d.rate, x)) * x.dt, d.seed, x.n, x.i, x.stream)
+    d.weight * draw_poisson(_poisson_mean(_rate_at(d.rate, x), x.dt), d.seed, x.n, x.i, x.stream)
 stim_upload(d::InhomogeneousPoisson, arch) =
     InhomogeneousPoisson((d.rate isa AbstractArray ? on_architecture : _upload_f)(arch, d.rate), d.weight, d.seed)
 function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)

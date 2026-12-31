@@ -96,7 +96,8 @@ _check_rates(s::SynapticInputState, columns, dt) = _check_rates(s.stimulus, colu
 @inline function _arrivals(s, integ)                           # lazy; a closure, since a `Ref(s)` would allocate
     m, n, t, dt, V = integ.model, integ.n, _step_time(integ), integ.dt, integ.state.state.V
     stimulus, targets = s.stimulus, s.targets
-    return Base.broadcasted((v, i) -> _arriving(stimulus, targets, stim_ctx(m, v, i, 1, n, t, dt, 0)), V, eachindex(V))
+    step = _kick_dt(stimulus, dt)
+    return Base.broadcasted((v, i) -> _arriving(stimulus, targets, stim_ctx(m, v, i, 1, n, t, step, 0)), V, eachindex(V))
 end
 @inline _arrive!(a, s, integ) = (a .+= _arrivals(s, integ); nothing)
 @inline _deliver!(s::SynapticInputState, integ) = _foreach_tuple!(_arrive!, values(s.inner.acc), s, integ)

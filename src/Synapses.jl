@@ -168,9 +168,9 @@ _syn_couple(::Type{<:DualExpSynapse}) = Val(:conductance)
 _syn_couple(::Type{<:FrozenDualExpSynapse}) = Val(:current)   # frozen current g·(Erev−V), no shunt
 
 # Per-step derived coefficients. `τ` is narrowed before the `exp`, whose `Float32` method rounds unlike `Float64`'s.
-_syn_coeffs(s::CurrentSynapse, dt, ::Type{T}) where {T} = (; decay = synapse_decay(CurrentSynapse(_narrow(T, s.τ)), dt))
+_syn_coeffs(s::CurrentSynapse, dt, ::Type{T}) where {T} = (; decay = synapse_decay(CurrentSynapse(_narrow(typeof(dt), s.τ)), dt))
 _syn_coeffs(s::ConductanceSynapse, dt, ::Type{T}) where {T} =
-    (; decay = synapse_decay(ConductanceSynapse(_narrow(T, s.τ), _narrow(T, s.Erev)), dt), Erev = T(s.Erev))
+    (; decay = synapse_decay(ConductanceSynapse(_narrow(typeof(dt), s.τ), _narrow(typeof(dt), s.Erev)), dt), Erev = T(s.Erev))
 _syn_coeffs(::DeltaSynapse, dt, ::Type{T}) where {T} = (;)
 _syn_coeffs(s::DualExpSynapse, dt, ::Type{T}) where {T} =
     (; decay_r = T(exp(-dt / s.τr)), decay_d = T(exp(-dt / s.τd)), a = T(_dualexp_a(s.τr, s.τd)), Erev = T(s.Erev))

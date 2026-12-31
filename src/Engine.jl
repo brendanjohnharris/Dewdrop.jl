@@ -101,7 +101,9 @@ export PoissonDrive
 
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
-@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_narrow(typeof(x.dt), d.rate) * x.dt, d.seed, x.n, x.i, x.stream)
+@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_poisson_mean(d.rate, x.dt), d.seed, x.n, x.i, x.stream)
+@inline _kick_dt(s, dt) = dt
+@inline _kick_dt(::Union{PoissonDrive, InhomogeneousPoisson}, dt) = _primal(dt)
 stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """
@@ -309,7 +311,8 @@ Base.@constprop :aggressive function _init(
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
-    syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
+    syn_dt = _syn_dt(bk, dt)
+    syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, syn_dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
@@ -419,6 +422,8 @@ function _init_voltage!(V, EL, v0::Tuple{<:Real, <:Real}, ::Type{T}, seed) where
     @. V = lo + (hi - lo) * draw_uniform(T, vseed, 0, idx)
     return V
 end
+
+@inline _syn_dt(::SimBackend, dt) = dt
 
 # One generic synapse-state builder: allocate the accumulators named by `_syn_accumulators`, size the delay
 # ring, and derive the coefficients. (`PoissonSource` and plastic projections keep their own more-specific
