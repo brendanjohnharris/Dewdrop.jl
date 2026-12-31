@@ -34,13 +34,16 @@ public rebuild
 # Match the field declarations against the moved values. Ref binds a type parameter exactly
 # (a tuple alone would also admit any supertype). An abstract array matches by its supertype.
 function _storage_type(M, V)
-    fits(T) = V <: Tuple{fieldtypes(T)...}
-    fits(M) && return M
     family = M.name.wrapper
     body = Base.unwrap_unionall(family)
+    # A field declared as `Float64` keeps that type, with its value rounded like the rest of the model.
+    fixed = map((declared, new) -> declared in _FLOATS && new in _FLOATS, fieldtypes(body), Tuple(V.parameters))
+    fits(T) = all(splat((fixed, new, field) -> fixed || new <: field), zip(fixed, V.parameters, fieldtypes(T)))
+    fits(M) && return M
     patterns, actual = Any[], Any[]
-    for (declared, old, new) in zip(fieldtypes(body), fieldtypes(M), V.parameters)
-        new <: old && continue
+    for (declared, old, new, fixed) in zip(fieldtypes(body), fieldtypes(M), V.parameters, fixed)
+        (fixed || new <: old) && continue
+        declared, old = _present(declared), _present(old)
         exact = declared isa TypeVar || isconcretetype(old)
         push!(patterns, exact ? Ref{declared} : declared)
         push!(actual, exact ? Ref{new} : new)
@@ -59,6 +62,9 @@ function _storage_type(M, V)
     end
     return isconcretetype(T) && fits(T) ? T : nothing
 end
+
+const _FLOATS = (Float16, Float32, Float64)
+_present(T) = T isa Union ? (T.a === Nothing ? T.b : T.b === Nothing ? T.a : T) : T      # `T` of `Union{Nothing, T}`
 
 @generated function _retarget(::Type{M}, ::Type{V}, operation) where {M, V}
     T = _storage_type(M, V)

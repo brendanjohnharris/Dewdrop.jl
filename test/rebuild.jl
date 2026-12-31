@@ -196,6 +196,13 @@ end
     struct Fixed
         x::Float64
     end
+    struct Mixed{T}
+        gain::T
+        amplitude::Float64
+    end
+    struct Optional{T}
+        x::Union{Nothing, T}
+    end
     struct Loose{T}
         x::T
         other::T
@@ -230,8 +237,12 @@ end
     @test convertfloat(Float64, table) === table
     @test Tuple(convertfloat(Float32, Real[1, 2.0, 3.0])) === (1, 2.0f0, 3.0f0)
     @test_throws "Adapt.adapt_structure" adapt(JLArray, FixedArray(data))
-    @test_throws ArgumentError convertfloat(Float32, Fixed(0.1))
-    @test_throws "Dewdrop.convertfloat" convertfloat(Float32, Fixed(0.1))
+    @test_throws "Dewdrop.convertfloat" convertfloat(Float32, FixedArray(data))
+    # a field declared as `Float64` stays one, beside fields that follow the network
+    @test convertfloat(Float32, Fixed(0.1)) === Fixed(0.1f0)
+    @test convertfloat(Float32, Mixed(0.1, 0.1)) === Mixed(0.1f0, Float64(0.1f0))
+    @test convertfloat(Float32, Optional(0.1)) === Optional(0.1f0)
+    @test convertfloat(Float32, Optional{Float64}(nothing)) === Optional{Float64}(nothing)
     @test_throws ArgumentError D.rebuild(Fixed, (; y = 1.0))
     lif(t) = LIF(t, zero(t), one(t), zero(t), one(t), zero(t))
     for t in (big"10.0", ForwardDiff.Dual(10.0, 1.0), 10.0f0, 10.0)
