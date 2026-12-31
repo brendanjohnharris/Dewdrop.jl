@@ -312,10 +312,12 @@ function result(m::StreamingFano, nseen::Integer)
     foreach(k -> nbs[k] += 1, @view close_k[1:m.close_off[min(nseen + 1, end)]])
     if nseen + 2 ≤ length(m.close_off)                        # windows that end with the run: no later step folds them
         closing = @view close_k[(m.close_off[nseen + 1] + 1):m.close_off[nseen + 2]]
-        cum, cum_last = isempty(closing) ? (nothing, nothing) : on_architecture.(Ref(CPU()), (m.cum, m.cum_last))    # no copy on the CPU
-        for k in closing
-            c = cum .- @view cum_last[:, :, k]
-            sumc[:, :, k] .+= c; sumc2[:, :, k] .+= c .* c; nbs[k] += 1
+        if !isempty(closing)
+            cum, cum_last = on_architecture.(Ref(CPU()), (m.cum, m.cum_last))    # no copy on the CPU
+            for k in closing
+                c = cum .- @view cum_last[:, :, k]
+                sumc[:, :, k] .+= c; sumc2[:, :, k] .+= c .* c; nbs[k] += 1
+            end
         end
     end
     out = Array{eltype(sumc)}(undef, n_out, B, ntau)

@@ -128,3 +128,69 @@
         end
     end
 end
+
+# Each step below has to run without dynamic dispatch, and each `solve` without an error that JET can prove.
+@testitem "JET: every backend, model, synapse, input, monitor, and batch" begin
+    using JET, LoopVectorization
+
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    adex = AdEx(;
+        C = 281.0, gL = 30.0, EL = -70.6, VT = -50.4, ΔT = 2.0, Vr = -70.6, Vpeak = -40.0, a = 4.0, b = 0.0805, τw = 144.0
+    )
+    varied = Heterogeneous(lif; Vθ = fill(-50.0, 8))
+    mixed = MultiModel([adex, lif], [4, 4])
+    conn = fixed_prob(Dewdrop.CPU(), 8, 8, 0.5; weight = 0.1, delay = 1.0, seed = 1)
+    current = Projection(CurrentSynapse(; τ = 5.0), conn)
+    dual = Projection(DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0), conn)
+    learning(rule) = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity = rule)
+    stdp = learning(STDP(; Aplus = 0.001, Aminus = 0.001, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 0.5))
+    std = learning(STD(; U = 0.2, τD = 400.0))
+    stimuli = (FunctionalCurrent(t -> 0.1 * t), WhiteNoise(1.0; seed = 1))
+    monitors = (; s = Spikes(), v = Trace(:V), a = Aggregate(Trace(:V), :mean))
+    net(model; kw...) = DewdropNetwork(model, 8; input = 25.0, tspan = (0.0, 5.0), kw...)
+    serial, fused = Dewdrop.Serial(), Dewdrop.Fused()
+    turbo = Base.get_extension(Dewdrop, :DewdropLoopVectorizationExt)    # the code of `Turbo`
+
+    @testset "$name" for (name, network, kw) in (
+            ("AdEx, Serial", net(adex), (; backend = serial)),
+            ("LIF, Fused", net(lif; projection = current), (; backend = fused)),
+            ("AdEx, Fused", net(adex; projection = current), (; backend = fused)),
+            ("LIF, Turbo", net(lif; projection = current), (; backend = Dewdrop.Turbo())),
+            ("LIF, Differentiable", net(lif; projection = current), (; backend = Differentiable())),
+            ("Heterogeneous", net(varied), (; backend = fused)),
+            ("MultiModel", net(mixed), (; backend = fused)),
+            ("STDP", net(lif; projection = stdp), (; backend = serial)),
+            ("STD", net(lif; projection = std), (; backend = serial)),
+            ("DualExpSynapse", net(lif; projection = dual), (; backend = fused)),
+            ("stimuli", net(lif; stimuli), (; backend = fused)),
+            ("monitors", net(lif), (; record = monitors)),
+            ("batch", net(lif; projection = current), (; batch = 2)),
+            ("batch with a reducer", net(lif), (; batch = 2, record = (; f = Fano(; taus = [1.0])))),
+        )
+        integ = init(network, FixedStep(0.1); progress = false, kw...)
+        step!(integ)
+        JET.@test_opt target_modules = (Dewdrop, turbo) step!(integ)
+        JET.@test_call target_modules = (Dewdrop, turbo) step!(integ)
+        JET.@test_call target_modules = (Dewdrop, turbo) solve(network, FixedStep(0.1); progress = false, kw...)
+    end
+end
+
+# The whole package, with arguments of the declared types only. What JET finds depends on the version of Julia, so one
+# version is checked. `known` lists calls that no concrete arguments reach.
+@testitem "JET: the whole package" begin
+    using JET
+
+    if v"1.13" <= VERSION < v"1.14-"
+        known = (
+            "::KernelAbstractions.Kernel{Backend,",                  # the launch of a kernel on a backend that is not known
+            "_uniform(::Type{T} where T<:AbstractFloat, ::UInt32)",  # `philox` of 64-bit words gives 64-bit words
+            "(::Nothing)(::Dewdrop.DewdropIntegrator)",              # `init` refuses `Turbo` for a model without a kernel
+            "getfield(n::Bool",                                      # `nets` holds networks
+            "_unit_for(::Any, ::Int64)",                             # the fields of a model have names
+            "*(::String, ::Nothing)",                                # `join` without a stream gives a `String`
+        )
+        found = JET.get_reports(JET.report_package(Dewdrop; target_modules = (Dewdrop,), toplevel_logger = nothing))
+        texts = [sprint(JET.print_report, report) for report in found]
+        @test filter(text -> !any(k -> occursin(k, text), known), texts) == String[]
+    end
+end
