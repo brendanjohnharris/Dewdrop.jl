@@ -205,11 +205,42 @@ changes in jumps. For a numerical check, use `Differentiable(; β = 0.3, smooth 
 the derivative and the finite differences. This mode uses fractional spikes and a partial reset.
 Set `tref = 0` for this check because a fractional spike starts the refractory timer too.
 
-For reverse mode with Enzyme 0.13, call `Enzyme.API.strictAliasing!(false)` before differentiating
-and use `Enzyme.set_runtime_activity(Enzyme.Reverse)`. The first setting affects the whole process.
-Call `solve` or `init` inside the loss so the delay buffer can carry derivatives.
-Enzyme can fail to infer types when building a connection from a list of edges inside the loss.
-Use precomputed connectivity and pass the weights as a typed vector.
+### One weight per connection
+
+Enzyme computes the gradient for all 479 weights in one reverse pass. Reuse the wiring and call
+`solve` inside the loss so the delay buffer carries derivatives. With Julia 1.13.1 and Enzyme
+0.13.236, pass `advise = false` to `solve` to avoid an LLVM debug location error in the advisor.
+
+```julia
+using Dewdrop, Enzyme, ForwardDiff
+
+const wiring = fixed_prob(CPU(), 40, 40, 0.3; weight = 0.25, delay = steps(1),
+                          seed = 1, allow_self = false)
+
+function rate(w, backend = Differentiable(; β = 0.3))
+    T = eltype(w)
+    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(0))
+    c = wiring
+    conn = SparseCSR(c.rowptr, c.post, w, c.delay, c.src, c.maxdeg, c.npre, c.npost)
+    net = DewdropNetwork(m, 40; input = T(22), tspan = (0, 250),
+                         projection = Projection(DeltaSynapse(), conn))
+    sol = solve(net, FixedStep(0.1); backend, advise = false)
+    return 1000 * sum(sol.spike_count) / (40 * Dewdrop.duration(sol))
+end
+loss(w) = (rate(w) - 28)^2
+grad(w) = only(Enzyme.gradient(Enzyme.Reverse, loss, w))
+
+w = copy(wiring.weight)
+@assert grad(w) ≈ ForwardDiff.gradient(loss, w)
+for _ in 1:5
+    w .-= 0.075 .* grad(w)
+end
+@show rate(w, Serial())
+```
+
+Five updates raised the `Serial` rate from 20 to 28 Hz. On one CPU thread, a `Serial` run took
+3.0 ms and a gradient for all 479 weights took 80 ms with Enzyme or 1.58 s with ForwardDiff
+(medians of 11 calls after compilation).
 
 ## Where to go next
 
@@ -218,4 +249,3 @@ Use precomputed connectivity and pass the weights as a typed vector.
 - [Batching & ensembles](batching.md): parameter sweeps, distinct-topology batches, and analysis.
 - [Recording & outputs](recording.md): monitors, on-device reducers, and labelled outputs.
 - [Running on the GPU](gpu.md): flip `arch = GPU()` and run the same code on the device.
-```
