@@ -25,6 +25,7 @@ end
     @test Dewdrop._resting(m) == -70.0                     # rests at the leak reversal VL
     @test Dewdrop.reset_value(m) == -60.0
     @test Dewdrop.refractory(m) == 4.0
+    @test Dewdrop.threshold_voltage(m) === m.Vθ
     @test Dewdrop.threshold(m, -49.0) == true && Dewdrop.threshold(m, -51.0) == false
     @test Dewdrop._has_w(typeof(m)) == true
     # gK decays toward 0 with τK; the membrane folds gK into the COBA propagator

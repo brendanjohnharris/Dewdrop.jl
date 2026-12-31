@@ -76,6 +76,8 @@ Experimental, but broad. Implemented and tested:
   (`Auto` chooses `Fused` or `Serial`), optional SIMD with `Turbo`, a CUDA GPU path via a fused
   megakernel, and ensemble + block-diagonal batching.
 - **Training** with `backend = Differentiable()` on the CPU uses real spikes and a logistic derivative.
+  Fit connection weights and neuron parameters. Each neuron can have its own parameters or share them
+  with a group, even when groups use different models.
   Use `Differentiable(; smooth = true)` for fractional spikes and checks by finite differences.
 - **Outputs**: opt-in windowed monitors (`Trace`/`Spikes`/`Aggregate`/`Probe`), named
   subpopulations (`sol[:E]`), `Unitful` inputs, labelled

@@ -223,12 +223,15 @@
 
     @testset "error paths (CPU-only, no plastic projections, canonical for now)" begin
         conn = fixed_prob(Dewdrop.CPU(), 8, 8, 0.2; weight = 0.5, delay = steps(1), seed = UInt64(1))
-        plastic = DewdropNetwork(
-            LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0),
-            8; input = 30.0, tspan = (0.0, 10.0),
-            projection = Projection(DeltaSynapse(), conn; plasticity = STDP(; Aplus = 0.01, Aminus = 0.01, τplus = 20.0, τminus = 20.0))
-        )
-        @test_throws Exception init(plastic, FixedStep(0.1); backend = Differentiable())  # plastic scatter is a separate path
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0)
+        for plasticity in (STDP(; Aplus = 0.01, Aminus = 0.01, τplus = 20.0, τminus = 20.0), STD(; U = 0.2, τD = 400.0))
+            projection = Projection(DeltaSynapse(), conn; plasticity)
+            plastic = DewdropNetwork(m, 8; input = 30.0, tspan = (0.0, 10.0), projection)
+            @test_throws "plastic projections" init(plastic, FixedStep(0.1); backend = Differentiable())
+        end
+        other = Schedule(:deliver, :integrate, :threshold, :propagate, :record)
+        net = DewdropNetwork(Heterogeneous(m; τ = [15.0]), 1; input = 0, tspan = (0, 1), schedule = other)
+        @test_throws "canonical schedule" init(net, FixedStep(0.1); backend = Differentiable())
     end
 end
 
@@ -245,7 +248,7 @@ end
     end
 end
 
-@testitem "training gives the spikes and state of Serial at every step" begin
+@testitem "training gives the spikes and state of Serial or Fused at every step" begin
     using ForwardDiff
 
     @neuron StrictLIF begin
@@ -286,6 +289,16 @@ end
         return data
     end
 
+    function check(m, d, syn, reference)
+        T = Dewdrop.float_type(m)
+        ref = trajectory(m, syn, reference)
+        @test all(>(0), ref[2][:, end])
+        @test isequal(trajectory(m, syn, Differentiable()), ref)
+        actual = trajectory(d, syn, Differentiable(; β = T(0.3)))
+        @test all(iszero, ForwardDiff.partials.(actual[5], 1))
+        @test isequal([ForwardDiff.value.(x) for x in actual], ref)     # one incoming edge per cell
+    end
+
     @testset "$T, tref = $tref" for T in (Float32, Float64), tref in (0, 2)
         dual = ForwardDiff.Dual(one(T), one(T))
         for (m, d) in zip(models(one(T), tref), models(dual, tref)), syn in (
@@ -294,14 +307,19 @@ end
                     FrozenDualExpSynapse(; τr = T(1), τd = T(3), Erev = T(-20)), DeltaSynapse(),
                 )
             @testset "$(nameof(typeof(m))) with $(nameof(typeof(syn)))" begin
-                ref = trajectory(m, syn, Serial())
-                @test all(>(0), ref[2][:, end])
-                @test isequal(trajectory(m, syn, Differentiable()), ref)
-                actual = trajectory(d, syn, Differentiable(; β = T(0.3)))
-                @test all(iszero, ForwardDiff.partials.(actual[5], 1))
-                @test isequal([ForwardDiff.value.(x) for x in actual], ref)     # one incoming edge per cell
+                check(m, d, syn, Serial())
             end
         end
+    end
+
+    function groups(R::T) where {T}
+        lif, _, adex, strict = models(R, 1)
+        fns = FNSNeuron(T(4), R, T(-65), T(-80), T(-50), T(-62.3), T(1), T(12), T(0.02))
+        varied = Heterogeneous(lif; τ = T[3, 4, 5], Vθ = T[-50, -51, -52], tref = [R - 1, R, 2R])
+        return (varied, MultiModel((adex, strict), (2, 1)), MultiModel((fns, varied), (1, 2)))
+    end
+    for (m, d) in zip(groups(1.0), groups(ForwardDiff.Dual(1.0, 1.0)))
+        check(m, d, DeltaSynapse(), Fused())
     end
 
     # On a tie the predicate of the model decides, even when the derivatives would break the tie.
@@ -560,4 +578,95 @@ end
     count(backend) = only(solve(net, FixedStep(1); v0 = a, backend).spike_count)
     @test count(Differentiable()) == count(Fused()) == 0
     @test count(Differentiable(; β = 1.0f0, smooth = true)) ≈ inv(1 + exp(0.1f0))
+end
+
+@testitem "each neuron and group contributes its own gradient through every synapse" begin
+    using ForwardDiff
+
+    # One delayed edge per cell. Each projection sees the same spikes.
+    synapses = (
+        DeltaSynapse(), CurrentSynapse(; τ = 2), ConductanceSynapse(; τ = 2, Erev = -40),
+        DualExpSynapse(; τr = 1, τd = 3, Erev = -40), FrozenDualExpSynapse(; τr = 1, τd = 3, Erev = -40),
+    )
+    c = SparseCSR(CPU(), [(1, 2, 0.005, 1), (2, 1, 0.005, 2)]; npre = 2, npost = 2)
+    projections = map(s -> Projection(s, c), synapses)
+    function count(m)
+        net = DewdropNetwork(m, 2; input = [24, 26], tspan = (0, 12), projections, noise = WhiteNoise(0.2; seed = 4))
+        backend = Differentiable(; β = 0.4, smooth = true)
+        return sum(solve(net, FixedStep(0.25); backend).spike_count)
+    end
+    function check(model, p)
+        f(x) = count(model(x))
+        g = ForwardDiff.gradient(f, p)
+        @test all(!iszero, g)
+        for i in eachindex(p)
+            h = 1.0e-5
+            δ = zeros(size(p))
+            δ[i] = h
+            @test g[i] ≈ (f(p + δ) - f(p - δ)) / (2h) rtol = 1.0e-5
+        end
+    end
+
+    function varied(p)
+        m = AdaptLIF(; τ = 4, EL = -65, Vθ = -50, Vr = -60, R = one(eltype(p)), tref = 0, a = 0.1, b = 0.2, τw = 10)
+        return Heterogeneous(
+            m; τ = p[:, 1], EL = p[:, 2], Vθ = p[:, 3], Vr = p[:, 4],
+            R = p[:, 5], a = p[:, 6], b = p[:, 7], τw = p[:, 8]
+        )
+    end
+    check(varied, [4 -65 -50 -62 1.0 0.05 0.4 12; 5 -66 -51 -60 1.1 0.07 0.5 14])
+
+    function mixed(p)
+        C, gL, EL, VT, ΔT, Vr, Vpeak, a, b, τw, τ, rest, θ, reset, R = p
+        exc = AdEx(; C, gL, EL, VT, ΔT, Vr, Vpeak, a, b, τw)
+        inh = LIF(; τ, EL = rest, Vθ = θ, Vr = reset, R, tref = 0)
+        return MultiModel((exc, inh), (1, 1))
+    end
+    check(mixed, [4, 1, -65, -52, 2, -62, -49, 0.05, 0.4, 12, 5, -66, -51, -60, 1.1])
+
+    function combined(p)
+        C, gL, VL, VK, Vθ, Vr, τK, ΔgK, τ, rest, θ, reset, R = p
+        exc = FNSNeuron(; C, gL, VL, VK, Vθ, Vr, τK, ΔgK, tref = 0)
+        inh = LIF(; τ, EL = -70, Vθ = -50, Vr = reset, R, tref = 0)
+        return MultiModel((exc, Heterogeneous(inh; EL = [VL, rest], Vθ = [Vθ, θ])), (1, 1))
+    end
+    check(combined, [4, 1, -65, -80, -50, -62, 12, 0.03, 5, -66, -51, -60, 1.1])
+end
+
+@testitem "sharing a threshold sums the derivatives of the individual thresholds" begin
+    using ForwardDiff
+    lif(θ) = LIF(; τ = 5, EL = 0, Vθ = θ, Vr = 1, R = 1, tref = 0)
+    function counts(m)
+        net = DewdropNetwork(m, 3; input = [20, 23, 26], tspan = (0, 30))
+        g = @inferred init(net, FixedStep(0.1); backend = Differentiable(; β = 0.3))
+        @inferred step!(g)
+        @test (@allocated step!(g)) == 0
+        return solve!(g).spike_count
+    end
+    varied(p) = counts(Heterogeneous(lif(zero(eltype(p))); Vθ = p))
+    θ = ForwardDiff.Dual(15.0, 1.0)
+    m = lif(θ)
+    ref = counts(m)
+    @test varied(fill(θ, 3)) == ref
+    @test counts(@inferred MultiModel((m, m), (1, 2))) == ref
+    @test counts(MultiModel((m, Heterogeneous(m; Vθ = fill(θ, 3))), (1, 2))) == ref
+    g = ForwardDiff.gradient(sum ∘ varied, fill(15.0, 3))
+    @test g ≈ ForwardDiff.partials.(ref, 1)
+    @test sum(g) ≈ ForwardDiff.partials(sum(ref), 1) != 0
+end
+
+@testitem "distributed derivatives need a base and groups of the differentiated type" tags = [:fast] begin
+    using ForwardDiff
+    lif(T) = LIF(T(5), T(0), T(15), T(1), T(1), T(0))
+    θ = [ForwardDiff.Dual(15.0, 1.0)]
+    for Vθ in (θ, Real[15.0, only(θ)])
+        @test_throws "build the base model at the element type of `Vθ`" Heterogeneous(lif(Float64); Vθ)
+    end
+    second(x) = ForwardDiff.derivative(1.0) do y                    # a base of nested dual numbers holds the inner ones
+        return y * Dewdrop._resolve(Heterogeneous(lif(typeof(x * y)); Vθ = [x]), 1).Vθ
+    end
+    @test ForwardDiff.derivative(second, 15.0) == 1
+    @test_throws "build every group" MultiModel([lif(Float64), lif(eltype(θ))], [1, 1])
+    h = Heterogeneous(lif(Float32); Vθ = [15.1])
+    @test Dewdrop._resolve(h, 1).Vθ === 15.1f0
 end

@@ -6,6 +6,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
+  group can have its own trained parameters (#24).
+- `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.
 - `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
   and per-member parameters. The same method serves synapse parameters and learning rules.
 

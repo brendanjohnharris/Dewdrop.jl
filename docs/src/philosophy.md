@@ -72,9 +72,9 @@ A change may extend this table, but not take anything out of it.
 
 These gaps break principle 2 or 3.
 
-- **Training of varied networks, and training on a GPU.** Any network that Dewdrop can simulate should be trainable,
-  on any device. Today [`Differentiable`](@ref) runs on the CPU alone, and refuses populations with distributed
-  parameters, several neuron models, or projections with `STDP`.
+- **Training with plasticity or on a GPU.** [`Differentiable`](@ref) trains networks with distributed parameters
+  and several neuron models. It requires a single CPU run with the default schedule and static projections.
+  It refuses both `STDP` and `STD`.
 - **Custom models with adaptation.** A model with a further state variable, such as an adaptation current, uses
   methods that are not public yet.
 - **Learning in a shared batch.** The keyword `batch = B` and the modes `:shared` and `:fused` refuse `STDP`; the
@@ -114,7 +114,7 @@ checks. [`Auto`](@ref), the default, selects `Fused` or `Serial`.
 | A batch member and its own solve, with the same inputs and random stream | Same spikes |
 | `Turbo` and `Serial` | Same number of spikes per neuron in the tests; voltages differ in the last digits |
 | CPU and GPU | Same wiring and random numbers, up to the rounding of `exp` and `log`; a long run can diverge, with a similar number of spikes |
-| `Differentiable` and `Serial` | Same spikes and state bits with plain numbers. With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
+| `Differentiable` and `Serial` (or `Fused` for varied models) | Same spikes and state bits with plain numbers. With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
 | Two releases | Same spikes, unless the changelog says otherwise |
 
 ## Rules for changing the package

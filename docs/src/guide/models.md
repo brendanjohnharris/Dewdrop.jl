@@ -36,11 +36,11 @@ julia> Dewdrop.statevars(AdEx)
 (:V, :refrac, :w)
 ```
 
-For [training](@ref "4. Training a connected network"), [`Differentiable`](@ref) supports `LIF`, `AdaptLIF`,
-`AdEx` and [custom models](neuron-macro.md) with a threshold voltage. The logistic derivative is centered
-at `Vθ` for both LIF models and at `Vpeak` for `AdEx`. The numerical cutoff in `AdEx` caps the voltage
-but passes through its derivative. Adaptation jumps by the full `b` on each spike
-and carries the spike derivative. The refractory timer counts whole steps and carries no derivative.
+For [training](@ref "4. Training a connected network"), [`Differentiable`](@ref) supports all four models
+and [custom models](neuron-macro.md) with a [`threshold_voltage`](@ref) method. The logistic derivative is
+centered at each neuron's `Vθ` for `LIF`, `AdaptLIF` and `FNSNeuron`, and at `Vpeak` for `AdEx`. The numerical
+cutoff in `AdEx` caps the voltage but passes through its derivative. The adaptation jump (`b` for a current,
+`ΔgK` for a conductance) carries the spike derivative. The refractory timer counts whole steps and carries no derivative.
 
 ### LIF
 
@@ -117,7 +117,8 @@ State: `V`, `refrac`, `w` (the generic auxiliary column holds `gK`).
 
 ## Heterogeneity
 
-Two orthogonal mechanisms vary models across a population.
+Both forms below can be combined. Use the canonical schedule with [`Fused`](@ref) (the default) or
+[`Differentiable`](@ref) for training on the CPU.
 
 ### Per-neuron parameters
 
@@ -132,8 +133,8 @@ het  = Heterogeneous(base; Vθ = per_neuron(i -> -50.0 + 2.0 * sin(i), N))
 ```
 
 [`per_neuron`](@ref) materialises the array `[f(i) for i in 1:N]`; for a block E/I split use
-`vcat(fill(xE, NE), fill(xI, NI))`, or draw from the counter RNG for a reproducible distribution. A
-`Heterogeneous` model requires the canonical schedule and [`Fused`](@ref), which [`Auto`](@ref) selects.
+`vcat(fill(xE, NE), fill(xI, NI))`, or draw from the counter RNG for a reproducible distribution.
+With ForwardDiff, build the base model at the element type of the array being differentiated.
 
 ### Changing fields of a custom model
 
@@ -190,13 +191,14 @@ Groups partition `1:N` contiguously in declaration order and must share one floa
 exc = AdEx(; C = 281.0, gL = 30.0, EL = -70.6, VT = -50.4, ΔT = 2.0, Vr = -70.6,
            Vpeak = -40.0, a = 4.0, b = 0.0805, τw = 144.0)
 inh = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
-mm  = MultiModel([exc, inh], [800, 200])
+mm  = MultiModel((exc, inh), (800, 200))
 ```
 
 The state holds the union of the groups' columns. Each group runs in one CPU loop or GPU launch
 and reads only the columns its own model declares. The [`network`](networks.md)
 builder constructs a `MultiModel` automatically when populations of distinct model types are added.
-Like `Heterogeneous`, it requires the canonical schedule and [`Fused`](@ref).
+A `Heterogeneous` group in a `MultiModel` reads its arrays at the global neuron index, so each array
+has length `N`. With [`population!`](@ref), the arrays can have the size of that population alone.
 
 To define a model type beyond the zoo, see [`@neuron`](@ref).
 

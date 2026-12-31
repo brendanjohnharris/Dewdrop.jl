@@ -4,12 +4,11 @@
     threshold_voltage(model) -> V
 
 The voltage at the center of the logistic curve from which [`Differentiable`](@ref) takes the derivative of a spike,
-or a fractional spike. This is `Vθ` for `LIF` and `AdaptLIF`, and `Vpeak` for `AdEx`; [`@neuron`](@ref) defines it for
+or a fractional spike. This is `Vθ` for `LIF`, `AdaptLIF` and `FNSNeuron`, and `Vpeak` for `AdEx`. [`@neuron`](@ref) defines it for
 thresholds such as `V ≥ x`. Define it for another model alongside [`threshold`](@ref), which decides when it fires.
 """
 function threshold_voltage end
-@inline threshold_voltage(m::LIF) = m.Vθ
-@inline threshold_voltage(m::AdaptLIF) = m.Vθ
+@inline threshold_voltage(m::Union{LIF, AdaptLIF, FNSNeuron}) = m.Vθ
 @inline threshold_voltage(m::AdEx) = m.Vpeak
 
 struct SurrogateSpikes{T}

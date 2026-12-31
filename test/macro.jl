@@ -212,18 +212,20 @@ end
     for m in (Shifted(), Moving(), Gated(), Called(), Falling())
         @test !applicable(Dewdrop.threshold_voltage, m)
     end
-    net(m) = DewdropNetwork(m, 1; input = 4, tspan = (0, 1))
-    for m in (Shifted(), FNSNeuron()), smooth in (false, true)
-        name = nameof(typeof(m))
+    net(m) = DewdropNetwork(m, 2; input = 4, tspan = (0, 1))
+    shifted = Heterogeneous(Shifted(); cutoff = [2.0, 3.0])
+    for m in (Shifted(), shifted, MultiModel((Offset(), shifted), (1, 1))), smooth in (false, true)
         backend = Differentiable(; smooth)
         @test_throws ArgumentError init(net(m), FixedStep(1); backend)
-        @test_throws "Dewdrop.threshold_voltage(m::$name) =" init(net(m), FixedStep(1); backend)
+        @test_throws "Dewdrop.threshold_voltage(m::Shifted) =" init(net(m), FixedStep(1); backend)
     end
+    empty_group = MultiModel((Offset(), shifted), (2, 0))
+    @test solve(net(empty_group), FixedStep(1); backend = Differentiable()).spike_count == [1, 1]
 
     Dewdrop.threshold_voltage(m::Shifted) = m.cutoff - m.bias
     for smooth in (false, true)
         sol = solve(net(Shifted()), FixedStep(1); backend = Differentiable(; smooth))
-        @test only(sol.spike_count) > 0
+        @test all(>(0), sol.spike_count)
     end
 end
 

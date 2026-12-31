@@ -12,7 +12,7 @@ Wrap a scalar neuron `base` model, overriding the named parameter `field`s with 
 (each length `N`, the population size). Fields not overridden keep the scalar value. Use for E/I
 populations with different parameters, or any per-neuron heterogeneity. Fill arrays reproducibly with
 [`per_neuron`](@ref) + the counter RNG. The fused cell step resolves the parameters at each neuron.
-Use the canonical schedule.
+Use the canonical schedule. With ForwardDiff, build `base` at the element type of the differentiated array.
 If the constructor changes the stored fields or requires other arguments, define [`rebuild`](@ref).
 
 As one group of a [`MultiModel`](@ref) the arrays still span the whole population (length `N`, indexed
@@ -27,15 +27,25 @@ end
 Heterogeneous(base::AbstractNeuronModel; kw...) = Heterogeneous(base, NamedTuple(kw))
 function Heterogeneous(base::AbstractNeuronModel, nt::NamedTuple)
     isempty(nt) && error("Heterogeneous: pass at least one per-neuron parameter array")
-    for k in keys(nt)
+    for (k, a) in pairs(nt)
         hasfield(typeof(base), k) || error("Heterogeneous: `$k` is not a field of $(typeof(base))")
-        nt[k] isa AbstractVector || error("Heterogeneous: override `$k` must be a per-neuron vector")
-        length(nt[k]) == length(first(nt)) || throw(ArgumentError("Heterogeneous arrays must have the same length"))
+        a isa AbstractVector || error("Heterogeneous: override `$k` must be a per-neuron vector")
+        length(a) == length(first(nt)) || throw(ArgumentError("Heterogeneous arrays must have the same length"))
+        _check_derivatives(float_type(base), k, a)
     end
     _check_updates(base, nt, 1, length(first(nt)))
     return Heterogeneous(base, nt, _custom(base) ? rebuild : _stored)
 end
 export Heterogeneous
+# The base cannot hold a dual number of another type, and would fail inside a step. A `Vector{Real}` may contain some.
+function _check_derivatives(::Type{T}, k, a) where {T}
+    eltype(a) <: Union{T, AbstractFloat} && return nothing
+    for x in on_architecture(CPU(), a)
+        promote_type(T, typeof(x)) === T || _primal(x) === x ||
+            throw(ArgumentError("Heterogeneous: build the base model at the element type of `$k` ($(typeof(x))) to keep its derivatives."))
+    end
+    return nothing
+end
 _upload_model(arch, m) = on_architecture(arch, m)
 _upload_model(::CPU, m) = m
 _upload_model(arch::CPU, h::Heterogeneous) = Heterogeneous(h.base, on_architecture(arch, h.params), h.make)
