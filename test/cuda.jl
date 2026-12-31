@@ -471,3 +471,20 @@
         end
     end
 end
+
+@testitem "CUDA runs custom models rebuilt per neuron and per member" setup = [Rebuilding] begin
+    using CUDA
+
+    D.rebuild(m::Union{Scaled, Table}, fields) = D.rebuild(typeof(m), fields)
+    D.rebuild(::Derived, fields) = Derived(fields.τ)
+
+    CUDA.functional() && @testset "$make" for make in (scaled, Derived, table, inner)
+        m, τ = make(10.0f0), [10.0f0, 5.0f0]
+        own = spikes(net(Heterogeneous(m; τ)))
+        @test allunique(own)
+        @test spikes(net(Heterogeneous(m; τ), D.GPU())) == own
+        for mode in modes
+            @test first.(run(batch(net(m, D.GPU()); τ); mode).spike_counts) == own
+        end
+    end
+end

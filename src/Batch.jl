@@ -182,7 +182,8 @@ end
 # own `_syn_coeffs`.
 function _build_coeffs(arch, m, dt, B::Int, over, ::Type{T}) where {T}
     isempty(over) && return _syn_coeffs(m, dt, T)
-    rows = [_coeffs_col(m, dt, over, b, T) for b in 1:B]
+    cols = adapt(Array, over)
+    rows = [_coeffs_col(m, dt, cols, b, T) for b in 1:B]
     ks = keys(first(rows))
     return ColCoeffs(NamedTuple{ks}(ntuple(j -> on_architecture(arch, [r[ks[j]] for r in rows]), length(ks))))
 end
@@ -192,7 +193,7 @@ end
 function _coeffs_col(m, dt, over, b, ::Type{T}) where {T}
     physk = filter(k -> hasfield(typeof(m), k), keys(over))
     coeffk = filter(k -> !hasfield(typeof(m), k), keys(over))
-    mb = isempty(physk) ? m : _rebuild_syn(m, NamedTuple{physk}(map(k -> over[k][b], physk)))
+    mb = isempty(physk) ? m : _setparams(m, NamedTuple{physk}(map(k -> over[k][b], physk)))
     mb isa Union{DualExpSynapse, FrozenDualExpSynapse} && mb.τr == mb.τd &&      # `_dualexp_a` is NaN there
         throw(ArgumentError("$(nameof(typeof(mb))) requires τr ≠ τd (got τr = τd = $(mb.τr) for member $b); use an alpha synapse for equal time constants"))
     c = _syn_coeffs(mb, dt, T)
@@ -212,12 +213,6 @@ function _check_syn_overrides(over, nproj::Int, B::Int)
     end
     return nothing
 end
-# Rebuild an isbits synapse model with the named fields overridden (positional; no extra dependency). Each
-# overridden value is converted to the field's type, so a Float64 sweep vector rebuilds a Float32 model
-# (the swept coefficients are re-derived in `_build_coeffs`'s eltype `T` regardless).
-@inline _rebuild_syn(m::M, nt::NamedTuple) where {M} =
-    M.name.wrapper(map(f -> haskey(nt, f) ? convert(fieldtype(M, f), nt[f]) : getfield(m, f), fieldnames(M))...)
-
 # Per-projection synaptic contribution for cell (i,b): deliver (read+clear the ring slot due at
 # step n) → accumulate (gtot/itot) → decay, unrolled over the projection tuple at compile time. `x` is the context
 # of the cell's stimuli, as in `_syn_contribute`.
@@ -256,66 +251,36 @@ end
 # override arrays (each length B); the kernel resolves the column's scalar model via `_resolve(m, i, b)`:
 # the same seam Heterogeneous uses per-neuron, here indexed by the batch column `b`. The connectome is the
 # single shared CSR, so memory stays O(edges) and the dynamics are fused (one launch over (N,B)).
-struct BatchedModel{M <: AbstractNeuronModel, NT <: NamedTuple} <: AbstractNeuronModel
+struct BatchedModel{M <: AbstractNeuronModel, NT <: NamedTuple, F} <: AbstractNeuronModel
     base::M
-    params::NT          # per-member override arrays, keyed by base field name (each length B)
+    params::NT
+    make::F
 end
-Adapt.@adapt_structure BatchedModel                          # moves the per-member arrays to the device
+_scalar(m) = m
+_scalar(h::Heterogeneous) = h.base
+BatchedModel(base, params) = BatchedModel(base, params, _custom(_scalar(base)) ? rebuild : _stored)
 Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
-statevars(::Type{BatchedModel{M, NT}}) where {M, NT} = statevars(M)
+statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
 @inline _is_hetero(::BatchedModel) = false                   # allowed in batched init; resolved per-column in the kernel
 
-# The leaf (scalar) model type under a `BatchedModel` base: a scalar model is the leaf; a `Heterogeneous`
-# base resolves (per neuron) to its underlying scalar type; `_resolve_member` rebuilds this type.
-_leaf_model(::Type{M}) where {M <: AbstractNeuronModel} = M
-_leaf_model(::Type{Heterogeneous{M, NT}}) where {M, NT} = M
-
-# The per-(neuron, member) scalar model. Start from the base's per-neuron model `_resolve(base, i)` (the
-# scalar model itself, or the neuron-`i` model of a `Heterogeneous` base), then override each swept field with
-# its per-member value: `params.f[b]` for a length-B override (per member), or `params.f[i, b]` for an N×B
-# override (per neuron and member; e.g. "Δg_K on E only", 0 on I). `@generated` → specialises per (base
-# type, override keys, override ranks); inlines to a plain isbits constructor, GPU-kernel-safe.
-@generated function _resolve_member(bm::BatchedModel{Base, NT}, i, b) where {Base, NT}
-    M = _leaf_model(Base)
-    overkeys = NT.parameters[1]
-    overtypes = NT.parameters[2].parameters
-    args = map(fieldnames(M)) do f
-        k = findfirst(==(f), overkeys)
-        k === nothing ? :(getfield(base_i, $(QuoteNode(f)))) :
-            (overtypes[k] <: AbstractMatrix ? :(@inbounds bm.params.$f[i, b]) : :(@inbounds bm.params.$f[b]))
-    end
-    return quote
-        base_i = _resolve(bm.base, i)
-        $(M)($(args...))
-    end
-end
+# Member values take precedence over per-neuron values, including at the initial voltage.
+@inline _resolve_member(bm::BatchedModel, i, b) = _resolved(bm.make, _resolve(bm.base, i), bm.params, i, b)
 # The kernel ignores an override whose name matches no field and reads the arrays unchecked, so check both here.
 _check_batched_model(m::AbstractNeuronModel, N::Int, B::Int) = _check_hetero(m, N)
 function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
     _check_hetero(bm.base, N)
-    M = _leaf_model(typeof(bm.base))
+    base = _scalar(bm.base)
+    M = typeof(base)
     for (k, a) in pairs(bm.params)
         hasfield(M, k) ||
             throw(ArgumentError("model_overrides: `$k` is not a parameter of $(nameof(M)) (its parameters: $(join(fieldnames(M), ", ")))"))
         (a isa AbstractMatrix ? size(a) == (N, B) : length(a) == B) ||
             throw(DimensionMismatch("model_overrides: `$k` must hold one value per member (B = $B) or an N × B = $N × $B matrix, got $(summary(a))"))
     end
-    # the kernel calls the constructor for every neuron, which has to keep the values
-    N == 0 && return nothing
-    base = bm.base isa Heterogeneous ? bm.base.base : bm.base
-    H = isbits(base) ? M : typeof(on_architecture(CPU(), deepcopy(base)))                  # a constructor may read an array, which a device forbids
-    fields, params = map(x -> map(a -> on_architecture(CPU(), a), x), (ntuple(j -> getfield(base, j), fieldcount(M)), bm.params))
-    for b in 1:B
-        vals = ntuple(fieldcount(H)) do j
-            a = get(params, fieldname(H, j), nothing)
-            a === nothing && return fields[j]
-            return convert(fieldtype(H, j), a isa AbstractMatrix ? argmax(abs, view(a, :, b)) : a[b])     # conversion can keep a zero
-        end
-        _check_keeps(H, vals, "give each member a network with its own model, `batch([nets…])`")
-    end
-    return nothing
+    per_neuron = bm.base isa Heterogeneous ? bm.base.params : (;)
+    return _check_updates(base, bm.params, N, B, per_neuron)
 end
 @inline _resolve(bm::BatchedModel, i, b) = _resolve_member(bm, i, b)
 @inline _resolve(bm::BatchedModel, i) = bm.base
@@ -549,7 +514,7 @@ _init_batched_voltage_model!(V, bm::BatchedModel, v0, ::Type{T}, seed, streams) 
     _init_batched_voltage_model!(V, bm.base, v0, T, seed, streams)
 # With no explicit v0 each cell starts at its own resolved resting potential, so a swept `EL` sets its
 # member's initial condition instead of every column starting at the unswept base's. `_resolve_member`
-# is the same generated function the megakernel uses, so this stays GPU-safe.
+# is the same function the megakernel uses, so this stays GPU-safe.
 @inline _resting_member(bm::BatchedModel, i, b) = _resting(_resolve_member(bm, i, b))
 function _init_batched_voltage_model!(V, bm::BatchedModel, ::Nothing, ::Type{T}, seed, streams) where {T}
     V .= T.(_resting_member.(bm, 1:size(V, 1), reshape(1:size(V, 2), 1, :)))
@@ -607,7 +572,7 @@ function _batched_init(
     # `model_overrides` (a NamedTuple of per-member (B) or per-(neuron,member) (N×B) field arrays) wraps the
     # model in a `BatchedModel`, so any neuron-model parameter can vary per member over the shared connectome.
     # The override arrays must be uploaded to `arch` first, exactly like `syn_overrides`, `input`, and
-    # `streams` below. `@adapt_structure BatchedModel` only rewraps already-device arrays at launch
+    # `streams` below. `adapt` only rewraps already-device arrays at launch
     # (CuArray → CuDeviceArray); it cannot upload a host array, so a host override would reach the GPU kernel
     # as a non-bitstype argument and fail to compile. (`on_architecture` is a no-op on CPU, so a host
     # override only shows up as a failure on a device.)
@@ -618,9 +583,9 @@ function _batched_init(
                 "Give each member its own model (`batch([nets…])`, with mode = :multirun), or merge groups of one model type into a `Heterogeneous` model"
         )
     )
-    model = !swept ? prob.model :
-        BatchedModel(prob.model, map(a -> on_architecture(arch, a isa Number ? fill(a, B) : a), model_overrides))
+    model = !swept ? prob.model : BatchedModel(prob.model, map(a -> a isa Number ? fill(a, B) : a, model_overrides))
     _check_batched_model(model, N, B)
+    swept && (model = BatchedModel(model.base, on_architecture(arch, model.params), model.make))
     state = batched_population(arch, model, N, B)
     str = on_architecture(arch, collect(Int, streams === nothing ? (0:(B - 1)) : streams))
     # guard the per-column data shapes against B (the kernel reads streams[b]/input[i,b] @inbounds)

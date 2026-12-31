@@ -73,3 +73,66 @@ end
     M = _retarget(typeof(m), Base.typesof(values(fields)...), operation)
     return rebuild(M, fields)
 end
+
+# Only overrides need conversion. Never promote an abstract field to the type of a neighbor.
+# Generated: with an array among the fields, Julia 1.12 does not resolve the fields of a closure over `m`.
+@generated function _replace(m::M, changes::NamedTuple{K}) where {M, K}
+    values = [k in K ? :(_field($(fieldtype(M, k)), changes.$k)) : :(getfield(m, $(QuoteNode(k)))) for k in fieldnames(M)]
+    return Expr(:block, Expr(:meta, :inline), :(NamedTuple{$(fieldnames(M))}(($(values...),))))
+end
+
+# A constructor may index or mutate an array. Try it on private host values, never on the model.
+_host_model(m) = isbits(m) ? m : _move_fields(m, adapt(Array, _fields(m)), "Adapt.adapt_structure")
+function _roundtrips(m)
+    return try
+        host = _host_model(m)
+        copy = typeof(host)(values(deepcopy(_fields(host)))...)
+        typeof(copy) === typeof(host) && _same(copy, host)
+    catch e
+        e isa InterruptException && rethrow()
+        false
+    end
+end
+_custom(m) = applicable(rebuild, m, _fields(m))
+_can_update(m) = _custom(m) || _roundtrips(m)
+@noinline function _update_error(m)
+    name = nameof(typeof(m))
+    return ArgumentError(
+        "cannot rebuild $name from its fields because its constructor changes them or does not accept them. " *
+            "Define Dewdrop.rebuild(m::$name, fields) or build separate networks and use mode = :multirun."
+    )
+end
+
+function _setparams(m, nt::NamedTuple)
+    M = typeof(m)
+    for k in keys(nt)
+        hasfield(M, k) ||
+            throw(ArgumentError("sweep parameter `$k` is not a field of $M (its fields: $(join(fieldnames(M), ", ")))"))
+    end
+    fields = _replace(m, nt)
+    fields === _fields(m) && return m
+    _custom(m) && return rebuild(m, fields)::M
+    new = rebuild(M, fields)
+    _roundtrips(m) && _roundtrips(new) || throw(_update_error(m))
+    return new
+end
+
+@inline _column(a, i, b) = @inbounds a[b]
+@inline _column(a::AbstractMatrix, i, b) = @inbounds a[i, b]
+@inline _changes(params, i, b) = map(a -> _column(a, i, b), params)
+@inline _resolved(make, m, params, i, b) = make(m, _replace(m, _changes(params, i, b)))::typeof(m)
+
+# Check requested values as well as the base. A constructor dividing by 100 keeps a zero.
+function _check_updates(m, params, N, B, per_neuron = (;))
+    _custom(m) && return nothing
+    _roundtrips(m) || throw(_update_error(m))
+    host = _host_model(m)
+    cols, cells = adapt(Array, (params, per_neuron))
+    rows = !isempty(cells) || any(a -> a isa AbstractMatrix, cols) ? N : 1
+    for b in 1:B, i in 1:rows
+        base = isempty(cells) ? host : _resolved(_stored, host, cells, i, i)
+        new = _resolved(_stored, base, cols, i, b)
+        _roundtrips(new) || throw(_update_error(m))
+    end
+    return nothing
+end

@@ -1166,7 +1166,8 @@ end
 
 @testitem "a group keeps the number type of its per-neuron values" setup = [Blockbatch] begin
     alg = FixedStep(1.0)
-    fine = Heterogeneous(_Either(1.5, 1.0f0, 50.0); cut = [1.00000001], fraction = [50.0])     # just above `target`
+    Dewdrop.rebuild(m::_Either, fields) = Dewdrop.rebuild(typeof(m), fields)
+    fine = Heterogeneous(_Either(1.5, 1.0f0, 50.0); cut = [1.00000001], fraction = [0.5])     # just above `target`
     plain = _Either(1.5, 1.0f0, 0.0)
     nets = [DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0)) for model in (fine, plain)]
     own = [solve(net, alg; progress = false).spike_count for net in nets]
