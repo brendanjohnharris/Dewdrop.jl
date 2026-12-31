@@ -3,6 +3,12 @@
 
     using Statistics
 
+    using Adapt
+
+    using JLArrays
+
+    include(joinpath(@__DIR__, "host_copies.jl"))
+
     # StreamingFano is the on-device (batched) Fano-factor reducer (TemporalReducers.jl). Its window-boundary
     # schedule is precomputed once per (τ, step) and folded per neuron/member; this checks it against the
     # textbook Fano factor over non-overlapping width-τ windows. Integer step-widths make the binning exact, so
@@ -61,6 +67,18 @@ end
     @test count(fin) > 0.5 * length(ref)                  # sanity: most entries are real Fano factors
 end
 
+@testitem "Fano copies device counts only when a window ends with the run" setup = [TemporalReducers] begin
+    for (storage, steps, copies) in ((Array, 4, 0), (JLArray, 5, 0), (JLArray, 4, 1))
+        m = Dewdrop.StreamingFano(Dewdrop.CPU(), Float64, 1, 1, [2.0], 1.0, steps)
+        for s in 1:steps
+            Dewdrop.update!(m, fill(Float64(s == 1), 1, 1), s)
+        end
+        watched = adapt(_CountCopies, adapt(storage, m))
+        @test only(Dewdrop.result(watched, steps)) == 1.0     # counts [1, 0] have mean and sample variance 1/2
+        @test watched.cum.copies == watched.cum_last.copies == copies
+    end
+end
+
 @testitem "Fano windows hold the steps that start in them" setup = [TemporalReducers] begin
     ks = [1, 2, 3, 5, 7, 25, 100, 333]                    # multiples of dt, in steps
     transient = 37
@@ -83,8 +101,9 @@ end
 @testitem "Fano refuses a window shorter than a step" tags = [:fast] setup = [TemporalReducers] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 50.0))
-    for τ in (0.05, 0.0, -1.0, NaN)
-        @test_throws ArgumentError init(prob, FixedStep(0.1); batch = 1, record = (f = Fano(; taus = [1.0, τ]),))
+    for τ in (0.05, 0.0, -1.0, NaN, NaN32)
+        f = Fano(; taus = (1.0, τ))
+        @test_throws ArgumentError init(prob, FixedStep(0.1); batch = 1, record = (; f))
     end
 end
 
@@ -196,7 +215,10 @@ end
     @test_throws "cannot take step 51: the run was set up for 50 steps" step!(integ)
 end
 
-@testitem "Fano takes widths in Float32 as the decimals they stand for" tags = [:fast] setup = [TemporalReducers] begin
+@testitem "Fano reads narrow widths as decimals and preserves Float64 widths" tags = [:fast] setup = [TemporalReducers] begin
+    τ = prevfloat(0.1)
+    @test Fano(; taus = (Float16(0.1), 0.1f0, τ)).taus == [0.1, 0.1, τ]
+
     m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 1.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
     for dt in (1 // 100, 1 // 20, 1 // 10, 3 // 10), D in (Float32, Float64)
         widths = [12 // 10, 3 // 2, 5 // 2, 47 // 10, 10 // 1]

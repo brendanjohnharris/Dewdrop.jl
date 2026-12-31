@@ -74,6 +74,19 @@
             fired = solve(net, FixedStep(T(dt)); backend = Turbo(), record = (spikes = Spikes(),), progress = false).record.spikes.data
             @test all(row -> findall(row) == steps, eachrow(fired))
         end
+
+        @testset "a long timer decreases while an idle timer stays at zero" begin
+            tref = T(2^26 * dt)                              # one step is smaller than the spacing in Float32
+            for model in (lif, adex)
+                net = DewdropNetwork(model(tref), 2; input = T[0, 1.0e7], tspan = (0, 2dt))
+                integ = init(net, FixedStep(T(dt)); backend = Turbo())
+                step!(integ)
+                @test integ.state.state.refrac == T[0, tref]
+                step!(integ)
+                @test iszero(integ.state.state.refrac[1])
+                @test 0 < integ.state.state.refrac[2] < tref
+            end
+        end
     end
 
     # COBA is handled too (the kernel reads gtot)
@@ -104,6 +117,27 @@
             return sum(ss.spike_count)
         end
         @test allunique(fired)                           # the inputs arrive
+    end
+
+    @testset "Turbo adds currents and conductances in Float32" begin
+        a, x = Float32(2^24), 2.0^24 + 1
+        m = LIF(1.0f0, 0.0f0, 2.0f0, 0.0f0, 1.0f0, 0.0f0)
+        stimuli = (
+            ConstantCurrent(x), FunctionalConductance(t -> 1.0; Erev = x), FunctionalConductance(t -> x; Erev = 0.0),
+        )
+        net = DewdropNetwork(m, 1; input = -2a, tspan = (0, 1), stimuli)
+        record = (; i = Trace(:itot), g = Trace(:gtot))
+        r = solve(net, FixedStep(1.0f0); backend = Turbo(), record, progress = false).record
+        @test only(r.i.data) == 0                         # both the constant and the reversal current round to a
+        @test only(r.g.data) == a
+    end
+
+    @testset "Turbo rounds a kick before adding it to a Float32 voltage" begin
+        m = LIF(; τ = 1.0f0, EL = 0.0f0, Vθ = 2.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
+        kick = FunctionalKick(t -> 2.0^24 + 1)             # rounds to 2^24 in Float32
+        net = DewdropNetwork(m, 1; input = 0.0f0, tspan = (0, 1), stimuli = kick)
+        sol = solve(net, FixedStep(1.0f0); backend = Turbo(), v0 = -2.0f0^24, progress = false)
+        @test only(sol.state.state.V) == 0
     end
 
     @testset "Turbo with an input from the first step on" begin

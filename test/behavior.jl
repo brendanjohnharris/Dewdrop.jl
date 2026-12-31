@@ -13,6 +13,17 @@
         @refractory tref
     end
 
+    @neuron WideRefracLIF begin
+        @parameters τ = 1.0f0
+        @state V refrac
+        @asymptote I
+        @resistance 1
+        @timeconstant τ
+        @threshold V ≥ 1
+        @reset 0.0f0
+        @refractory 1000.0
+    end
+
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
 
     @testset "CommonSolve verb interface" begin
@@ -120,12 +131,49 @@
         @test Dewdrop._refrac_arm(1.9995, 1.0) == 2.0 && Dewdrop._refrac_arm(Inf, 0.1) == Inf
         @test Dewdrop._refrac_arm(0.0, 0.1) === 0.0
         @test Dewdrop._refrac_arm(2, 0.1f0) isa Float32                # a hook may return any number type
+        @test Dewdrop._refrac_arm(Dewdrop.refractory(WideRefracLIF()), 0.01f0) isa Float32
         for (tref, dt, held) in (                                      # each quotient is exact, and above what rounding can add
                 (64.0000152587890625f0, 1 / 128.0f0, 8193), (131072.03125f0, 1.0f0, 131_073),
                 (Float16(256.5), Float16(1), 257), (Float16(4.008), Float16(1 / 32), 129), (Float16(1.0e-7), Float16(8), 1),
             )
             @test Dewdrop._refrac_arm(tref, dt) == held * dt
         end
+    end
+
+    @testset "a spike sets a whole number of steps and the timer counts down" begin
+        lif(tref) = LIF(; τ = 1, EL = 0, Vθ = 1, Vr = 0, R = 1, tref)
+        for (model, dt, held) in (
+                (lif(Float16(142.56)), Float16(0.297), 480),
+                (lif(Float16(0.6)), Float16(0.2), 3),
+                (lif(2051.1f0), 0.129f0, 15_900),
+                (WideRefracLIF(), 0.01f0, 100_000),
+                (lif(-2.0), 1.0, 0),
+                (lif(419430.71875f0), 0.025f0, 16_777_228),
+            )
+            net = DewdropNetwork(model, 1; input = oftype(dt, 1000), tspan = (0, 2dt))
+            integ = init(net, FixedStep(dt))
+            step!(integ)
+            @test only(integ.spiked)
+            @test only(integ.state.state.refrac) == held * dt
+            step!(integ)
+            @test only(integ.spiked) == (held == 0)
+            held > 0 && @test 0 < only(integ.state.state.refrac) < held * dt
+        end
+    end
+
+    @testset "an idle Float16 timer stays at zero and an undefined one keeps the neuron silent" begin
+        lif = LIF(; τ = 1, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = Float16(NaN))
+        net = DewdropNetwork(lif, 2; input = Float16[0, 3], tspan = (0, 2))
+        sol = solve(net, FixedStep(Float16(1)))
+        @test sol.spike_count == [0, 1]
+        @test iszero(sol.state.state.refrac[1])
+        @test isnan(sol.state.state.refrac[2])
+    end
+
+    @testset "the refractory timer keeps its number type, and the soft one snaps to whole steps" begin
+        @test Dewdrop._refrac_arm(2.0, 0.1f0) isa Float32
+        @test Dewdrop._soft_tick(16384.00390625f0, 1.0f0) == 16383               # rounding grows with the time that is left
+        @test Dewdrop._soft_tick(Float16(255.5), Float16(1)) == 254
     end
 
     @testset "a long refractory period ends in `Float16` too" begin

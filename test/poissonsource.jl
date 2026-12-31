@@ -7,6 +7,26 @@
     # `drive!` builder verb.
 
     _lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+
+    if Threads.nthreads() > 1
+        @testset "a drive scatters without starting tasks when the batch fills the threads" begin
+            n = 32 * ceil(Int, sqrt(Threads.nthreads()))
+            ext = fixed_prob(Dewdrop.CPU(), n, n, 1.0; weight = 1.0, delay = steps(1), seed = 1)
+            function step_bytes(g)
+                step!(g)
+                return @allocated step!(g)
+            end
+            for projection in (
+                    PoissonSource(DeltaSynapse(), ext; rate = 1000.0),
+                    SpikeSourceArray(DeltaSynapse(), ext, fill(true, n, 2)),
+                )
+                net = DewdropNetwork(_lif(), n; input = 0.0, tspan = (0.0, 2.0), projection)
+                g = Dewdrop._init(net, FixedStep(1.0), false)
+                @test step_bytes(g) == 0
+                @test all(==(1), g.spike_count)              # every source fires and its first spike arrives
+            end
+        end
+    end
 end
 
 @testitem "PoissonSource: core decorator + attachment" tags = [:fast] setup = [Poissonsource] begin
@@ -84,6 +104,22 @@ end
             @test held(r) ≈ r.total.data
             b = solve(prob, FixedStep(dt); batch = 2, record = rec).record
             @test all(b[v].data[:, c, :] ≈ r[v].data for v in vars, c in 1:2)
+        end
+    end
+end
+
+@testitem "a source decays a unit event in the precision of the neurons" setup = [Poissonsource] begin
+    ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 1.0f0, 1)]; npre = 1, npost = 1)
+    lif = convertfloat(Float32, _lif())
+    decay = exp(-1.0f0 / 0.03f0)                          # rounding the time constant after division changes the decay
+    for (syn, var) in ((CurrentSynapse(0.03), :Isyn), (ConductanceSynapse(0.03, 0.0), :g))
+        record = (; held = Trace(var; projection = 1))
+        for projection in (PoissonSource(syn, ext; rate = 1000), SpikeSourceArray(syn, ext, trues(1, 2)))
+            net = DewdropNetwork(lif, 1; input = 0.0f0, tspan = (0, 2), projection)
+            for batch in (nothing, 2)
+                held = solve(net, FixedStep(1.0f0); batch, record, progress = false).record.held.data
+                @test vec(held) ≈ repeat([0.0f0, decay]; inner = something(batch, 1)) rtol = 4eps(Float32)
+            end
         end
     end
 end

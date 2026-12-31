@@ -3,6 +3,8 @@
 
     using JLArrays
 
+    include(joinpath(@__DIR__, "host_copies.jl"))
+
     # Event-driven pair-based STDP. A plastic projection carries its OWN mutable per-edge
     # weights (CSR-parallel, leaving the shared SparseCSR immutable) plus pre/post eligibility traces.
     # The weight update rides the existing edge-parallel scatter (per-edge, no atomics on the weight);
@@ -121,6 +123,13 @@ end
     end
 end
 
+@testitem "STDP downloads the targets just once to size the delay ring" tags = [:fast] setup = [Plasticity] begin
+    rule = STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0)
+    post = _CountCopies(adapt(JLArray, [1]))
+    @test Dewdrop._fit_ring(rule, post, [0.5], 1) == Dewdrop._fit_ring(rule, [1], [0.5], 1)
+    @test post.copies == 1
+end
+
 # Learned weights can exceed the initial ones by orders of magnitude, while the range of the delay ring is fixed at `init`.
 @testitem "STDP: the delay ring holds the largest weights" setup = [Plasticity] begin
     @testset "STDP: the delay ring holds the largest weights ($T, rule in $R, wmin = $lo, wmax = $hi)" for (T, R) in
@@ -157,6 +166,26 @@ end
         Dewdrop.plastic_scatter!(syn, trues(2000), 0)
         @test syn.weight == conn.weight
         @test Dewdrop.collect_due!(syn.base.buf, 1)[1] == 1.0
+    end
+end
+
+@testitem "the STDP limits leave room for updates and starting weights" tags = [:fast] setup = [Plasticity] begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    silent = (2, 1, 0.0, 1)
+    weak = [(2, 1, 2.0^-10, 1)]
+    for (edges, Aplus, Aminus, room) in (
+            (fill(silent, 3), 1.25, 0.0, 1.25 * 2^19),
+            (weak, 1.0, 0.0, 2^19),
+            (weak, 0.0, 1.0, 2^19),
+            ([fill(silent, 2049); (1, 2, 1.25, 1)], 0.0, 0.0, 1.25 * 2^9),
+        )
+        plasticity = STDP(; Aplus, Aminus, τplus = 20.0, τminus = 20.0)
+        conn = SparseCSR(Dewdrop.CPU(), edges; npre = 2, npost = 2)
+        projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity)
+        net = DewdropNetwork(m, 2; input = 0.0, tspan = (0.0, 1.0), projection)
+        rule = only(init(net, FixedStep(1.0)).syns).rule
+        @test -Inf < rule.wmin ≤ -room
+        @test room ≤ rule.wmax < Inf
     end
 end
 

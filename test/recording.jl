@@ -168,7 +168,9 @@ end
         @test susceptibility(ro; name = :p) == susceptibility(ro; name = :s)
         @test power_spectrum(ro; name = :p) == power_spectrum(ro; name = :s)
         @test power_spectrum(ro; name = :v) == power_spectrum(ro.record.v.data; dt = ro.dt)
-        @test_throws "holds no spikes" raster(ro; name = :p)
+        for name in (:p, :a, :v)
+            @test_throws "holds no spikes" raster(ro; name)
+        end
         @test_throws "holds no spikes" susceptibility(ro; name = :a)      # one row: the synchrony of the neurons is lost
 
         B = 3                                             # the batched path mirrors the scalar one

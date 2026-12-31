@@ -38,6 +38,7 @@ end
 end
 
 @testitem "integer parameters of a synapse become floats" tags = [:fast] setup = [Synapses] begin
+    @test ConductanceSynapse(; τ = UInt(2), Erev = -1 // 2) === ConductanceSynapse(2.0, -0.5)
     dual = (; τr = 1, τd = 5, Erev = 0)
     synapses = (
         (CurrentSynapse, (; τ = 5)), (ConductanceSynapse, (; τ = 5, Erev = 0)),

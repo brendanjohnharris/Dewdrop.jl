@@ -79,14 +79,15 @@
     end
 
     @testset "a rate may be a dual number, although a Poisson draw has no gradient" begin
-        function spikes(rate)
-            m = LIF(; τ = 1.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
-            net = DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 1.0), stimuli = InhomogeneousPoisson(rate; weight = 0.1))
-            return only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 1.0)).spike_count)
+        function spikes(rate, T = Float64)
+            m = LIF(; map(T, (; τ = 1, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = 0))...)
+            net = DewdropNetwork(m, 1; input = T(0), tspan = (0, 1), stimuli = InhomogeneousPoisson(rate; weight = 0.1))
+            return only(solve(net, FixedStep(T(0.125)); backend = Differentiable(; β = T(1))).spike_count)
         end
         for form in (identity, r -> fill(r, 1, 8), r -> (t -> r))
             @test spikes(form(2.0)) > 0 && ForwardDiff.derivative(spikes ∘ form, 2.0) == 0
         end
+        @test spikes(t -> ForwardDiff.Dual(2.0, 1.0), Float32) == spikes(t -> 2.0, Float32)
     end
 
     @testset "a refractory period is a whole number of steps, which has no gradient" begin
@@ -109,6 +110,29 @@
         spike(R) = 1 / (1 + exp(-R * (1 - exp(-1))))
         @test timers(1.0) ≈ 5 * spike(1.0) .- (0:2)
         @test ForwardDiff.derivative(timers, 1.0) ≈ fill(5 * ForwardDiff.derivative(spike, 1.0), 3)
+    end
+
+    @testset "a partial spike keeps fractions of a step beyond rounding" begin
+        for (tref, armed, remaining) in (
+                (2, 1.75, 0.75), (2, 1.0005, 0.0), (2, 1.0015, 0.0015),
+                (32_768, 16384.00390625f0, 16383.0f0),
+                (32_768, 16384.005859375f0, 16383.005859375f0),
+                (10_000, 5000.00146484375f0, 4999.0f0),
+                (511, Float16(255.5), Float16(254)),
+            )
+            T = typeof(armed)
+            p = Float64(armed) / tref
+            EL = T(log(p / (1 - p)))                         # a spike of size p at rest
+            m = LIF(; τ = 1, EL, Vθ = 0, Vr = 0, R = 1, tref)
+            net = DewdropNetwork(m, 1; input = zero(T), tspan = (0, 2))
+            integ = init(net, FixedStep(one(T)); backend = Differentiable(; β = 1.0))
+            step!(integ)
+            @test only(integ.state.state.refrac) ≈ armed rtol = 1.0e-12
+            step!(integ)
+            spike = iszero(remaining) ? 0.5 : 0.0             # reset is at threshold
+            @test only(integ.spiked) == spike
+            @test only(integ.state.state.refrac) ≈ remaining + spike * tref rtol = 1.0e-12
+        end
     end
 
     @testset "a spike holds the neuron until the refractory time is over" begin

@@ -10,6 +10,24 @@
     # (seed, step, neuron): pure, allocation-free, GPU-safe, reproducible.
 
     _meanvar(x) = (μ = sum(x) / length(x); (μ, sum(y -> (y - μ)^2, x) / length(x)))
+
+    struct _WideTau <: Dewdrop.AbstractNeuronModel
+        τ::Float64
+    end
+
+    Dewdrop.float_type(::_WideTau) = Float32
+
+    Dewdrop.statevars(::Type{_WideTau}) = (:V, :refrac)
+
+    Dewdrop._tau(m::_WideTau) = m.τ
+
+    Dewdrop.membrane_step(m::_WideTau, V, gtot, itot, dt) = V + dt * (itot - V) / Float32(m.τ)
+
+    Dewdrop.threshold(::_WideTau, V::Float32) = V ≥ 1.0f0
+
+    Dewdrop.reset_value(::_WideTau) = 0.0f0
+
+    Dewdrop.refractory(::_WideTau) = 0.0f0
 end
 
 @testitem "draw_normal (counter-based Gaussian)" tags = [:fast] setup = [Noise] begin
@@ -47,6 +65,11 @@ end
         @test @allocated(Dewdrop.draw_normal(Float32, UInt64(0x1234), 2, 3)) == 0
         @test @allocated(Dewdrop.draw_normal(Float64, UInt64(0x1234), 2, 3)) == 0
     end
+end
+
+@testitem "white noise keeps the voltage at threshold in Float32 with a Float64 time constant" tags = [:fast] setup = [Noise] begin
+    net = DewdropNetwork(_WideTau(1.0), 2; input = Float32[0, 2], tspan = (0, 1), noise = WhiteNoise(0.01))
+    @test solve(net, FixedStep(1.0f0); backend = Fused(), progress = false).spike_count == [0, 1]
 end
 
 @testitem "WhiteNoise OU stationary variance (exact, dt-invariant)" tags = [:fast] setup = [Noise] begin

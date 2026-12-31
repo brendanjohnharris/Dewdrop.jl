@@ -108,29 +108,60 @@
             @test !threads(m, 256 * nt; synapses = (CurrentSynapse(; τ = 5.0),))
             @test !threads(m, 2; synapses = fill(DeltaSynapse(), 32))             # nor does the decision itself allocate
             if nt > 1                                            # and they do start where they pay
+                group = 192 * nt
+                @test !threads(MultiModel([adex, adex], [group, group]), 2 * group)
+                @test threads(adex, 2 * group)
                 many = 4000 * (10 + nt)
                 @test threads(m, many) && threads(m, many; synapses = (coba,))
                 @test threads(adex, 256 * nt) && threads(m, 256 * nt; drive = PoissonDrive(; rate = 1.0, weight = 0.1))
+            else
+                @test !threads(adex, 1024)
             end
             half = LIF(; map(Float16, (; τ = 20, EL = 0, Vθ = 20, Vr = 0, R = 1, tref = 2))...)
             varied(key) = Heterogeneous(m; key => fill(getfield(m, key), 8))
-            function pays(model; synapses = (), input = 0.0)     # for any number of neurons and threads
+            function pays(model; synapses = (), input = 0.0, stimuli = nothing)
                 projections = map(s -> Projection(s, Dewdrop._empty_csr(Dewdrop.CPU(), 8)), synapses)
-                g = init(DewdropNetwork(model, 8; input, tspan = (0.0, 1.0), projections), FixedStep(0.1))
+                g = init(DewdropNetwork(model, 8; input, tspan = (0.0, 1.0), projections, stimuli), FixedStep(0.1))
                 return (N, nt) -> Dewdrop._threads_pay(g.model, g.syns, g.stimuli, N, nt)
             end
             each(arrays) = [f for a in arrays for f in (pays(m; input = a), pays(Heterogeneous(m; EL = a)))]
-            cheap = (pays.((m, varied(:Vθ), varied(:EL)))..., each((ones(8), ones(Int, 8), range(0.0, 1.0; length = 8), 1:8, view(ones(8, 2), :, 2)))...)
+            cheap = (
+                pays.((m, varied(:Vθ), varied(:EL), varied(:Vr)))...,
+                pays(Dewdrop.convertfloat(Float32, m); input = 0.0f0),
+                each((ones(8), ones(Int, 8), range(0.0, 1.0; length = 8), 1:8, view(ones(8, 2), :, 2)))...,
+            )
             slow = (view(ones(8), [1:8;]), Real[ones(8);], Union{Float32, Float64}[ones(8);])      # these may take long to read
-            costly = (pays.((adex, half, Heterogeneous(adex; b = fill(80.0, 8))))..., each(slow)...)
-            middling = (pays.(varied.((:τ, :R, :tref)))..., pays(m; synapses = (coba,)))
+            ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 0.5, 1)]; npre = 1, npost = 8)
+            source = PoissonSource(DeltaSynapse(), ext; rate = 1.0)
+            replay = SpikeSourceArray(DeltaSynapse(), ext, trues(1, 10))
+            costly = (
+                pays.((adex, half, Heterogeneous(adex; b = fill(80.0, 8))))..., each(slow)...,
+                pays(Heterogeneous(m; Vθ = fill(m.Vθ, 8), EL = Real[ones(8);])),
+                pays(m; synapses = (source,)), pays(m; synapses = (DeltaSynapse(), replay)),
+                pays(m; stimuli = ConstantCurrent(1.0)),
+            )
+            middling = (
+                pays.(varied.((:τ, :R, :tref)))..., pays(m; synapses = (coba,)),
+                pays(Heterogeneous(m; Vθ = fill(m.Vθ, 8), τ = fill(m.τ, 8))),
+            )
             for nt in (2, 4, 8, 16, 32, 64, 128)
                 @test !any(f -> f(256 * nt - 1, nt), (cheap..., costly..., middling...))
                 @test all(f -> f(256 * nt, nt), costly)
                 @test all(f -> f(max(256 * nt, 1000 * (10 + nt)), nt), middling)
                 @test !any(f -> f(1000 * (10 + nt), nt), cheap) && all(f -> f(4000 * (10 + nt), nt), cheap)
             end
-            kinds = (DeltaSynapse(), CurrentSynapse(; τ = 5.0), CurrentSynapse(; τ = 5.0f0), coba, FrozenDualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0))
+            delta, current = DeltaSynapse(), CurrentSynapse(; τ = 5.0)
+            dual = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
+            frozen = FrozenDualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
+            @testset "each projection adds work and a conductance adds more" begin
+                first_threaded(f) = first(n for n in 512:64:65536 if f(n, 4))
+                starts(synapses...) = first_threaded(pays(m; synapses))
+                @test first_threaded(pays(adex)) < starts(current, coba) < starts(coba)
+                @test starts(coba) == starts(dual)
+                @test starts(coba) < starts(delta, delta) < starts(delta) < starts()
+                @test starts(current) == starts(delta) == starts(frozen)
+            end
+            kinds = (delta, current, CurrentSynapse(; τ = 5.0f0), coba, frozen)
             many = pays(m; synapses = [kinds[mod1(j, 5)] for j in 1:40])
             bytes(f, N, nt) = @allocated f(N, nt)
             foreach(N -> bytes(many, N, 2), (128, 4096))

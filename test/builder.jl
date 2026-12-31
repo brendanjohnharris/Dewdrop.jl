@@ -111,6 +111,8 @@ end
         alone(model, n; input = 0.3) = counts(DewdropNetwork(model, n; input, tspan = (0.0, 200.0)))
         E = Heterogeneous(lif(); Vθ = [-50.0, -52.0, -54.0])
         I = Heterogeneous(lif(; τ = 10.0); Vθ = Float32[-56, -58])       # another float type than the model's
+        E32 = Heterogeneous(lif(); Vθ = Float32[-50, -52, -54])
+        @test eltype(mk(E32, I).model.params.Vθ) === Float64
         for (e, i) in ((E, I), (E, lif()), (lif(), I))
             net = mk(e, i)
             @test net.model isa Heterogeneous{LIF{Float64}}              # one group, so one launch
