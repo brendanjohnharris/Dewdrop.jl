@@ -298,7 +298,7 @@ Base.@constprop :aggressive function _init(
     state = Population(arch, prob.model, N)                 # type-stable (names from model type)
     _init_voltage_model!(state.state.V, prob.model, v0, T, v0_seed)   # refrac stays 0; per-group EL via _resting
     # `spiked`/`spike_count` eltype is Bool/Int for every backend (bit-identical), except the
-    # `Differentiable` backend, which accumulates a real-valued surrogate spike (eltype = state float).
+    # `Differentiable` backend, which carries spike derivatives in the state float type.
     ST = _spiked_eltype(bk, T)
     CT = _count_eltype(bk, T)
     spiked = fill!(allocate(arch, ST, N), zero(ST))

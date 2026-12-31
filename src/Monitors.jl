@@ -129,10 +129,14 @@ _step_limit(m::Union{PerUnitMonitor, AggMonitor}, nsteps) = max(nsteps, size(m.b
 @inline _closebin!(w, ::SpikeSrc, bin) = nothing
 @inline _closebin!(w, src, bin) = (w ./= bin; nothing)
 
+# A spike raster holds events, even when the count and aggregates carry derivatives.
+@inline _samples(src, vals) = vals
+@inline _samples(m::PerUnitMonitor, integ) = _samples(m.src, _select(_read(m.src, integ), m.idx))
+
 @inline function record!(m::PerUnitMonitor, integ)
     m.bin > 1 && return _record_binned!(m, integ)
     _due(m, integ) || return nothing
-    @inbounds view(m.buf.window, :, _wcol(m.buf)) .= _select(_read(m.src, integ), m.idx)
+    @inbounds view(m.buf.window, :, _wcol(m.buf)) .= _samples(m, integ)
     _advance!(m.buf)
     return nothing
 end
@@ -143,7 +147,7 @@ end
     _room(m) || return nothing
     r = integ.n % m.bin
     w = @inbounds view(m.buf.window, :, _wcol(m.buf))
-    vals = _select(_read(m.src, integ), m.idx)
+    vals = _samples(m, integ)
     r == 0 ? (w .= vals) : (w .+= vals)
     if r == m.bin - 1
         _closebin!(w, m.src, m.bin)

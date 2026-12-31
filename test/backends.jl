@@ -186,11 +186,13 @@ end
     prob = DewdropNetwork(m, 3; input = 0.5, tspan = (0.0, 20.0))
     for spec in (Trace(:itot), Aggregate(Trace(:itot), :sum), Aggregate(Trace(:gtot), :mean))
         @test_throws ArgumentError solve(
-            prob, FixedStep(0.1); backend = Differentiable(), record = (r = spec,)
+            prob, FixedStep(0.1); backend = Differentiable(; smooth = true), record = (r = spec,)
         )
+        recorded(bk) = solve(prob, FixedStep(0.1); backend = bk, record = (r = spec,)).record.r.data
+        @test recorded(Differentiable()) == recorded(Serial())
     end
     @test solve(
-        prob, FixedStep(0.1); backend = Differentiable(),   # a non-accumulator aggregate is fine
+        prob, FixedStep(0.1); backend = Differentiable(; smooth = true),   # a non-accumulator aggregate is fine
         record = (r = Aggregate(Trace(:V), :mean),)
     ) isa Any
 end

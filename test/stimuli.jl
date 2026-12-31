@@ -786,7 +786,7 @@ end
     for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
         @test vec(solve(net, FixedStep(0.125); progress = false, kw...).spike_count) == [1]
     end
-    @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0)).spike_count) ≈ 1 / (1 + exp(-0.5))
+    @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0, smooth = true)).spike_count) ≈ 1 / (1 + exp(-0.5))
 end
 
 @testitem "turning noise off keeps the whole voltage until the threshold check" tags = [:fast] setup = [Stimuli] begin
@@ -845,7 +845,7 @@ end
         function count(stimuli; input = 0.0f0, EL = 0.0f0, v0 = EL, Vθ = 0.0f0, β = 1.0f0)
             m = LIF(1.0f0, EL, Vθ, 0.0f0, 1.0f0, 0.0f0)
             net = DewdropNetwork(m, 1; input, stimuli, tspan = (0, 1))
-            return only(solve(net, FixedStep(1.0f0); backend = Differentiable(; β), v0, progress = false).spike_count)
+            return only(solve(net, FixedStep(1.0f0); backend = Differentiable(; β, smooth = true), v0, progress = false).spike_count)
         end
         @test count(ConstantCurrent(x); input = -a) == 0.5f0
         @test count(FunctionalKick(t -> x); v0 = -a) == 0.5f0

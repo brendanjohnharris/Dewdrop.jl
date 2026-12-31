@@ -1,29 +1,10 @@
-# * Differentiable execution backend (surrogate-gradient SNN).
-#
-# `backend = Differentiable()` makes a CPU forward pass automatically differentiable so a scalar loss
-# can be back-propagated to the model parameters through the whole time loop (gradient-based fitting and
-# surrogate-gradient training). It is a separate step path, so the default `_fused_unit!` / `_tight_step!`
-# carry none of its cost.
-#
-# Only two things differ from the ordinary step:
-#   1. the discontinuous spike (hard threshold + reset + integer count) becomes a smooth fast-sigmoid
-#      surrogate + soft reset + real-valued count (this file);
-#   2. `spiked` / `spike_count` take the state float type so a `Dual`/`Active` eltype flows (Backends.jl
-#      `_spiked_eltype` / `_count_eltype`, wired through `init`).
-# The eltype-genericity needed for AD is already in the engine: `float_type(model)` flows to every state
-# column via `Population`/`allocate`, so a `Dual`-typed model gives a `Dual`-typed run with no further
-# change. Pair with `ForwardDiff` (few parameters) or `Enzyme` reverse-mode (many; the scalable path).
-#
-# The surrogate-weighted scatter (`slots += weight·s_pre`, `_surrogate_scatter!` below) makes synaptic
-# weights trainable in connected / recurrent nets: build the connectome with a `Dual`/`Active` weight eltype
-# and the gradient flows to the weights (and, through `s_pre`, back to the presynaptic voltages).
+# * Surrogate gradients on the CPU
 
-# the surrogate: a smooth, in-[0,1] replacement for the Heaviside threshold at the model's Vθ
 """
     threshold_voltage(model) -> V
 
-The voltage the surrogate spike centres on (the model's spike threshold). Default models: `LIF`/`AdaptLIF`
-fire at `Vθ`, `AdEx` at `Vpeak`. Define a method for a custom model to make it trainable.
+The voltage at the center of the surrogate spike. This is `Vθ` for `LIF` and `AdaptLIF`, and `Vpeak`
+for `AdEx`. Define it for a custom model alongside [`threshold`](@ref), which decides when it fires.
 """
 function threshold_voltage end
 @inline threshold_voltage(m::LIF) = m.Vθ
@@ -37,6 +18,9 @@ function threshold_voltage end
     ArgumentError("training has no derivative rule for $(typeof(y)). Load ForwardDiff or Enzyme, and run Pkg.resolve() if one is loaded already.")
 )
 @inline _primal(x) = x
+
+# Round the decay coefficients at the same precision as Serial.
+@inline _syn_dt(::Differentiable{T, false}, dt) where {T} = _primal(dt)
 
 # Exponentiate only nonpositive arguments. Even a finite exp(-x) can overflow when
 # multiplied by the incoming derivative before the reciprocal is differentiated.
@@ -68,8 +52,7 @@ end
     return ifelse(abs(r1 - counted) ≤ dt / 1000 + 2 * eps(typeof(r)) * r, counted, max(r1, zero(r1)))
 end
 
-# One surrogate per-neuron step. Identical to `_fused_unit!` up to the spike block (marked below), which
-# swaps the hard threshold + reset + integer count for the smooth surrogate + soft reset + real count.
+# The optional smooth step keeps the original fused order of inputs and fractional reset.
 @inline function _diff_unit!(V, refrac, spiked, spike_count, stimuli, syns, m, dt, n, t, aux, β, i)
     @inbounds begin
         v0 = V[i]
@@ -102,63 +85,90 @@ end
     return nothing
 end
 
-"""
-    _surrogate_scatter!(buf, conn, spiked, now)
+# Use the model's exact reset and jump, including when v - (v - Vr) would round away Vr.
+@inline function _hard_reset(m, v, w, r, dt, β)
+    free = r ≤ zero(r)
+    fired = free & threshold(m, _threshold_input(m, v))
+    y = _logistic(β * (v - threshold_voltage(m)))
+    s = free ? _with_gradient(oftype(v, fired), oftype(v, y)) : zero(v)
+    vr = reset_value(m)
+    v1 = _with_gradient(ifelse(fired, vr, v), v - s * (v - vr))
+    w1 = _with_gradient(_spike_aux(m, w, fired), _diff_spike_aux(m, w, s))
+    r1 = fired ? _refrac_arm(_primal(refractory(m)), _primal(dt)) : _primal(r)
+    return v1, w1, r1, s
+end
+@inline _threshold_input(m, v) = v
 
-Deposit `weight·s_pre` into the delay ring, ungated: the seam that makes synaptic weights trainable
-in a connected network.
-
-The regular `scatter!` gates on `spiked[pre] || continue`, a branch a real-valued or `Dual`
-surrogate spike cannot take. Here `iszero(s)` short-circuits only the exact zeros, which for a
-logistic surrogate means the refractory-gated rows and the far-subthreshold ones that underflow. A
-quiescent neuron just below threshold still carries a tiny non-zero `s`, so this walks most rows on
-most steps: the cost is O(edges) per step rather than O(spikes·degree). That is acceptable for the
-small networks this backend targets, and a magnitude threshold would recover the sparsity at the
-price of dropping small gradient contributions.
-
-The walk is serial per edge, so it needs no atomics and stays AD-safe (the differentiable path is
-CPU-only and single-threaded). It differentiates through both `weight[e]`, giving trainable synapses
-when the connectome weight has a `Dual`/`Active` eltype, and the presynaptic surrogate spike `s_pre`,
-so gradients reach the presynaptic voltages; the scatter's adjoint is a gather, which the AD handles
-implicitly.
-"""
+# Only a fixed-point ring without derivatives can skip a silent neuron. In reverse mode
+# even an exact zero can carry a derivative back to the presynaptic voltage.
 @inline function _surrogate_scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer)
-    # A `Dual`/`Active` run gets a value ring (`_ring_eltype`), so `_fp_quantise` is the identity here
-    # and the gradient flows through untouched; rounding to fixed point would kill it. This path is
-    # CPU-serial anyway, so it is already order-deterministic and gains nothing from quantisation.
-    slots, L, scale = buf.slots, buf.L, buf.scale
-    rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
-    n = Int(now)
+    isempty(conn.weight) && return nothing
     @inbounds for pre in eachindex(spiked)
         s = spiked[pre]
-        iszero(s) && continue
-        for e in rowptr[pre]:(rowptr[pre + 1] - 1)
-            slots[post[e], mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e] * s, scale)
+        eltype(buf.slots) <: Integer && iszero(s) && continue
+        for e in conn.rowptr[pre]:(conn.rowptr[pre + 1] - 1)
+            deposit!(buf, now, conn.post[e], conn.weight[e] * s, conn.delay[e])
         end
     end
     return nothing
 end
-@inline _surrogate_propagate!(syn::AbstractSynapseState, integ) = (_surrogate_scatter!(syn.buf, syn.conn, integ.spiked, integ.n); nothing)
-@inline _surrogate_propagate_all!(s::Tuple, integ) = _foreach_tuple!(_surrogate_propagate!, s, integ)
+@inline _surrogate_propagate!(syn::AbstractSynapseState, integ) =
+    _surrogate_scatter!(syn.buf, syn.conn, integ.spiked, integ.n)
 
-# Surrogate dense pass: single-threaded (clean for AD; the differentiable nets are small), then the
-# surrogate-weighted scatter (a no-op for an unconnected population; the trainable-synapse seam for a
-# connected one) and monitors. Mirrors `_tight_step!`.
-function _diff_step!(integ::DewdropIntegrator)
+# The numerical cutoff must not cancel the derivative of V - Vpeak on a firing step.
+@inline _training_V(m, args...) = _step_V(m, args...)
+@inline function _training_V(m::AdEx, args...)
+    v = _adex_voltage(m, args...)
+    return _with_gradient(_adex_cutoff(m, v), v)
+end
+
+# Accumulate both components together without allocating a vector of pairs.
+@inline _training_gtot!(g, I, stimuli, V, m, n, t, dt) =
+    _foreach_tuple!(_training_conductance!, stimuli, g, I, V, m, n, t, dt)
+@inline function _training_conductance!(s, g, I, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:conductance) || return nothing
+    @inbounds for i in eachindex(V)
+        Δg, Δi = _cond_bc(s, m, V[i], i, n, t, dt)
+        g[i] += Δg
+        I[i] += Δi
+    end
+    return nothing
+end
+
+# Use Serial's order of additions even for several jumps, conductances or noises in one step.
+function _diff_step!(backend::Differentiable{T, false}, integ) where {T}
+    run_phase!(Val(:deliver), integ)
+    _integrate!(integ, _training_gtot!, _training_V)
+    st = integ.state.state
+    aux = _aux_col(st, integ.model)
+    @inbounds for i in eachindex(st.V)
+        v, w, r, s = _hard_reset(integ.model, st.V[i], _aux_read(aux, i), st.refrac[i], integ.dt, backend.β)
+        st.V[i] = v
+        st.refrac[i] = r
+        _aux_write!(aux, w, i)
+        integ.spiked[i] = s
+        integ.spike_count[i] += s
+    end
+    return nothing
+end
+
+function _diff_step!(backend::Differentiable{T, true}, integ) where {T}
     st = integ.state.state
     m = integ.model
     V, refrac, spiked, spike_count = st.V, st.refrac, integ.spiked, integ.spike_count
     stimuli, syns, dt, n = integ.stimuli, integ.syns, integ.dt, integ.n
     t, aux = _step_time(integ), _aux_col(st, m)
-    β = integ.backend.β
+    β = backend.β
     _synprestep_all!(integ.syns, integ)                             # streaming drives generate their events
     @inbounds for i in 1:length(V)
         _diff_unit!(V, refrac, spiked, spike_count, stimuli, syns, m, dt, n, t, aux, β, i)
     end
-    _surrogate_propagate_all!(integ.syns, integ)                    # ungated weighted deposit (connected training)
-    _record_all!(integ.monitors, integ)
     return nothing
 end
 
-# route the canonical-schedule CPU step to the surrogate path for `backend = Differentiable()`.
-@inline _step_backend!(::Differentiable, ::_KA.CPU, integ::DewdropIntegrator) = _diff_step!(integ)
+@inline function _step_backend!(backend::Differentiable, ::_KA.CPU, integ::DewdropIntegrator)
+    _diff_step!(backend, integ)
+    _foreach_tuple!(_surrogate_propagate!, integ.syns, integ)
+    _record_all!(integ.monitors, integ)
+    return nothing
+end

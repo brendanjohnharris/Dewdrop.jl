@@ -1,8 +1,7 @@
 # * Execution backends: how the per-step engine runs, orthogonal to the CPU/GPU architecture
 # (`arch`). The architecture chooses where the arrays live; the backend chooses how the dense
 # per-neuron phases of a step are executed. Pick one with `solve(prob, alg; backend = …)`; the
-# default `Auto()` lets the advisor choose. All backends are numerically equivalent except `Turbo`,
-# which trades the exp ULP for SIMD speed (spike-identical, not bit-identical).
+# default `Auto()` lets the advisor choose. See the guide for reproducibility between backends.
 
 """
     SimBackend
@@ -53,42 +52,34 @@ spike-identical but not bit-reproducible (hence opt-in, never an `Auto` default)
 struct Turbo <: SimBackend end
 
 """
-    Differentiable(; β = 10)
+    Differentiable(; β = 10, smooth = false)
 
-A surrogate-gradient execution backend that makes a CPU run **automatically differentiable**: it
-replaces the discontinuous spike (hard threshold + reset + integer count) with a smooth fast-sigmoid
-surrogate `s = 1 / (1 + exp(-β·(V - Vθ)))`, a soft reset `V ← V - s·(V - Vr)`, and a real-valued spike
-accumulation. Everything else (the exact subthreshold propagator, the counter-based RNG) differentiates
-as-is, so gradients of a scalar loss flow back to the model parameters through the whole time loop. Pair
-it with any AD tool: `ForwardDiff` for a few parameters, `Enzyme` reverse-mode for many (e.g. weights).
+Train a network on the CPU with real spikes. The spike takes its value from the model's threshold and
+its derivative from the logistic curve `1 / (1 + exp(-β * (V - Vθ)))`. Here `Vθ` is
+[`threshold_voltage`](@ref) and `β` sets the steepness. The reset and adaptation jump use the spike
+derivative. The refractory timer counts whole steps and has no derivative.
 
-`β` is the surrogate steepness (larger → closer to the true Heaviside, but stiffer gradients). The
-gradients are *approximate* gradients of the true discrete dynamics (standard surrogate-gradient
-training), so this is a distinct numerical path you opt into; every other backend is unaffected and
-stays bit-identical.
+Use ForwardDiff or Enzyme to differentiate a loss through the run. Spikes and counts have the state
+number type so gradients can reach the inputs, neuron parameters, synaptic weights and presynaptic
+voltages. With ForwardDiff, build the network at the differentiated number type. Long runs can give
+very large gradients.
 
-The substitution is made in the forward pass, not only the backward one: `spiked` carries the
-real-valued `s ∈ (0, 1)`, `spike_count` accumulates it, and the scatter deposits `weight·s` on every
-edge every step. So this backend simulates a smoothed, rate-like network rather than the spiking one
-the other backends run, and it converges on that network as `β → ∞`. Fit with it, then verify the
-fitted parameters under `Serial` or `Fused`. (A straight-through estimator, hard forward with the
-surrogate derivative behind it, would keep the forward dynamics exact; it is not what this does.)
-
-**Connected networks are supported**: a surrogate-weighted scatter deposits `weight·s_pre`, so gradients
-flow to both the synaptic weights (build the connectome with a `Dual`/`Active` weight eltype) and the
-presynaptic voltages. CPU-only.
+For checks by finite differences, `smooth = true` uses the logistic curve in the forward run as well.
+It gives fractional spikes, resets and counts. A refractory period nearly silences the network in
+this mode because even a small fraction of a spike starts the timer.
 """
-struct Differentiable{T <: Real} <: SimBackend
+struct Differentiable{T <: Real, Smooth} <: SimBackend
     β::T
 end
-Differentiable(; β::Real = 10) = Differentiable(float(β))
+Differentiable(β::T) where {T <: Real} = Differentiable{T, false}(β)
+Differentiable(; β::Real = 10, smooth::Bool = false) = Differentiable{typeof(float(β)), smooth}(float(β))
 
 # `Auto` is not exported: Makie exports a layout `Auto` too, and `using Dewdrop, CairoMakie` is the
 # package's own documented plotting setup, which would make the bare name ambiguous. It is the default
 # backend, so it rarely needs naming; write `Dewdrop.Auto()` when it does.
 export SimBackend, Serial, Fused, Turbo, Differentiable
 
-# The differentiable backend accumulates a real-valued surrogate spike, so `spiked` / `spike_count`
+# To carry derivatives, `spiked` / `spike_count`
 # take the state float type instead of `Bool` / `Int`. Every other backend keeps `Bool` / `Int`.
 @inline _spiked_eltype(::SimBackend, ::Type{T}) where {T} = Bool
 @inline _spiked_eltype(::Differentiable, ::Type{T}) where {T} = T
@@ -162,11 +153,12 @@ end
 
 # The dense membrane accumulators `:gtot`/`:itot` are materialised into `integ.gtot`/`integ.itot` by the
 # Serial/Turbo paths (`_accum_all!`), the fused tight loop / GPU megakernel (`_fused_unit!`), and the
-# ensemble-batched megakernel (`_batched_fused_kernel!` writes them per column). The `Differentiable`
-# surrogate step is the exception (it does not materialise them). Reject recording `:gtot`/`:itot` on a
+# ensemble-batched megakernel (`_batched_fused_kernel!` writes them per column). The smooth
+# training step is the exception (it does not materialise them). Reject recording `:gtot`/`:itot` on a
 # backend that would leave them zero, with a clear pointer, rather than return wrong data. Synaptic state
 # (`Trace(:g_decay; projection = i)`) is materialised on every backend regardless.
 @inline _populates_accum(b::SimBackend) = (b isa Serial) || (b isa Turbo) || (b isa Fused)
+@inline _populates_accum(::Differentiable{T, Smooth}) where {T, Smooth} = !Smooth
 function _check_accum_record(bk::SimBackend, record)
     (record === nothing || _populates_accum(bk)) && return nothing
     for spec in values(record)
