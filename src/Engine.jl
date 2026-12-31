@@ -281,7 +281,6 @@ Base.@constprop :aggressive function _init(
     # available for this problem; the deprecated `step::Symbol` (:auto/:fused/…) maps onto a backend.
     bk = _resolve_backend(step === nothing ? backend : _step_to_backend(step), prob)
     _check_backend(bk, prob)
-    _check_accum_record(bk, record)        # :gtot/:itot recording needs a backend that materialises them
     arch = prob.arch
     T = float_type(prob.model)
     N = prob.n
@@ -537,8 +536,8 @@ end
     return nothing
 end
 
-@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _step_V)
-@inline function _integrate!(integ, step_V)
+@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _step_V, _refrac_tick)
+@inline function _integrate!(integ, step_V, tick)
     st = integ.state.state
     V, refrac = st.V, st.refrac
     m = integ.model
@@ -555,7 +554,7 @@ end
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
     _integrate_membrane!(Val(_has_w(typeof(m))), step_V, m, st, gtot, itot, dt, refrac, Vr, z)
     _apply_noises!(integ.stimuli, V, refrac, z, m, integ.n, _step_time(integ), dt)   # :noise stimuli (no-op if none)
-    @. refrac = _refrac_tick(refrac, dt)
+    @. refrac = tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
 end

@@ -151,35 +151,6 @@ function _check_backend(b::SimBackend, prob)
     return nothing
 end
 
-# The dense membrane accumulators `:gtot`/`:itot` are materialised into `integ.gtot`/`integ.itot` by the
-# Serial/Turbo paths (`_accum_all!`), the fused tight loop / GPU megakernel (`_fused_unit!`), and the
-# ensemble-batched megakernel (`_batched_fused_kernel!` writes them per column). The smooth
-# training step is the exception (it does not materialise them). Reject recording `:gtot`/`:itot` on a
-# backend that would leave them zero, with a clear pointer, rather than return wrong data. Synaptic state
-# (`Trace(:g_decay; projection = i)`) is materialised on every backend regardless.
-@inline _populates_accum(b::SimBackend) = (b isa Serial) || (b isa Turbo) || (b isa Fused)
-@inline _populates_accum(::Differentiable{T, Smooth}) where {T, Smooth} = !Smooth
-function _check_accum_record(bk::SimBackend, record)
-    (record === nothing || _populates_accum(bk)) && return nothing
-    for spec in values(record)
-        # An `Aggregate` is determined by its inner spec (`_check_inner` admits only Trace/Spikes), so it is
-        # caught exactly. A `Probe` is not: its `f` is opaque, and refusing every probe here would reject the
-        # many that never touch these, so a probe that does read them still records zeros on such a backend.
-        inner = spec isa Aggregate ? spec.inner : spec
-        if inner isa Trace && inner.projection === nothing && inner.var in (:gtot, :itot)
-            throw(
-                ArgumentError(
-                    "recording :$(inner.var) is not materialised by backend = $(nameof(typeof(bk)))(): that step " *
-                        "keeps the $(inner.var) accumulator per-lane and never writes it back, so recording it " *
-                        "here would silently return zeros. Use backend = Serial()/Fused(), or record a synaptic " *
-                        "variable instead, e.g. `Trace(:g_decay; projection = i)`."
-                )
-            )
-        end
-    end
-    return nothing
-end
-
 function _check_backend(b::Differentiable, prob)
     prob.arch isa GPU &&
         throw(ArgumentError("backend = Differentiable() is CPU-only; run the forward pass on the GPU with Fused()"))

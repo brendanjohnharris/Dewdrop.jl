@@ -442,7 +442,7 @@ end
         @test isfinite(y) && 0 ≤ y ≤ 1
         @test smooth ? y ≈ Float32(inv(1 + exp(-Float64(x)))) : y == (v ≥ 0)
         if smooth && x ≥ -60
-            @test y === inv(1.0f0 + exp(-10.0f0 * v))   # original rounding where exp is finite
+            @test y ≈ inv(1.0f0 + exp(-10.0f0 * v)) rtol = 4 * eps(Float32)
         end
         @test ForwardDiff.partials(s, 1) ≈ Float32(10e / (1 + e)^2) atol = 10eps(0.0f0) rtol = 1.0e-5
     end

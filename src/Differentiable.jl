@@ -29,16 +29,6 @@ function threshold_voltage end
     return inv(one(x) + exp(-x))
 end
 
-# The smooth run keeps its previous rounding where exp is finite. The derivative of
-# inv can underflow earlier than that, when it squares the reciprocal.
-@inline function surrogate_spike(m, v, β)
-    x = β * (v - threshold_voltage(m))
-    limit = log(floatmax(typeof(float(_primal(x)))))
-    _primal(x) ≤ -limit && return _logistic(x)
-    _primal(x) < -limit / 2 && return _with_gradient(inv(one(x) + exp(-_primal(x))), _logistic(x))
-    return inv(one(x) + exp(-x))
-end
-
 @inline _diff_spike_aux(m, ::Nothing, s) = nothing
 @inline _diff_spike_aux(m, w, s) = w + s * spike_increment(m)
 
@@ -49,37 +39,11 @@ end
     return ifelse(abs(r1 - counted) ≤ dt / 1000 + 2 * eps(typeof(r)) * r, counted, max(r1, zero(r1)))
 end
 
-# The optional smooth step keeps the original fused order of inputs and fractional reset.
-@inline function _diff_unit!(V, refrac, spiked, spike_count, stimuli, syns, m, dt, n, t, aux, β, i)
-    @inbounds begin
-        v0 = V[i]
-        r = refrac[i]
-        z = zero(r)
-        gtot = zero(eltype(V))
-        x0 = stim_ctx(m, v0, i, 1, n, t, dt, 0)
-        itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))
-        vj, gtot, itot = _syn_contribute(syns, x0, false, gtot, itot)   # no-op for an unconnected population
-        Δg, Δi = _stim_gtot(stimuli, x0)
-        gtot = _addcond(gtot, Δg)
-        itot = _addcond(itot, Δi)
-        v = (v0 + vj) + _stim_kick(stimuli, x0)
-        m_i = _resolve(m, i)
-        w0 = _aux_read(aux, i)
-        v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
-        v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
-        r = _soft_tick(r, dt)
-        # surrogate spike block (the only difference from `_fused_unit!`)
-        s = oftype(v, r ≤ z) * surrogate_spike(m_i, v, β)            # refractory-gated smooth spike ∈ [0,1)
-        v = v - s * (v - reset_value(m_i))                           # soft reset (→ hard reset as s → 1)
-        w_new = _diff_spike_aux(m_i, w_adv, s)                       # soft adaptation increment
-        r = r + s * (_refrac_arm(refractory(m_i), dt) - r)           # soft refractory arm
-        V[i] = v
-        refrac[i] = r
-        _aux_write!(aux, w_new, i)
-        spiked[i] = s
-        spike_count[i] += s                                          # real-valued surrogate count
-    end
-    return nothing
+# Fractional spikes for finite differences: value and derivative agree.
+@inline function _soft_reset(m, v, w, r, dt, β)
+    s = oftype(v, r ≤ zero(r)) * _logistic(β * (v - threshold_voltage(m)))
+    v1 = v - s * (v - reset_value(m))
+    return v1, _diff_spike_aux(m, w, s), r + s * (_refrac_arm(refractory(m), dt) - r), s
 end
 
 # Use the model's exact reset and jump, including when v - (v - Vr) would round away Vr.
@@ -119,39 +83,21 @@ end
     return _with_gradient(_adex_cutoff(m, v), v)
 end
 
-# Use Serial's order of additions even for several jumps, conductances or noises in one step.
-function _diff_step!(backend::Differentiable{T, false}, integ) where {T}
+# The phases of Serial, with a spike that carries a derivative.
+function _step_backend!(backend::Differentiable{T, Smooth}, ::_KA.CPU, integ::DewdropIntegrator) where {T, Smooth}
     run_phase!(Val(:deliver), integ)
-    _integrate!(integ, _training_V)
+    Smooth ? _integrate!(integ, _step_V, _soft_tick) : _integrate!(integ, _training_V, _refrac_tick)
+    reset = Smooth ? _soft_reset : _hard_reset
     st = integ.state.state
     aux = _aux_col(st, integ.model)
     @inbounds for i in eachindex(st.V)
-        v, w, r, s = _hard_reset(integ.model, st.V[i], _aux_read(aux, i), st.refrac[i], integ.dt, backend.β)
+        v, w, r, s = reset(integ.model, st.V[i], _aux_read(aux, i), st.refrac[i], integ.dt, backend.β)
         st.V[i] = v
         st.refrac[i] = r
         _aux_write!(aux, w, i)
         integ.spiked[i] = s
         integ.spike_count[i] += s
     end
-    return nothing
-end
-
-function _diff_step!(backend::Differentiable{T, true}, integ) where {T}
-    st = integ.state.state
-    m = integ.model
-    V, refrac, spiked, spike_count = st.V, st.refrac, integ.spiked, integ.spike_count
-    stimuli, syns, dt, n = integ.stimuli, integ.syns, integ.dt, integ.n
-    t, aux = _step_time(integ), _aux_col(st, m)
-    β = backend.β
-    _synprestep_all!(integ.syns, integ)                             # streaming drives generate their events
-    @inbounds for i in 1:length(V)
-        _diff_unit!(V, refrac, spiked, spike_count, stimuli, syns, m, dt, n, t, aux, β, i)
-    end
-    return nothing
-end
-
-@inline function _step_backend!(backend::Differentiable, ::_KA.CPU, integ::DewdropIntegrator)
-    _diff_step!(backend, integ)
     _foreach_tuple!(_surrogate_propagate!, integ.syns, integ)
     _record_all!(integ.monitors, integ)
     return nothing
