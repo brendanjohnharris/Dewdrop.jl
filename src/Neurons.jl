@@ -86,19 +86,9 @@ convertfloat(::Type{T}, x::NamedTuple) where {T <: AbstractFloat} = map(e -> con
 function convertfloat(::Type{T}, x::AbstractArray) where {T <: AbstractFloat}
     E = eltype(x)
     E <: Union{T, Integer, Symbol, AbstractString} && return x
-    if !(x isa Array) || isempty(x) || (isconcretetype(E) && E <: AbstractFloat)
-        return map(e -> convertfloat(T, e), x)
-    end
-    # Wait for a change. Even mapping the identity can narrow a Vector{Real} to Vector{Int}.
-    for i in eachindex(x)
-        value = convertfloat(T, x[i])
-        value === x[i] && continue
-        return map(LinearIndices(x)) do j
-            j < i && return x[j]
-            return j == i ? value : convertfloat(T, x[j])
-        end
-    end
-    return x
+    y = map(e -> convertfloat(T, e), x)
+    # Even a map that changes nothing can narrow a Vector{Real} to a Vector{Int}.
+    return x isa Array && !isempty(x) && all(i -> y[i] === x[i], eachindex(x)) ? x : y
 end
 function convertfloat(::Type{T}, x) where {T <: AbstractFloat}
     (isstructtype(typeof(x)) && fieldcount(typeof(x)) > 0) || return x
