@@ -106,33 +106,15 @@ end
 @inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 @inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
-# itot base: first :current assigns, rest add; no :current → itot .= 0 (never happens: init always adds a
-# ConstantCurrent, so the assign path always runs and reproduces `itot .= input`).
-function _stim_itot!(itot, stimuli, V, m, n, t, dt)
-    _sitot!(itot, stimuli, V, m, n, t, dt) || fill!(itot, zero(eltype(itot)))
+# `init` puts the constant input first: it assigns, which keeps the sign of a zero, and the other currents add. A current
+# reads the voltage at the start of the step, as in the fused kernel.
+@inline function _stim_itot!(itot, stimuli::Tuple, V, m, n, t, dt)
+    itot .= _cur_bc.(Ref(first(stimuli)), Ref(m), V, eachindex(V), n, t, dt)
+    return _foreach_tuple!(_add_current!, Base.tail(stimuli), itot, V, m, n, t, dt)
+end
+@inline function _add_current!(s, itot, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:current) && (itot .+= _cur_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt))
     return nothing
-end
-@inline _sitot!(itot, ::Tuple{}, V, m, n, t, dt) = false
-@inline function _sitot!(itot, stims::Tuple, V, m, n, t, dt)
-    return _sit1(stim_point(typeof(first(stims))), itot, first(stims), Base.tail(stims), V, m, n, t, dt)
-end
-@inline _sit1(::Val, itot, s, r, V, m, n, t, dt) = _sitot!(itot, r, V, m, n, t, dt)   # skip non-current
-@inline function _sit1(::Val{:current}, itot, s, r, V, m, n, t, dt)
-    idx = eachindex(itot)
-    # `V`, not `itot`, in the ctx's membrane slot: the fused kernel builds its ctx from the frozen
-    # start-of-step V, so passing the accumulator here would make a V-dependent :current stimulus
-    # compute something different on this path.
-    itot .= _cur_bc.(Ref(s), Ref(m), V, idx, n, t, dt)                         # first :current assigns
-    _sitot_add!(itot, r, V, m, n, t, dt)                                       # subsequent :current add
-    return true
-end
-@inline _sitot_add!(itot, ::Tuple{}, V, m, n, t, dt) = nothing
-@inline function _sitot_add!(itot, stims::Tuple, V, m, n, t, dt)
-    if stim_point(typeof(first(stims))) === Val(:current)
-        idx = eachindex(itot)
-        itot .+= _cur_bc.(Ref(first(stims)), Ref(m), V, idx, n, t, dt)
-    end
-    return _sitot_add!(itot, Base.tail(stims), V, m, n, t, dt)
 end
 
 # On the CPU update both accumulators together to avoid a vector of pairs.
@@ -155,36 +137,19 @@ end
 end
 @inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
-# :kick broadcast into V at deliver (per :kick stimulus). Reproduces `_apply_drive!` for a single PoissonDrive.
-function _apply_kicks!(stimuli, V, m, n, t, dt)
-    _akicks!(stimuli, V, m, n, t, dt)
+@inline _apply_kicks!(stimuli, V, m, n, t, dt) = _foreach_tuple!(_add_kick!, stimuli, V, m, n, t, dt)
+@inline function _add_kick!(s, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:kick) && (V .+= _kick_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt))
     return nothing
-end
-@inline _akicks!(::Tuple{}, V, m, n, t, dt) = nothing
-@inline function _akicks!(stims::Tuple, V, m, n, t, dt)
-    s = first(stims)
-    if stim_point(typeof(s)) === Val(:kick)
-        idx = eachindex(V)
-        V .+= _kick_bc.(Ref(s), Ref(m), V, idx, n, t, dt)
-    end
-    return _akicks!(Base.tail(stims), V, m, n, t, dt)
 end
 
-# :noise broadcast into V at the membrane step (refractory-gated), per :noise stimulus. Reproduces
-# `_apply_noise!`: the increment is added only to non-refractory neurons; the draw itself is unconditional
-# (evaluated for every neuron every step) so the counter-RNG never desyncs.
-function _apply_noises!(stimuli, V, refrac, z, m, n, t, dt)
-    _anoises!(stimuli, V, refrac, z, m, n, t, dt)
+# Only neurons that are not refractory take the noise, but every neuron draws it, so that the random numbers of a step
+# do not depend on the spikes.
+@inline _apply_noises!(stimuli, V, refrac, z, m, n, t, dt) = _foreach_tuple!(_add_noise!, stimuli, V, refrac, z, m, n, t, dt)
+@inline function _add_noise!(s, V, refrac, z, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:noise) &&
+        (V .= ifelse.(refrac .> z, V, V .+ _noise_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt)))
     return nothing
-end
-@inline _anoises!(::Tuple{}, V, refrac, z, m, n, t, dt) = nothing
-@inline function _anoises!(stims::Tuple, V, refrac, z, m, n, t, dt)
-    s = first(stims)
-    if stim_point(typeof(s)) === Val(:noise)
-        idx = eachindex(V)                                                     # Ref-wrap the (non-broadcast) stimulus + model
-        V .= ifelse.(refrac .> z, V, V .+ _noise_bc.(Ref(s), Ref(m), V, idx, n, t, dt))
-    end
-    return _anoises!(Base.tail(stims), V, refrac, z, m, n, t, dt)
 end
 
 # * ConstantCurrent (the `input=` default)
