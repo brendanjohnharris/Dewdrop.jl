@@ -315,6 +315,7 @@ Base.@constprop :aggressive function _init(
     nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
     foreach(m -> _check_source(m, syns), monitors)
+    foreach(m -> _check_record(bk, m), monitors)
     compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)

@@ -188,7 +188,8 @@ All notable changes to Dewdrop.jl are documented here.
 - `Differentiable()` now fires, resets, adapts and counts refractory steps as `Serial()` does. The logistic
   curve supplies the spike derivative alone. A refractory period no longer nearly silences the network.
   Use `smooth = true` for the previous fractional spikes and finite difference checks (#47, #17).
-- `Differentiable()` records `:itot` and `:gtot`, also with `smooth = true`.
+- `Differentiable()` records `:itot` and `:gtot`, also with `smooth = true`, which refuses `Spikes()` with a message. Its
+  spikes are fractions, so the raster failed at the first step.
 - Training passes the time to an input function as a plain number, so `f(t::Float64)` serves there too.
 - Each `drive!` without a `seed` that follows another gets its own wiring and spikes, from its position among the
   drives. They all shared one default seed, so drives with the same parameters had the same wiring and fired on

@@ -83,6 +83,11 @@ end
     return _with_gradient(_adex_cutoff(m, v), v)
 end
 
+_check_record(::SimBackend, monitor) = nothing
+_check_record(::Differentiable{T, true}, ::PerUnitMonitor{SpikeSrc}) where {T} = throw(
+    ArgumentError("`Spikes()` records whole spikes, and `smooth = true` gives fractions. Record `Aggregate(Spikes(), sum)`, or read `spike_count`.")
+)
+
 # The phases of Serial, with a spike that carries a derivative.
 function _step_backend!(backend::Differentiable{T, Smooth}, ::_KA.CPU, integ::DewdropIntegrator) where {T, Smooth}
     run_phase!(Val(:deliver), integ)

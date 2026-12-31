@@ -542,3 +542,14 @@ end
     @test partials.(due, 1) == [Base.count(==(i), c.post) for i in 1:400]
     @test value.(due) ≈ 0.1 .* partials.(due, 1)
 end
+
+@testitem "smooth training refuses a raster of whole spikes" tags = [:fast] begin
+    prob = DewdropNetwork(LIF(20.0, 0.0, 20.0, 0.0, 1.0, 0.0), 2; input = 30.0, tspan = (0, 50))
+    run(record; kw...) = solve(prob, FixedStep(0.1); backend = Differentiable(; kw...), record = (; r = record))
+    for spikes in (Spikes(), Spikes(; bin = 10))
+        @test_throws "Aggregate(Spikes(), sum)" run(spikes; smooth = true)
+        @test sum(run(spikes).record.r.data) == sum(run(spikes).spike_count) > 0
+    end
+    sol = run(Aggregate(Spikes(), sum); smooth = true)
+    @test sum(sol.record.r.data) ≈ sum(sol.spike_count)
+end
