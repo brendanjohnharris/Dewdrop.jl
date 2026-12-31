@@ -73,6 +73,7 @@ pages = [
         "Benchmarks" => "benchmarks.md",
     ],
     "Reference" => "reference.md",
+    "Design philosophy" => "philosophy.md",
 ]
 
 makedocs(;
