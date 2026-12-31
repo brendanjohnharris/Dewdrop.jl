@@ -881,7 +881,7 @@ _bmaterialize(::Probe, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} =
 
 _result(m::BatchedPerUnit{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
 _result(m::BatchedPerUnit) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
-_result(m::BatchedAgg) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
+_result(m::BatchedAgg{S, I, W, R}) where {S, I, W, R} = _aggregate_result(m, R)
 
 # Batched streaming temporal monitors (MADev / Welch). Fold each step's selected (n_out, B) slice into a
 # streaming reducer (TemporalReducers.jl): no window/store, so memory is O(maxlag)/O(nfft), not O(nsteps), but

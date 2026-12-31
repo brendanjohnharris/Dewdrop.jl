@@ -28,8 +28,8 @@ against it. Each has a matrix-core method over a Neuron×Time raster `S` (Dewdro
 orientation) and a `sol`-based wrapper that pulls the recorded data, the time step `sol.dt`, the
 named-subpopulation registry, and (for spatial measures) the positions off the solution.
 
-The spike-raster measures need a full `Spikes()` recording; the trace measures need a `Trace(var)`.
-Pass them through `record` (see [recording](recording.md)):
+By default the raster measures use the first `Spikes()` recording. Pass the monitors through
+`record` (see [recording](recording.md)).
 
 ```julia
 sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), V = Trace(:V)))
@@ -47,9 +47,19 @@ sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), V = Trace(:V)))
 | [`efficiency`](@ref) | spatial coding efficiency per time bin `η = n·H/C` (entropy of the spatial spike distribution over energy cost) | `(S, bin_indices, tau; dt)` → `Vector` |
 | [`radial_autocorrelation`](@ref) | radially-averaged 2-D spatial autocorrelation of each frame on a rectangular lattice | `(sol; dr, of)` → `(g_r, r_bins)` |
 
-Most spike-raster wrappers take `bin` (in time units) to coarse-grain time first, and `of` to
-restrict to a named subpopulation (e.g. `of = :E`); subpop slicing needs a full recording
-(`idx = :all`).
+Use `name` to choose an unbinned recording (`bin = 1`). A named `Probe` can supply a custom
+reduction. Its function determines what the values mean.
+
+| Statistic | Recordings besides `Spikes()` |
+|---|---|
+| `mua` | `Aggregate(Spikes(), sum)` or a probe returning spike counts. A mean gives a fraction. |
+| `susceptibility` | A probe returning spikes per neuron. The active fraction needs individual neurons in each bin. |
+| `radial_autocorrelation` | A probe with one row per grid site in the order of the positions. |
+| `power_spectrum` | Any trace, probe, or aggregate, including sums and means of voltages or spikes. |
+
+To select a subpopulation with `of = :E` at analysis time, record every neuron. For a population
+sum, select the neurons when recording, as in `Aggregate(Spikes(of = :E), sum)`.
+`mua` and `susceptibility` take `bin` in time units to group the recorded samples.
 
 ```julia
 chi = susceptibility(sol; bin = 1.0, of = :E)   # bin in time units, excitatory subpop

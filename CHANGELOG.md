@@ -80,8 +80,8 @@ All notable changes to Dewdrop.jl are documented here.
 - `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
   fifth of the firing rate.
 - `raster` and the spike statistics refuse a `name` that belongs to a record without spikes; `mua(sol; name = :V)`
-  returned a sum of voltages. `mua` and `susceptibility` still take a `Probe`, `mua` an `Aggregate`, and
-  `power_spectrum` any signal.
+  returned a sum of voltages. `mua` and `susceptibility` still take a `Probe`, `mua` an `Aggregate(Spikes(), sum)`
+  but no mean and no sum of another signal (#14), and `power_spectrum` any signal.
 - `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
   unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew

@@ -84,8 +84,8 @@ psth(sol; binwidth = 5.0, normalization = :count, nneurons = 800)
 ratemap(sol; binwidth = 10)            # coarse-grained per-neuron rate image
 ```
 
-`firing_rate`, `psth`, and `mua` report rates in inverse units of `dt` (so `1/ms` when `dt` is in
-milliseconds); multiply by 1000 for Hz.
+`firing_rate` and the default `psth` report rates in inverse units of `dt`. When `dt` is in
+milliseconds, multiply by 1000 for Hz. [`mua`](@ref) reports spike counts per bin.
 
 ## State traces and phase planes
 

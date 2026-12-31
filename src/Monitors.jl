@@ -457,9 +457,9 @@ struct RecordResult{D}
     kind::Symbol         # :trace | :spikes | :aggregate | :probe
     bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
     var::Symbol          # the recorded variable (:V, :g, :gtot, …), so a result can be looked up by it
+    spike_reducer::Union{Nothing, Symbol}   # only for aggregates of SpikeSrc, even if a state variable is named :spikes
 end
-RecordResult(data, idx, every, kind) = RecordResult(data, idx, every, kind, 1, kind)
-RecordResult(data, idx, every, kind, bin) = RecordResult(data, idx, every, kind, bin, kind)
+RecordResult(data, idx, every, kind, bin = 1, var = kind) = RecordResult(data, idx, every, kind, bin, var, nothing)
 
 # The recorded variable, read off the source descriptor's type parameter.
 @inline _srcvar(::StateSrc{V}) where {V} = V
@@ -481,7 +481,10 @@ _coltimes(res::RecordResult, dt, t0) =
 _result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
 _result(m::PerUnitMonitor{<:ProbeSrc}) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :probe, m.bin, :probe)
 _result(m::PerUnitMonitor) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
-_result(m::AggMonitor) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
+_result(m::AggMonitor{S, I, B, R}) where {S, I, B, R} = _aggregate_result(m, R)
+function _aggregate_result(m, reducer)
+    return RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src), m.src isa SpikeSrc ? reducer : nothing)
+end
 
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned
 # record rather than quantising ISIs onto the bin grid.
