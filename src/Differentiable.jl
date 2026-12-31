@@ -122,23 +122,10 @@ end
     return _with_gradient(_adex_cutoff(m, v), v)
 end
 
-# Accumulate both components together without allocating a vector of pairs.
-@inline _training_gtot!(g, I, stimuli, V, m, n, t, dt) =
-    _foreach_tuple!(_training_conductance!, stimuli, g, I, V, m, n, t, dt)
-@inline function _training_conductance!(s, g, I, V, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:conductance) || return nothing
-    @inbounds for i in eachindex(V)
-        Δg, Δi = _cond_bc(s, m, V[i], i, n, t, dt)
-        g[i] += Δg
-        I[i] += Δi
-    end
-    return nothing
-end
-
 # Use Serial's order of additions even for several jumps, conductances or noises in one step.
 function _diff_step!(backend::Differentiable{T, false}, integ) where {T}
     run_phase!(Val(:deliver), integ)
-    _integrate!(integ, _training_gtot!, _training_V)
+    _integrate!(integ, _training_V)
     st = integ.state.state
     aux = _aux_col(st, integ.model)
     @inbounds for i in eachindex(st.V)

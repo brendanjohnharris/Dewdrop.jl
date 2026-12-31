@@ -26,7 +26,7 @@ occasion you need to name it; being the default, you usually do not.
 | backend | what it does | bit-reproducible? | needs | use when |
 |---|---|---|---|---|
 | [`Auto`](@ref) | picks the best available (see below) | inherits the chosen one | none | the default; almost always |
-| [`Serial`](@ref) | per-phase broadcasts, single-threaded dense phases | **yes**, allocation-free | none | small nets, exact reproducibility, debugging |
+| [`Serial`](@ref) | one phase at a time, single-threaded dense phases | **yes**, allocation-free | none | small nets, exact reproducibility, debugging |
 | [`Fused`](@ref) | one fused pass/step: a tight threaded CPU loop, or the GPU megakernel | **yes** (bit-identical to `Serial`) | none | large CPU nets; **required** on GPU and for `Heterogeneous`/`MultiModel` |
 | [`Turbo`](@ref) | SIMD-vectorised dense step | no (spike-identical) | `using LoopVectorization` + a model with a Turbo specialization | maximum CPU throughput on supported, dense-dominated models |
 | [`Differentiable`](@ref) | real spikes with a logistic derivative | same as `Serial` on plain numbers | CPU, canonical schedule, one model, static synapses | [training](@ref "4. Training a connected network") |

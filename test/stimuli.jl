@@ -403,6 +403,45 @@ end
     )
 end
 
+@testitem "a Serial step with every kind of stimulus allocates nothing" setup = [Stimuli] begin
+    let
+        stimuli = (
+            ConstantCurrent(ones(64)), FunctionalCurrent(t -> t), FunctionalKick((i, t) -> 0.01 * i),
+            FunctionalConductance((i, t) -> 0.002 * i; Erev = 60.0), WhiteNoise(0.1),
+            TimedArray(ones(10)), TimedArray(ones(64, 10); as = :kick),
+            PoissonDrive(; rate = 1.0, weight = 0.1), InhomogeneousPoisson(t -> 1 + t; weight = 0.1),
+            FunctionalConductance(t -> 0.1; Erev = -70.0),
+        )
+        net = DewdropNetwork(_slif(), 64; input = 0.0, tspan = (0, 1), stimuli)
+        g = init(net, FixedStep(0.1); backend = Serial())
+        step!(g)
+        @test @allocated(step!(g)) == 0
+    end
+end
+
+@testitem "phase by phase, conductances add in order on the CPU and the device" setup = [Stimuli] begin
+    schedule = Schedule(:integrate, :record)
+    GPUArrays.allowscalar(false)
+    try
+        for T in (Float32, Float64)
+            a = T(2)^precision(T)                         # a + 1 rounds to a
+            large = FunctionalConductance(t -> a; Erev = -one(T))
+            small = FunctionalConductance(t -> one(T); Erev = one(T))
+            for (stimuli, g, I) in (((large, small, small), a, 2), ((small, small, large), a + 2, 0))
+                net = DewdropNetwork(convertfloat(T, _slif()), 3; input = a, tspan = (0, 1), schedule, stimuli)
+                cpu = init(net, FixedStep(0.1))
+                for integ in (cpu, adapt(JLArray, cpu))
+                    step!(integ)
+                    @test Array(integ.gtot) == fill(g, 3)
+                    @test Array(integ.itot) == fill(I, 3)
+                end
+            end
+        end
+    finally
+        GPUArrays.allowscalar(true)
+    end
+end
+
 # Under a constant current `I` and conductance `g`, the LIF membrane is linear with constant coefficients: `V`
 # relaxes to `V∞ = (EL + R·(I + g·Erev)) / (1 + R·g)` with time constant `τ / (1 + R·g)`. The oracle here is that
 # solution, on the two scalar backends and on each column of a batched run.

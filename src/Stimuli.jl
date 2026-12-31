@@ -100,11 +100,8 @@ if hasfield(Method, :recursion_relation)                    # internal to Julia:
     end
 end
 
-# * serial (broadcast) drivers
-# The Serial backend is CPU-only (GPU always uses the megakernel). Multiple same-point stimuli sum
-# left-to-right. `m` is the scalar
-# model (heterogeneous forces the fused path). Per-neuron contribution via a ctx built per broadcast element
-# (isbits → allocation-free).
+# * Phase by phase, stimuli at the same point add from left to right.
+# A nondefault schedule uses these phases even on a device.
 # Round plain inputs at the network precision even when the state carries derivatives.
 # The fused smooth step keeps its original promotion of mixed inputs.
 @inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
@@ -140,21 +137,23 @@ end
     return _sitot_add!(itot, Base.tail(stims), V, m, n, t, dt)
 end
 
-# conductance stims: append (Δg, Δi) into gtot/itot after synapse accumulation (no-op unless :conductance).
-function _stim_gtot!(gtot, itot, stimuli, V, m, n, t, dt)
-    _sgtot!(gtot, itot, stimuli, V, m, n, t, dt)
-    return nothing
-end
-@inline _sgtot!(gtot, itot, ::Tuple{}, V, m, n, t, dt) = nothing
-@inline function _sgtot!(gtot, itot, stims::Tuple, V, m, n, t, dt)
-    s = first(stims)
-    if stim_point(typeof(s)) === Val(:conductance)
-        idx = eachindex(gtot)
-        gi = _cond_bc.(Ref(s), Ref(m), V, idx, n, t, dt)                       # (Δg, Δi) per neuron
+# On the CPU update both accumulators together to avoid a vector of pairs.
+@inline _stim_gtot!(gtot, itot, stimuli, V, m, n, t, dt) =
+    _foreach_tuple!(_add_conductance!, stimuli, gtot, itot, V, m, n, t, dt)
+@inline function _add_conductance!(s, gtot, itot, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:conductance) || return nothing
+    if get_backend(V) isa _KA.CPU
+        @inbounds for i in eachindex(V)
+            Δg, Δi = _cond_bc(s, m, V[i], i, n, t, dt)
+            gtot[i] += Δg
+            itot[i] += Δi
+        end
+    else
+        gi = _cond_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt)
         gtot .+= first.(gi)
         itot .+= last.(gi)
     end
-    return _sgtot!(gtot, itot, Base.tail(stims), V, m, n, t, dt)
+    return nothing
 end
 @inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
 

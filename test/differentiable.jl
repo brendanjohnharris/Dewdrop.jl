@@ -333,7 +333,7 @@ end
         g = init(net, FixedStep(0.1); backend, record, v0 = (-63, -51))
         step!(g)
         bytes = @allocated step!(g)
-        backend isa Differentiable && @test bytes == 0
+        @test bytes == 0
         return solve!(g).record
     end
     for T in (Float32, Float64)

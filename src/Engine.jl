@@ -4,8 +4,7 @@
 # init/step!/solve!/solve over our own concrete types and SoA state, never a flat
 # `u`-vector + `f(du,u,p,t)`. The within-step schedule is compiled to compile-time
 # `Val(::Symbol)` dispatch (no runtime Symbol comparison in the step loop). The dense
-# per-step phases are written as fused, allocation-free broadcasts over the SoA so the
-# same code is GPU-ready (the sparse synaptic scatter is a separate kernel).
+# phases use broadcasts over the SoA and a CPU loop for prescribed conductances.
 
 import CommonSolve: init, step!, solve!, solve
 export init, step!, solve!, solve
@@ -527,27 +526,25 @@ end
 # by providing its own method. LIF uses the COBA-capable exact propagator above.
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
 
-# Reset the accumulators to the external-input base (itot ← input, gtot ← 0) then fold in every
-# projection's conductance/current. Shared by the broadcast `:integrate` phase and the Turbo step
-# (Fused.jl) so the two paths can't drift; writes through to `integ.itot`/`integ.gtot`.
-@inline function _accum_base!(integ, V, conductances! = _stim_gtot!)
+# Serial, Turbo and training with real spikes add prescribed conductances after the projections.
+@inline function _accum_base!(integ, V)
     m = integ.model; n = integ.n; dt = integ.dt; t = _step_time(integ)
     _stim_itot!(integ.itot, integ.stimuli, V, m, n, t, dt)   # itot base: first :current assigns (reproduces `.= input`)
     fill!(integ.gtot, zero(eltype(integ.gtot)))
     _accum_all!(integ.syns, integ.gtot, integ.itot, V)
-    conductances!(integ.gtot, integ.itot, integ.stimuli, V, m, n, t, dt)   # prescribed :conductance g(t)
+    _stim_gtot!(integ.gtot, integ.itot, integ.stimuli, V, m, n, t, dt)   # prescribed :conductance g(t)
     return nothing
 end
 
-@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _stim_gtot!, _step_V)
-@inline function _integrate!(integ, conductances!, step_V)
+@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _step_V)
+@inline function _integrate!(integ, step_V)
     st = integ.state.state
     V, refrac = st.V, st.refrac
     m = integ.model
     dt = integ.dt
     gtot, itot = integ.gtot, integ.itot
     # per-neuron conductance + input current from external input and every projection
-    _accum_base!(integ, V, conductances!)                  # itot ← input, gtot ← 0, + per-projection accumulate
+    _accum_base!(integ, V)
     # Only now do the instantaneous V writes land, so the accumulate above saw the start-of-step V.
     _deliver_jump_all!(integ.syns, integ)                  # :jump synapses (delta) → V
     _apply_kicks!(integ.stimuli, V, m, integ.n, _step_time(integ), integ.dt)   # :kick stimuli → V
