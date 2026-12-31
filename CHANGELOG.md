@@ -351,6 +351,8 @@ that had been configured. Each now has a regression test.
   (a percentage stored as a fraction, for example). Each sweep applied the constructor again, so members ran with other
   parameters than their own.
 - `freeze` copies the arrays given to the builder. A change to an input array after `freeze` changed the frozen network.
+- A network refuses a `Schedule` without the phase `:record`. The run left every spike count at zero and the monitors
+  empty.
 
 ### Changed
 
