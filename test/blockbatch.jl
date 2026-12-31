@@ -932,6 +932,27 @@ _level(m::Union{_InPlace, _InPlaceAdapted}) = only(m.levels)
     @test solve(build(nb), alg; progress = false).spike_count == [0, 1, 1]
 end
 
+@testset "a sweep refuses a constructor that changes its arguments" begin
+    alg = FixedStep(1.0)
+    net(model) = DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0))
+    advice = "its constructor changes them"
+    @test_throws advice batch(net(_Percent(0.6, 80)); target = [0.6, 0.9])
+    @test_throws advice batch(net(_Percent(0.6, 0)); fraction = [0.0, 0.8])          # only zero survives the constructor
+    levels = [80.0]
+    held = _InPlace(0.6, levels)
+    @test_throws advice batch(net(held); target = [0.6, 0.9])
+    @test levels == [0.8]                                      # the refused sweep left the array alone
+    sweep(model; kw...) = solve(net(model), alg; batch = 2, model_overrides = (; kw...), progress = false)
+    @test_throws advice sweep(_Percent(0.6, 80); target = [0.6, 0.9])
+    for fraction in ([0.0, 0.8], [0.0 0.8])
+        @test_throws advice sweep(_Percent(0.6, 0); fraction)
+    end
+    own = [solve(net(_Percent(target, 80)), alg; progress = false).spike_count for target in (0.6, 0.9)]
+    @test own == [[0], [1]]
+    made = batch((base, i) -> net(_Percent((0.6, 0.9)[i], 80)), nothing; n = 2)      # as the message advises
+    @test solve(made, alg; progress = false).spike_counts == own
+end
+
 struct BatchDevice <: Dewdrop.AbstractArchitecture end
 Dewdrop.array_type(::BatchDevice) = JLArray
 struct _Checked{A} <: _Jumper                                 # reads its array, which a device forbids

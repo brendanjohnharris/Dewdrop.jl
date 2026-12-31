@@ -302,6 +302,19 @@ function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
         (a isa AbstractMatrix ? size(a) == (N, B) : length(a) == B) ||
             throw(DimensionMismatch("model_overrides: `$k` must hold one value per member (B = $B) or an N × B = $N × $B matrix, got $(summary(a))"))
     end
+    # the kernel calls the constructor for every neuron, which has to keep the values
+    N == 0 && return nothing
+    base = bm.base isa Heterogeneous ? bm.base.base : bm.base
+    H = isbits(base) ? M : typeof(on_architecture(CPU(), deepcopy(base)))                  # a constructor may read an array, which a device forbids
+    fields, params = map(x -> map(a -> on_architecture(CPU(), a), x), (ntuple(j -> getfield(base, j), fieldcount(M)), bm.params))
+    for b in 1:B
+        vals = ntuple(fieldcount(H)) do j
+            a = get(params, fieldname(H, j), nothing)
+            a === nothing && return fields[j]
+            return convert(fieldtype(H, j), a isa AbstractMatrix ? argmax(abs, view(a, :, b)) : a[b])     # conversion can keep a zero
+        end
+        _check_keeps(H, vals, "give each member a network with its own model, `batch([nets…])`")
+    end
     return nothing
 end
 @inline _resolve(bm::BatchedModel, i, b) = _resolve_member(bm, i, b)

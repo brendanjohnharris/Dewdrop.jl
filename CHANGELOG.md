@@ -347,6 +347,9 @@ that had been configured. Each now has a regression test.
 - `power_spectrum` of a solution, and the `bin` of `mua` and `susceptibility`, use the sampling interval of the
   record. With `every = 10`, a rhythm of 10 Hz appeared at 100 Hz, and bins of 10 ms held 100 ms. A `bin` shorter than
   the interval is refused.
+- A parameter sweep, with `batch(net; …)` or `model_overrides`, refuses a model whose constructor changes its arguments
+  (a percentage stored as a fraction, for example). Each sweep applied the constructor again, so members ran with other
+  parameters than their own.
 
 ### Changed
 
