@@ -512,3 +512,24 @@ end
     @test_throws "no derivative rule" Dewdrop._with_gradient(1.0, Tracked())
     @test Dewdrop._with_gradient(1.0, 2.0) === 1.0
 end
+
+@testitem "training takes a model whose reset is a whole number" begin
+    using ForwardDiff
+    import Dewdrop as D
+    struct Resets{T, R} <: D.AbstractNeuronModel
+        τ::T
+        Vθ::T
+        Vr::R
+    end
+    D.float_type(::Resets{T}) where {T} = T
+    D.statevars(::Type{<:Resets}) = (:V, :refrac)
+    D.threshold(m::Resets, V) = V ≥ m.Vθ
+    D.threshold_voltage(m::Resets) = m.Vθ
+    D.reset_value(m::Resets) = m.Vr
+    D.refractory(m::Resets) = zero(m.τ)
+    D.membrane_step(m::Resets, V, g, i, dt) = V + (i - V) * dt / m.τ
+    count(τ, Vr, backend) = sum(solve(DewdropNetwork(Resets(τ, one(τ), Vr), 1; input = 2.0, tspan = (0, 50)), FixedStep(0.1); backend).spike_count)
+    @test count(10.0, 0, Differentiable()) == count(10.0, 0, Serial()) > 0
+    @test ForwardDiff.derivative(τ -> count(τ, 0, Differentiable()), 10.0) ==
+        ForwardDiff.derivative(τ -> count(τ, 0.0, Differentiable()), 10.0) != 0
+end

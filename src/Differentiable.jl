@@ -91,7 +91,7 @@ end
     fired = free & threshold(m, _threshold_input(m, v))
     y = _logistic(β * (v - threshold_voltage(m)))
     s = free ? _with_gradient(oftype(v, fired), oftype(v, y)) : zero(v)
-    vr = reset_value(m)
+    vr = oftype(v, reset_value(m))
     v1 = _with_gradient(ifelse(fired, vr, v), v - s * (v - vr))
     w1 = _with_gradient(_spike_aux(m, w, fired), _diff_spike_aux(m, w, s))
     r1 = fired ? _refrac_arm(_primal(refractory(m)), _primal(dt)) : _primal(r)
