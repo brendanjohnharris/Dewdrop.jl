@@ -101,8 +101,6 @@ export PoissonDrive
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
 @inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_poisson_mean(d.rate, x.dt), d.seed, x.n, x.i, x.stream)
-@inline _kick_dt(s, dt) = dt
-@inline _kick_dt(::Union{PoissonDrive, InhomogeneousPoisson}, dt) = _primal(dt)
 stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """
@@ -287,7 +285,8 @@ Base.@constprop :aggressive function _init(
     arch = prob.arch
     T = float_type(prob.model)
     N = prob.n
-    dt = T(alg.dt)
+    dt = _primal(T(alg.dt))                                 # nobody differentiates by time
+    tspan = map(_primal, prob.tspan)
     _check_drive(prob.drive, dt)
     # a Heterogeneous / MultiModel model (per-neuron / per-group resolution) runs the fused per-neuron
     # path (`_resolve_backend` returned `Fused`) and needs the canonical schedule. Validate the
@@ -311,11 +310,10 @@ Base.@constprop :aggressive function _init(
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
-    syn_dt = _syn_dt(bk, dt)
-    syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, syn_dt), prob.projections)
+    syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
-    nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
+    nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
     foreach(m -> _check_source(m, syns), monitors)
     compaction = _make_compaction(scatter, arch, N, bk)
@@ -325,7 +323,7 @@ Base.@constprop :aggressive function _init(
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
-        0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
+        0, tspan[1], tspan[1], _window_end(tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
         gtot, itot, monitors, Int(sync_every), compaction, bk, threaded,
         prob.subpops, prob.positions, progress,
     )
@@ -426,8 +424,6 @@ function _init_voltage!(V, EL, v0::Tuple{<:Real, <:Real}, ::Type{T}, seed) where
     @. V = lo + (hi - lo) * draw_uniform(T, vseed, 0, idx)
     return V
 end
-
-@inline _syn_dt(::SimBackend, dt) = dt
 
 # One generic synapse-state builder: allocate the accumulators named by `_syn_accumulators`, size the delay
 # ring, and derive the coefficients. (`PoissonSource` and plastic projections keep their own more-specific

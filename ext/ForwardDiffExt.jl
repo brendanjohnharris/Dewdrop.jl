@@ -16,9 +16,6 @@ using ForwardDiff: Dual, value, partials
     return Dewdrop._primal(v) == Dewdrop._primal(θ) ? oftype(v, θ) : v
 end
 
-# Draw at the network's precision. The sample is constant, its amplitude need not be.
-@inline Dewdrop.draw_normal(::Type{D}, seed::Integer, n::Integer, i::Integer, b::Integer) where {T, D <: Dual{<:Any, T}} =
-    D(Dewdrop.draw_normal(T, seed, n, i, b))
 @inline Dewdrop.draw_uniform(::Type{D}, seed::Integer, n::Integer, i::Integer) where {T, D <: Dual{<:Any, T}} =
     D(Dewdrop.draw_uniform(T, seed, n, i))
 

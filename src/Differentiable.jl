@@ -19,9 +19,6 @@ function threshold_voltage end
 )
 @inline _primal(x) = x
 
-# Round the decay coefficients at the same precision as Serial.
-@inline _syn_dt(::Differentiable{T, false}, dt) where {T} = _primal(dt)
-
 # Exponentiate only nonpositive arguments. Even a finite exp(-x) can overflow when
 # multiplied by the incoming derivative before the reciprocal is differentiated.
 @inline function _logistic(x)
@@ -94,7 +91,7 @@ end
     vr = oftype(v, reset_value(m))
     v1 = _with_gradient(ifelse(fired, vr, v), v - s * (v - vr))
     w1 = _with_gradient(_spike_aux(m, w, fired), _diff_spike_aux(m, w, s))
-    r1 = fired ? _refrac_arm(_primal(refractory(m)), _primal(dt)) : _primal(r)
+    r1 = fired ? _refrac_arm(_primal(refractory(m)), dt) : _primal(r)
     return v1, w1, r1, s
 end
 @inline _threshold_input(m, v) = v

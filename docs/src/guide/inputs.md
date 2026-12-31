@@ -93,7 +93,7 @@ neuron `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a [b
 
 The time has the number type of the network. A `Float32` network passes a `Float32` even if you write
 `FixedStep(0.1)`. It accepts `f(t::Float32)`, `f(t::AbstractFloat)`, or `f(t::Real)`. A function that accepts only
-`t::Float64` raises a `MethodError` at the first step. Leave `t` untyped to accept dual numbers during training too.
+`t::Float64` raises a `MethodError` at the first step. Training passes a plain time too.
 
 The function is stateless and may use numbers and arrays. On the GPU it can only use those that it
 captures, which the network copies to the device when it is built. A function does not capture global variables, so

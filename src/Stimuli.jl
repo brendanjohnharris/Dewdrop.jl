@@ -39,12 +39,12 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 # (the derivative of a dual number).
 @inline _narrow(::Type{Float32}, y::Union{Float64, Signed, Unsigned, Rational}) = Float32(y)     # not `false`, no contribution
 @inline _narrow(::Type, y) = y
-@inline _current(s, x, T = typeof(x.dt)) = _narrow(T, stim_current(s, x))
-@inline _kick(s, x, T = typeof(x.dt)) = _narrow(T, stim_kick(s, x))
-@inline _noise(s, x, T = typeof(x.dt)) = _narrow(T, stim_noise(s, x))
-@inline function _conductance(s, x, T = typeof(x.dt))
+@inline _current(s, x) = _narrow(typeof(x.dt), stim_current(s, x))
+@inline _kick(s, x) = _narrow(typeof(x.dt), stim_kick(s, x))
+@inline _noise(s, x) = _narrow(typeof(x.dt), stim_noise(s, x))
+@inline function _conductance(s, x)
     g, i = stim_conductance(s, x)
-    return _narrow(T, g), _narrow(T, i)
+    return _narrow(typeof(x.dt), g), _narrow(typeof(x.dt), i)
 end
 
 # * point-filtered tuple unrolls (compile-time, Base.tail)
@@ -102,11 +102,9 @@ end
 
 # * Phase by phase, stimuli at the same point add from left to right.
 # A nondefault schedule uses these phases even on a device.
-# Round plain inputs at the network precision even when the state carries derivatives.
-# The fused smooth step keeps its original promotion of mixed inputs.
-@inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
-@inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, _kick_dt(s, dt), 0), typeof(_primal(dt)))
-@inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
+@inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
+@inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
 # itot base: first :current assigns, rest add; no :current → itot .= 0 (never happens: init always adds a
 # ConstantCurrent, so the assign path always runs and reproduces `itot .= input`).
@@ -155,7 +153,7 @@ end
     end
     return nothing
 end
-@inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0), typeof(_primal(dt)))
+@inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
 # :kick broadcast into V at deliver (per :kick stimulus). Reproduces `_apply_drive!` for a single PoissonDrive.
 function _apply_kicks!(stimuli, V, m, n, t, dt)
@@ -219,7 +217,7 @@ export ConstantCurrent
 stim_point(::Type{<:WhiteNoise}) = Val(:noise)
 @inline function stim_noise(w::WhiteNoise, x)
     s = _noise_scale(w, x.m, x.dt)                       # exact-OU scale (Noise.jl)
-    return s * draw_normal(typeof(s), w.seed, x.n, x.i, x.stream)
+    return s * draw_normal(typeof(x.dt), w.seed, x.n, x.i, x.stream)
 end
 
 # * init-time hooks: device upload + shape validation

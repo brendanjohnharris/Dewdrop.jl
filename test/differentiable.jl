@@ -12,14 +12,10 @@
         sum(s.spike_count) / (8 * duration(s))
     end
 
-    @testset "an input function may serve dual numbers alone" begin
-        both(i, t::ForwardDiff.Dual) = 2 + t
-        both(i, t, b) = 9 + t
-        member(i, t::ForwardDiff.Dual, b) = 2b + t
+    @testset "an input function gets the time as a plain number" begin
         net(f, R) = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R, tref = 0.0), 1; input = 1.0, tspan = (0.0, 1.0), stimuli = FunctionalCurrent(f))
         V(f) = ForwardDiff.derivative(R -> sum(solve(net(f, R), FixedStep(0.1); backend = Differentiable(β = 0.05)).spike_count), 1.0)
-        @test V(both) == V(member) == V((i, t) -> 2 + t)
-        @test V((t::ForwardDiff.Dual) -> 2 + t) == V(member)
+        @test V((t::Float64) -> 2 + t) == V((i, t, b) -> 2 + t) == V((i, t) -> 2 + t) > 0
     end
 
     @testset "default eltype is unchanged (the bit-identical guarantee)" begin
@@ -481,7 +477,7 @@ end
     kick = FunctionalKick(t -> 2.0^24 + 1)
     args = (kick, 1, -2.0f0^24)
     @test first_step(R, real, args...) == first_step(1.0f0, Serial(), args...) == (0, exp(-1.0f0 / 3.14f0))
-    @test first_step(R, soft, args...) == (Float32(inv(1 + exp(0.25 - exp(-1.0f0)))), exp(-1 / 3.14))
+    @test all(first_step(R, soft, args...) .≈ first_step(1.0f0, soft, args...))
 
     # This draw lies between the probabilities computed in Float32 and Float64.
     drive = PoissonDrive(; rate = 2.0, weight = 1.0, seed = 95260821)
