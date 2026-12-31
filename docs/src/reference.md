@@ -166,10 +166,12 @@ STD
 
 ## Differentiable backend
 
-The surrogate-gradient backend for automatic differentiation through a CPU run.
+See [training a connected network](@ref "4. Training a connected network") for a fit with real
+spikes and [reproducibility](guide/backends.md#Reproducibility) for rounding with dual numbers.
 
 ```@docs
 Differentiable
+threshold_voltage
 ```
 
 ## Recording

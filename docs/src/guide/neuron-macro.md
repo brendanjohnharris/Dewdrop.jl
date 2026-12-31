@@ -83,9 +83,15 @@ sol = solve(net, FixedStep(0.1))
 firing_rate(sol)                                                     # about 0.05 spikes per ms in each neuron
 ```
 
-`@neuron` models run on every backend except [`Turbo`](@ref), which needs a per-model SIMD kernel
-(see [adding a Turbo specialization](#Turbo-for-a-custom-model)), and [`Differentiable`](@ref), which needs a
-method of `Dewdrop.threshold_voltage`.
+For [`Differentiable`](@ref), give the voltage where the logistic derivative peaks.
+
+```julia
+Dewdrop.threshold_voltage(m::BiasLIF) = m.Vθ
+```
+
+The `@threshold` predicate still decides whether the neuron fires, including at equality. A model
+written by hand supplies the same two methods, `threshold` and `threshold_voltage`. [`Turbo`](@ref)
+needs a [per-model SIMD kernel](#Turbo-for-a-custom-model).
 
 ## The hand-written path
 

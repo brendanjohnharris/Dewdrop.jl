@@ -46,6 +46,9 @@ All notable changes to Dewdrop.jl are documented here.
 - Rebuilding a network for a batch keeps the model on its device. An input sweep could upload it
   again and change an array of the original network (#12).
 
+- The logistic derivative stays finite at voltages far from threshold in `Float32` (#18).
+- Gradients pass through delayed connections in Enzyme reverse mode, including from silent neurons.
+- With ForwardDiff, training accepts `WhiteNoise`, random initial voltages and spike rasters.
 - `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
   number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.
 - A `MultiModel` with an empty group runs on the GPU.
@@ -172,6 +175,10 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- `Differentiable()` now fires, resets, adapts and counts refractory steps as `Serial()` does. The logistic
+  curve supplies the spike derivative alone. A refractory period no longer nearly silences the network.
+  Use `smooth = true` for the previous fractional spikes and finite difference checks (#47, #17).
+- `Differentiable()` records `:itot` and `:gtot` in the default mode.
 - Each `drive!` without a `seed` that follows another gets its own wiring and spikes, from its position among the
   drives. They all shared one default seed, so drives with the same parameters had the same wiring and fired on
   the same steps. The first drive, and drives with a given `seed`, are unchanged.

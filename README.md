@@ -73,8 +73,10 @@ Experimental, but broad. Implemented and tested:
   Poisson sources, and an exact Ornstein-Uhlenbeck `WhiteNoise` SDE term.
 - **Plasticity**: event-driven STDP (mutable weights + traces) and short-term depression.
 - **Engine**: fixed-step `CommonSolve` interface with pluggable execution backends
-  (`Serial`/`Fused`/`Turbo`/`Differentiable`, chosen by `Auto`), a CUDA GPU path via a fused
+  (`Auto` chooses `Fused` or `Serial`), optional SIMD with `Turbo`, a CUDA GPU path via a fused
   megakernel, and ensemble + block-diagonal batching.
+- **Training** with `backend = Differentiable()` on the CPU uses real spikes and a logistic derivative.
+  Use `Differentiable(; smooth = true)` for fractional spikes and checks by finite differences.
 - **Outputs**: opt-in windowed monitors (`Trace`/`Spikes`/`Aggregate`/`Probe`), named
   subpopulations (`sol[:E]`), `Unitful` inputs, labelled
   `TimeseriesBase` outputs, and host-side statistical observables.

@@ -101,8 +101,9 @@ When two aims conflict, the earlier one wins.
 4. **Size.** One maintainer can understand the whole code base.
 5. **New features** beyond these scales.
 
-Users may give up some accuracy by name: [`Turbo`](@ref) for speed, and [`Differentiable`](@ref) for gradients.
-[`Auto`](@ref), the default, picks neither.
+[`Turbo`](@ref) trades some accuracy for speed. [`Differentiable`](@ref) approximates the derivative of a
+spike and keeps the spike itself. Only `smooth = true` replaces spikes with fractions for finite difference
+checks. [`Auto`](@ref), the default, selects `Fused` or `Serial`.
 
 ## Promises
 
@@ -115,7 +116,7 @@ Users may give up some accuracy by name: [`Turbo`](@ref) for speed, and [`Differ
 | A batch member and its own solve, with the same inputs and random stream | Same spikes |
 | `Turbo` and `Serial` | Same number of spikes per neuron in the tests; voltages differ in the last digits |
 | CPU and GPU | Same wiring and random numbers, up to the rounding of `exp` and `log`; a long run can diverge, with a similar number of spikes |
-| `Differentiable` and `Serial` | A different, smooth network; check a fit with `Fused` |
+| `Differentiable` and `Serial` | Same spikes and state bits with plain numbers. With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
 | Two releases | Same spikes, unless the changelog says otherwise |
 
 ## Rules for changing the package

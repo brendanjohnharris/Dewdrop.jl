@@ -36,6 +36,12 @@ julia> Dewdrop.statevars(AdEx)
 (:V, :refrac, :w)
 ```
 
+For [training](@ref "4. Training a connected network"), [`Differentiable`](@ref) supports `LIF`, `AdaptLIF`,
+`AdEx` and [custom models](neuron-macro.md) with a threshold voltage. The logistic derivative is centered
+at `Vθ` for both LIF models and at `Vpeak` for `AdEx`. The numerical cutoff in `AdEx` caps the voltage
+but passes through its derivative. Adaptation jumps by the full `b` on each spike
+and carries the spike derivative. The refractory timer counts whole steps and carries no derivative.
+
 ### LIF
 
 [`LIF`](@ref) is the leaky integrate-and-fire unit, integrated by its exact propagator over the step.
