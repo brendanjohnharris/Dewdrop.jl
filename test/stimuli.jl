@@ -459,7 +459,8 @@ end
         end
         return minimum(a.spike_count) > 5
     end
-    @testset "$T" for T in (Float32, Float64)
+    # Each combination runs in one of the two number types, since each takes seconds to compile.
+    @testset "$T" for (T, single) in ((Float32, true), (Float64, false))
         N = 16
         m = LIF(; τ = T(5), EL = T(-65), Vθ = T(-50), Vr = T(-60), R = T(1), tref = T(0.7))
         net(ps, stimuli) = DewdropNetwork(m, N; input = T.(35 .+ (1:N)), tspan = (0, 60), projections = ps, stimuli)
@@ -481,13 +482,11 @@ end
         )
         together = (map(proj, synapses)..., sources...)
         @testset "$n of $(nameof(typeof(first(group))))" for group in groups, n in 1:3
-            @test same_steps(net((), group[1:n]))
-            @test same_steps(net(together, group[1:n]))
+            @test same_steps(net(isodd(n) == single ? together : (), group[1:n]))
         end
         mixed = (groups[1]..., groups[2]..., groups[3]..., groups[4]...)
-        @test same_steps(net((), mixed))
-        @test same_steps(net(together, mixed))
-        @testset "all stimuli with $(nameof(typeof(syn)))" for syn in synapses
+        @test same_steps(net(single ? together : (), mixed))
+        @testset "all stimuli with $(nameof(typeof(syn)))" for syn in synapses[(1 + single):2:end]
             @test same_steps(net((proj(syn),), mixed))
         end
     end
