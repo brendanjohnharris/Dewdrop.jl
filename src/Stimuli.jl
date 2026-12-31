@@ -223,13 +223,6 @@ struct _Uniform{F}
     f::F
 end
 @inline (u::_Uniform)(i, t) = u.f(t)
-# A narrow f(t) used to move unwrapped. Its new type can have an f(i, t) method.
-function _moved(u::_Uniform, f)
-    typeof(f) === typeof(u.f) || applicable(_innermost(u.f), 1.0) || return _lift_it(f)
-    return _Uniform(f)
-end
-Adapt.adapt_structure(to, u::_Uniform) = _moved(u, adapt(to, u.f))
-convertfloat(::Type{T}, u::_Uniform) where {T <: AbstractFloat} = _moved(u, convertfloat(T, u.f))
 struct _PerMember{F}
     f::F
 end
@@ -267,6 +260,7 @@ end
 # On the CPU a function keeps the arrays it holds, which the caller may change between steps; a device needs its own.
 _upload_f(arch, f) = on_architecture(arch, f)
 _upload_f(::CPU, f) = f
+_upload_f(arch::CPU, a::AbstractArray) = on_architecture(arch, a)
 
 """
     FunctionalCurrent(f)
@@ -287,12 +281,8 @@ struct FunctionalCurrent{F} <: AbstractStimulus
 end
 FunctionalCurrent(f) = _rewrap(FunctionalCurrent, _lift_it(f))
 _rewrap(::Type{S}, f) where {S} = S{typeof(f)}(f)
-# A move that changes the type of the function can change the methods it has; only then is the form settled again.
-_moved(::Type{S}, f, g) where {S} = typeof(f) === typeof(g) ? _rewrap(S, g) : S(g)
-Adapt.adapt_structure(to, c::FunctionalCurrent) = _moved(FunctionalCurrent, c.f, adapt(to, c.f))
 stim_point(::Type{<:FunctionalCurrent}) = Val(:current)
 @inline stim_current(c::FunctionalCurrent, x) = _call_it(c.f, x)
-stim_upload(c::FunctionalCurrent, arch) = _moved(FunctionalCurrent, c.f, _upload_f(arch, c.f))
 export FunctionalCurrent
 
 """
@@ -306,15 +296,9 @@ struct FunctionalKick{F} <: AbstractStimulus
     FunctionalKick{F}(f) where {F} = new{F}(f)
 end
 FunctionalKick(f) = _rewrap(FunctionalKick, _lift_it(f))
-Adapt.adapt_structure(to, c::FunctionalKick) = _moved(FunctionalKick, c.f, adapt(to, c.f))
 stim_point(::Type{<:FunctionalKick}) = Val(:kick)
 @inline stim_kick(c::FunctionalKick, x) = _call_it(c.f, x)
-stim_upload(c::FunctionalKick, arch) = _moved(FunctionalKick, c.f, _upload_f(arch, c.f))
 export FunctionalKick
-
-# A callable may accept a different number of arguments after a change of precision.
-convertfloat(::Type{T}, s::FunctionalCurrent) where {T <: AbstractFloat} = _moved(FunctionalCurrent, s.f, convertfloat(T, s.f))
-convertfloat(::Type{T}, s::FunctionalKick) where {T <: AbstractFloat} = _moved(FunctionalKick, s.f, convertfloat(T, s.f))
 
 """
     FunctionalConductance(f; Erev)
@@ -328,10 +312,8 @@ struct FunctionalConductance{F, T} <: AbstractStimulus
     Erev::T
 end
 FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(Erev))
-Adapt.@adapt_structure FunctionalConductance
 stim_point(::Type{<:FunctionalConductance}) = Val(:conductance)
 @inline stim_conductance(c::FunctionalConductance, x) = (g = _call_it(c.f, x); (g, g * c.Erev))
-stim_upload(c::FunctionalConductance, arch) = FunctionalConductance(_upload_f(arch, c.f), c.Erev)
 export FunctionalConductance
 
 # * TimedArray (tabulated, indexed by step)
@@ -409,13 +391,10 @@ function InhomogeneousPoisson(rate; weight, seed = 0)
     r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)
     return InhomogeneousPoisson(r, float(weight), domain_seed(seed, DOMAIN_INHOMPOISSON))
 end
-Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
 @inline _poisson_mean(rate, dt) = _narrow(typeof(dt), _primal(rate)) * dt
 @inline stim_kick(d::InhomogeneousPoisson, x) =
     d.weight * draw_poisson(_poisson_mean(_rate_at(d.rate, x), x.dt), d.seed, x.n, x.i, x.stream)
-stim_upload(d::InhomogeneousPoisson, arch) =
-    InhomogeneousPoisson((d.rate isa AbstractArray ? on_architecture : _upload_f)(arch, d.rate), d.weight, d.seed)
 function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
     d.rate isa AbstractArray && _check_table("InhomogeneousPoisson rate", d.rate)
     d.rate isa AbstractVector && length(d.rate) != N &&
@@ -438,6 +417,16 @@ _columns(
 ) = view(parent(a), js, :)
 _step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
+
+# Every move of a live input, to a device or another number type. It can change the type of the function and so
+# the methods it has; only then is the call form settled again.
+const _LiveInput = Union{_Uniform, FunctionalCurrent, FunctionalKick, FunctionalConductance, InhomogeneousPoisson}
+_settled(old, new) = typeof(new) === typeof(old) || new isa Union{Number, AbstractArray} ? new : _lift_it(new)
+_move_input(move, s, operation) = _move_fields(s, map(x -> _settled(x, move(x)), _fields(s)), operation)
+_move_input(move, u::_Uniform, operation) = (f = move(u.f); typeof(f) === typeof(u.f) ? _Uniform(f) : _lift_it(f))
+Adapt.adapt_structure(to, s::_LiveInput) = _move_input(x -> adapt(to, x), s, "Adapt.adapt_structure")
+convertfloat(::Type{T}, s::_LiveInput) where {T <: AbstractFloat} = _move_input(x -> convertfloat(T, x), s, "Dewdrop.convertfloat")
+stim_upload(s::_LiveInput, arch) = _move_input(x -> _upload_f(arch, x), s, "Adapt.adapt_structure")
 
 # * analytic input shapes (live, → FunctionalCurrent)
 """

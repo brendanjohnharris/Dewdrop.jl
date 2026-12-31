@@ -771,7 +771,7 @@ end
         @test V(GROWING[1]; arch) == V(FunctionalCurrent((i, t) -> 4.0f0))
         @test V(GROWING[2]; arch) == V(FunctionalKick((i, t) -> 4.0f0))
     end
-    for S in (FunctionalCurrent, FunctionalKick)
+    for S in (FunctionalCurrent, FunctionalKick, f -> FunctionalConductance(f; Erev = 30.0f0), f -> InhomogeneousPoisson(f; weight = 0.2f0))
         s = S(Stored([4.0f0]))
         moved = solve!(adapt(JLArray, init(net(s), FixedStep(0.5f0))))
         @test V(s) == V(S((i, t) -> 4.0f0)) == V(s; arch = StimDevice()) == Array(moved.state.state.V)
