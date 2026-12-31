@@ -50,12 +50,13 @@ end
 Freeze a [`NetworkBuilder`](@ref) into an immutable, reusable [`AbstractNetworkSpec`](@ref): a structured
 network description that materialises into a `DewdropNetwork` at solve time (carrying the builder's `tspan`
 as the default, overridable per solve). Retains the projection recipes, so it renders as a full tree and is
-a clean source for future batching. A snapshot; later mutation of `nb` does not affect the frozen spec.
+a clean source for future batching. A snapshot: later changes to `nb`, or to the arrays given to it, do not reach the
+frozen spec.
 """
-freeze(nb::NetworkBuilder) = FrozenBuilder(
-    nb.arch, nb.tspan, copy(nb.names), copy(nb.models),
-    copy(nb.sizes), copy(nb.inputs), copy(nb.positions), copy(nb.projspecs), nb.drive, Tuple(nb.stimuli)
-)
+function freeze(nb::NetworkBuilder)
+    parts = (nb.names, nb.models, nb.sizes, nb.inputs, nb.positions, nb.projspecs, nb.drive, Tuple(nb.stimuli))
+    return FrozenBuilder(nb.arch, nb.tspan, deepcopy(parts)...)        # one copy, so that shared arrays stay shared
+end
 export freeze
 
 # thunk spec: a captured constructor + its kwargs

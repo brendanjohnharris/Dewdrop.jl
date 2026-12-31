@@ -350,6 +350,7 @@ that had been configured. Each now has a regression test.
 - A parameter sweep, with `batch(net; …)` or `model_overrides`, refuses a model whose constructor changes its arguments
   (a percentage stored as a fraction, for example). Each sweep applied the constructor again, so members ran with other
   parameters than their own.
+- `freeze` copies the arrays given to the builder. A change to an input array after `freeze` changed the frozen network.
 
 ### Changed
 
