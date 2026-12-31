@@ -735,6 +735,30 @@ end
     end
 end
 
+@testitem "a function of time alone receives the network's time type" setup = [Stimuli] begin
+    m = LIF(10.0f0, 0.0f0, 100.0f0, 0.0f0, 1.0f0, 0.0f0)
+    function voltage(stimuli; kw...)
+        net = DewdropNetwork(m, 2; input = 0.0f0, tspan = (0, 1), stimuli)
+        return solve(net, FixedStep(0.1); progress = false, kw...).state.state.V
+    end
+    signal(::Type{T}) where {T} = (t::T) -> 4 + t
+    @testset "$name" for (name, input) in (
+            "current" => FunctionalCurrent, "kick" => FunctionalKick,
+            "conductance" => f -> FunctionalConductance(f; Erev = 30.0f0),
+            "Poisson rate" => f -> InhomogeneousPoisson(f; weight = 0.2f0, seed = 3),
+        )
+        ref = voltage(input(t -> 4 + t); backend = Serial())
+        @test !iszero(ref)
+        @test convertfloat(Float32, input(Gain(4.0))) === input(Gain(4.0f0))  # gains a two-argument method
+        for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2, streams = [0, 0]))
+            for T in (Float32, AbstractFloat, Real)
+                @test voltage(input(signal(T)); kw...) == (haskey(kw, :batch) ? [ref ref] : ref)
+            end
+            @test_throws MethodError voltage(input(signal(Float64)); kw...)
+        end
+    end
+end
+
 @testitem "the call form of an input function" setup = [Stimuli] begin
     m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
     net(s; arch = SARCH) = DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0f0, 1.0f0), stimuli = s, arch)
@@ -753,6 +777,15 @@ end
         @test V(s) == V(S((i, t) -> 4.0f0)) == V(s; arch = StimDevice()) == Array(moved.state.state.V)
     end
     @test itot(Dewdrop.convertfloat(Float32, FunctionalCurrent(Gain(4.0))))[:, 1] == [4, 8]
+    @test itot(FunctionalCurrent(Gain(4.0)))[:, 1] == [4, 4]
+    @test all(==(1), itot(FunctionalCurrent(abs ∘ ((t::Float32) -> -1.0f0))))
+    optional(i, t::Float32, b = 1) = b
+    several(t::Float32) = 0
+    several(i, t, b) = b
+    @test itot(FunctionalCurrent(optional); batch = 2)[1, :, 1] == [1, 1]
+    @test itot(FunctionalCurrent(several); batch = 2)[1, :, 1] == [1, 2]
+    @test all(==(2), itot(FunctionalCurrent((args...) -> length(args))))
+    @test FunctionalCurrent(t -> nothing).f(1, 0.0f0) === nothing
     # a composition accepts any arguments, so its innermost function decides; it was always called with two
     @test itot(FunctionalCurrent(abs ∘ mixedform))[:, 1] == [2, 4] && all(==(9), itot(FunctionalCurrent(mixedform)))
     @test all(==(1), itot(FunctionalCurrent(abs ∘ (t -> -1.0f0))))

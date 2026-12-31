@@ -41,6 +41,8 @@ All notable changes to Dewdrop.jl are documented here.
 ### Fixed
 
 - `FunctionalConductance` no longer allocates a vector of pairs at every step on `Serial` and `Turbo` (#19).
+- `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of `InhomogeneousPoisson` recognize
+  functions of time alone that accept only `Float32` or another specific real type (#13).
 - `convertfloat` and the default device upload preserve stored model fields. Applying the constructor
   twice could divide a gain by 100 again and silence a neuron. A parameter change that would leave
   inconsistent fields now raises an `ArgumentError` before the run (#38).

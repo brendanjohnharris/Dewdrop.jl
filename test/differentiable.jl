@@ -19,6 +19,7 @@
         net(f, R) = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R, tref = 0.0), 1; input = 1.0, tspan = (0.0, 1.0), stimuli = FunctionalCurrent(f))
         V(f) = ForwardDiff.derivative(R -> sum(solve(net(f, R), FixedStep(0.1); backend = Differentiable(β = 0.05)).spike_count), 1.0)
         @test V(both) == V(member) == V((i, t) -> 2 + t)
+        @test V((t::ForwardDiff.Dual) -> 2 + t) == V(member)
     end
 
     @testset "default eltype is unchanged (the bit-identical guarantee)" begin

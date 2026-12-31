@@ -254,14 +254,19 @@ function _check_stimulus(s)
 end
 
 # * FunctionalCurrent / FunctionalKick / FunctionalConductance (live f)
-# A user input function is called as `f(i, t)`, `f(t)`, or `f(i, t, b)`, the first of these it has a method for; the
-# last two are wrapped. That is settled host-side, when the user makes the stimulus, so the per-neuron call is a plain
-# static dispatch. The wrappers are structs (not closures) so `Adapt` moves them cleanly onto the device.
+# Settle the call form when the user makes the stimulus. The wrappers for f(t) and f(i, t, b)
+# keep the per-neuron call static and move to the device with Adapt.
 struct _Uniform{F}
     f::F
 end
 @inline (u::_Uniform)(i, t) = u.f(t)
-Adapt.@adapt_structure _Uniform
+# A narrow f(t) used to move unwrapped. Its new type can have an f(i, t) method.
+function _moved(u::_Uniform, f)
+    typeof(f) === typeof(u.f) || applicable(_innermost(u.f), 1.0) || return _lift_it(f)
+    return _Uniform(f)
+end
+Adapt.adapt_structure(to, u::_Uniform) = _moved(u, adapt(to, u.f))
+convertfloat(::Type{T}, u::_Uniform) where {T <: AbstractFloat} = _moved(u, convertfloat(T, u.f))
 struct _PerMember{F}
     f::F
 end
@@ -283,10 +288,10 @@ function _lift_it(f)
     applicable(g, 1, t) && return f
     f isa ComposedFunction || !applicable(g, t) || return _Uniform(f)     # the common case, before the slow `methods`
     takes(T...) = !isempty(methods(g, Tuple{T...}))                # at any time: a method may serve Float32 or dual numbers alone
-    pair = takes(Int, Real)
-    f isa ComposedFunction && pair && return f                     # it was always called as `f(i, t)`
+    takes(Int, Real) && return f                                  # a composition always preferred two arguments
     applicable(g, t) && return _Uniform(f)
-    return !pair && takes(Int, Real, Int) ? _PerMember(f) : f
+    takes(Int, Real, Int) && return _PerMember(f)
+    return takes(Real) ? _Uniform(f) : f                          # a narrower f(t) must not displace an existing call
 end
 @inline _call_it(f, x) = f(x.i, x.t)
 @inline _call_it(u::_PerMember, x) = u.f(x.i, x.t, x.b)
@@ -305,9 +310,10 @@ _upload_f(::CPU, f) = f
 
 An external input current evaluated LIVE at every step from `f(t)` (space-uniform), `f(i, t)` (per neuron
 `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a batch; 1 in a single run), folded into
-`itot`. `f` is called in the first of the forms `f(i, t)`, `f(t)`, and `f(i, t, b)` that it has a method for, so a
-function with an optional third argument (`f(i, t, b = 1)`) or with any number of arguments (`f(args...)`) does not
-receive the member. Pure and stateless. `f` may use numbers and arrays; a network built for the GPU copies those that `f`
+`itot`. The time has the number type of the network. For example, `f(t::Float32)` works in a `Float32` network
+and `f(t::Float64)` alone raises a `MethodError` there. For untyped arguments Dewdrop picks the first available
+form in the order `f(i, t)`, `f(t)`, `f(i, t, b)`. An optional third argument or `f(args...)` gets no member.
+Keep `f` pure and stateless. It may use numbers and arrays. A network built for the GPU copies those that `f`
 captures to the device (write `f` in a `let` block or a function, since it does not capture global variables; a
 callable struct needs `Adapt.@adapt_structure`). For recorded / tabulated signals use [`TimedArray`](@ref); for common
 analytic shapes see [`ramp`](@ref) / [`step_input`](@ref) / [`sinusoid`](@ref) / [`pulses`](@ref).

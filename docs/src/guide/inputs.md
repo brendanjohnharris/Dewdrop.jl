@@ -88,9 +88,14 @@ fig
 
 [`FunctionalCurrent`](@ref) evaluates a pure function at every step: `f(t)` (space-uniform), `f(i, t)` (per
 neuron `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a [batch](@ref "Batching and ensembles");
-1 in a single run). It is called in the first of the forms `f(i, t)`, `f(t)`, and `f(i, t, b)` that it has a method
-for, so a function with an optional third argument or with any number of arguments does not receive the member.
-It is stateless. The function may use numbers and arrays. On the GPU it can only use those that it
+1 in a single run). With untyped arguments, Dewdrop picks the first available form in the order `f(i, t)`, `f(t)`,
+`f(i, t, b)`. A function with an optional third argument or with any number of arguments gets no member.
+
+The time has the number type of the network. A `Float32` network passes a `Float32` even if you write
+`FixedStep(0.1)`. It accepts `f(t::Float32)`, `f(t::AbstractFloat)`, or `f(t::Real)`. A function that accepts only
+`t::Float64` raises a `MethodError` at the first step. Leave `t` untyped to accept dual numbers during training too.
+
+The function is stateless and may use numbers and arrays. On the GPU it can only use those that it
 captures, which the network copies to the device when it is built. A function does not capture global variables, so
 write it in a `let` block or inside another function.
 
