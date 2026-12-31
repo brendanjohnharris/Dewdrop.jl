@@ -44,6 +44,9 @@ All notable changes to Dewdrop.jl are documented here.
   run some spikes. Every kick reads the voltage at the start of the step (#41).
 - A `SynapticInput` evaluates its stimulus once per neuron and step, and no longer twice for a dual-exponential
   synapse on `Serial` and `Turbo` (#22).
+- `@neuron` defines `Dewdrop.threshold_voltage` for a threshold such as `V ≥ Vθ`, so these models train without a
+  method written by hand; remove yours if it says the same. A model without the method is refused before the run,
+  with a message that says what to define (#27).
 - `FunctionalConductance` no longer allocates a vector of pairs at every step on `Serial` and `Turbo` (#19).
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of `InhomogeneousPoisson` recognize
   functions of time alone that accept only `Float32` or another specific real type (#13). All four check the form of a

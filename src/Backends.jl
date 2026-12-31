@@ -159,5 +159,9 @@ function _check_backend(b::Differentiable, prob)
         throw(ArgumentError("backend = Differentiable() does not support plastic (STDP) projections: the plastic scatter is a separately-gated path. Train weights via the surrogate-weighted scatter instead (Dual-typed connectome weights)."))
     _is_hetero(prob.model) &&
         throw(ArgumentError("backend = Differentiable() does not yet support Heterogeneous / MultiModel models"))
+    if !applicable(threshold_voltage, prob.model)
+        name = nameof(typeof(prob.model))
+        throw(ArgumentError("backend = Differentiable() needs the threshold voltage of $name. Define it for your model, for example `Dewdrop.threshold_voltage(m::$name) = m.Vθ`."))
+    end
     return nothing
 end

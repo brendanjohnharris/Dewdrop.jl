@@ -75,8 +75,6 @@ These gaps break principle 2 or 3.
 - **Training of varied networks, and training on a GPU.** Any network that Dewdrop can simulate should be trainable,
   on any device. Today [`Differentiable`](@ref) runs on the CPU alone, and refuses populations with distributed
   parameters, several neuron models, or projections with `STDP`.
-- **Training of custom models.** An `@neuron` model fails with a bare `MethodError` until the user adds a method of
-  `Dewdrop.threshold_voltage`.
 - **Custom models with adaptation.** A model with a further state variable, such as an adaptation current, uses
   methods that are not public yet.
 - **Learning in a shared batch.** The keyword `batch = B` and the modes `:shared` and `:fused` refuse `STDP`; the

@@ -173,3 +173,79 @@ end
     @test_throws "@timeconstant must be an expression of the parameters" @eval $(model(:R, :(τ / (1 + exp(I)))))
     @test (@eval $(model(:(2R), :(τ / 2)))) isa Type
 end
+
+@testsnippet Thresholds begin
+    for (name, predicate) in (
+            (:Offset, :(max(cutoff, 0) + 0.25 ≤ V)), (:Constant, :(3 <= V)),
+            (:Shifted, :(V + bias ≥ cutoff)), (:Moving, :(V ≥ cutoff + abs(V))),
+            (:Gated, :(V ≥ cutoff && I > 0)), (:Called, :(isless(cutoff, V))), (:Falling, :(V ≤ cutoff)),
+        )
+        @eval @neuron $name begin
+            @parameters τ = 1 EL = 0 cutoff = 2 bias = 1
+            @state V refrac
+            @asymptote EL + I
+            @resistance 1
+            @timeconstant τ
+            @threshold $predicate
+            @reset -1
+            @refractory 0
+        end
+    end
+end
+
+@testitem "@neuron gives the surrogate center in the model's number type" tags = [:fast] setup = [Macro, Thresholds] begin
+    using ForwardDiff
+    voltage = Dewdrop.threshold_voltage
+    @test voltage(MacroLIF()) === 20.0
+    @test voltage(IntDefaultLIF(; Vθ = 15.0f0)) === 15.0f0
+    @test voltage(MacroHygiene.HygieneLIF()) === 20.0
+    for x in (Float16(4), 4.0f0, 4.0, BigFloat(4), ForwardDiff.Dual(4.0f0, 1.0f0))
+        for (m, expected) in ((Offset(; cutoff = x), x + 0.25), (Constant(; τ = x), 3))
+            θ = @inferred voltage(m)
+            @test θ isa typeof(x)
+            @test θ == oftype(x, expected)
+        end
+    end
+end
+
+@testitem "only a direct comparison gives a threshold voltage, and a model can supply its own" setup = [Thresholds] begin
+    for m in (Shifted(), Moving(), Gated(), Called(), Falling())
+        @test !applicable(Dewdrop.threshold_voltage, m)
+    end
+    net(m) = DewdropNetwork(m, 1; input = 4, tspan = (0, 1))
+    for m in (Shifted(), FNSNeuron()), smooth in (false, true)
+        name = nameof(typeof(m))
+        backend = Differentiable(; smooth)
+        @test_throws ArgumentError init(net(m), FixedStep(1); backend)
+        @test_throws "Dewdrop.threshold_voltage(m::$name) =" init(net(m), FixedStep(1); backend)
+    end
+
+    Dewdrop.threshold_voltage(m::Shifted) = m.cutoff - m.bias
+    for smooth in (false, true)
+        sol = solve(net(Shifted()), FixedStep(1); backend = Differentiable(; smooth))
+        @test only(sol.spike_count) > 0
+    end
+end
+
+@testitem "a macro LIF gives LIF's spike counts and threshold gradients" setup = [Macro] begin
+    using ForwardDiff
+    function counts(model, θ, smooth)
+        m = model(; τ = 4, EL = 0, Vθ = θ, Vr = 0, R = 1, tref = 0)
+        net = DewdropNetwork(m, 3; input = [24, 26, 28], tspan = (0, 36))
+        return solve(net, FixedStep(0.1); backend = Differentiable(; β = 0.3, smooth)).spike_count
+    end
+    for smooth in (false, true), θ in (15.0f0, 15.0)
+        dual = ForwardDiff.Dual(θ, one(θ))
+        result = counts(MacroLIF, dual, smooth)
+        ref = counts(LIF, dual, smooth)
+        @test all(>(0), ForwardDiff.value.(result))
+        @test isequal(ForwardDiff.value.(result), ForwardDiff.value.(ref))
+        gradient = ForwardDiff.partials.(result, 1)
+        @test all(isfinite, gradient) && !iszero(gradient)
+        @test isequal(gradient, ForwardDiff.partials.(ref, 1))
+        if smooth && θ isa Float64
+            h = 1.0e-4
+            @test gradient ≈ (counts(MacroLIF, θ + h, smooth) - counts(MacroLIF, θ - h, smooth)) / (2h) rtol = 1.0e-6
+        end
+    end
+end

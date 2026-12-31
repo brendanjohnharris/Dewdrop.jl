@@ -258,7 +258,6 @@ end
         @reset Vr
         @refractory tref
     end
-    Dewdrop.threshold_voltage(m::StrictLIF) = m.cutoff
 
     function models(R::T, tref) where {T}
         p = (; τ = T(4), EL = T(-65), Vθ = T(-50), Vr = T(-62.3), R, tref = T(tref))

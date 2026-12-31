@@ -3,8 +3,9 @@
 """
     threshold_voltage(model) -> V
 
-The voltage at the center of the surrogate spike. This is `Vθ` for `LIF` and `AdaptLIF`, and `Vpeak`
-for `AdEx`. Define it for a custom model alongside [`threshold`](@ref), which decides when it fires.
+The voltage at the center of the logistic curve from which [`Differentiable`](@ref) takes the derivative of a spike,
+or a fractional spike. This is `Vθ` for `LIF` and `AdaptLIF`, and `Vpeak` for `AdEx`; [`@neuron`](@ref) defines it for
+thresholds such as `V ≥ x`. Define it for another model alongside [`threshold`](@ref), which decides when it fires.
 """
 function threshold_voltage end
 @inline threshold_voltage(m::LIF) = m.Vθ
