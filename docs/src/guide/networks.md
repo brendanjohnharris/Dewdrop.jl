@@ -88,7 +88,15 @@ background drive (every neuron receives independent external spikes each step):
 drive!(nb, PoissonDrive(rate = 10.0, weight = 0.1))
 ```
 
-The synapse form wires `n_ext` virtual Poisson sources (rate `rate`, here in Hz) onto a `target` subpopulation by
+With a synapse and a stimulus, `drive!` delivers the events of the stimulus to a `target` subpopulation through that
+synapse, drawn anew for every neuron (a [`SynapticInput`](@ref)). Arrays and functions of the stimulus are indexed by
+the neuron in the whole network:
+
+```julia
+drive!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), PoissonDrive(rate = 2.4, weight = 0.4))   # 2.4 events per ms
+```
+
+With a synapse and keywords, it wires `n_ext` virtual Poisson sources (rate `rate`, here in Hz) onto a `target` subpopulation by
 [`fixed_prob`](@ref), delivering through any synapse model (the postsynaptic kinetics). This is a
 streaming drive: no precomputed event matrix:
 
@@ -96,7 +104,7 @@ streaming drive: no precomputed event matrix:
 drive!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0); rate = 8.0, n_ext = 1000, p = 0.02, weight = 0.4)
 ```
 
-Several synapse drives are independent: without a `seed`, each gets its own from its position among the
+Several such drives are independent: without a `seed`, each gets its own from its position among the
 drives. Give two the same `fire_seed` and `rate` to make them a shared common-mode source: the same external
 spikes, independent fan-out.
 

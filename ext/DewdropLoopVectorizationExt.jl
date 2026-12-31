@@ -13,7 +13,7 @@ module DewdropLoopVectorizationExt
 
 using LoopVectorization
 import Dewdrop
-import Dewdrop: AdEx, LIF, turbo_kernel, _ADEX_EXP_CAP, _refrac_arm
+import Dewdrop: AdEx, LIF, turbo_kernel, _ADEX_EXP_CAP, _refrac_arm, _steps_per
 
 # Registration: which built-in models have a Turbo specialization
 turbo_kernel(::Type{<:AdEx}) = _turbo_adex!
@@ -29,7 +29,7 @@ function _turbo_adex!(integ)
     dt = integ.dt
     C, gL, EL, VT, ΔT = m.C, m.gL, m.EL, m.VT, m.ΔT
     Vr, Vpeak, a, b, τw = m.Vr, m.Vpeak, m.a, m.b, m.τw
-    tref, h = _refrac_arm(m.tref, dt), dt / 2
+    tref, idt = _refrac_arm(m.tref, dt), _steps_per(dt)
     R = inv(gL); τ = C / gL
     z = zero(eltype(V)); cap = eltype(V)(_ADEX_EXP_CAP)
     @turbo for i in eachindex(V)
@@ -45,8 +45,8 @@ function _turbo_adex!(integ)
         v_adv = ifelse(vc ≥ Vpeak, Vpeak, vc)
         # refractory clamp → threshold (at Vpeak) → reset + spike-triggered w increment
         v1 = ifelse(r > z, Vr, v_adv)
-        rd = r - dt
-        r1 = ifelse(rd > h, rd, z)                          # _refrac_tick
+        k = round(r * idt) - 1
+        r1 = ifelse(k ≤ z, z, dt * k)                       # _refrac_tick
         s = (r1 ≤ z) & (v1 ≥ Vpeak)
         V[i] = ifelse(s, Vr, v1)
         w[i] = ifelse(s, w2 + b, w2)
@@ -65,7 +65,7 @@ function _turbo_lif!(integ)
     m = integ.model::LIF
     dt = integ.dt
     EL, R, τ, Vθ, Vr = m.EL, m.R, m.τ, m.Vθ, m.Vr
-    tref, h = _refrac_arm(m.tref, dt), dt / 2
+    tref, idt = _refrac_arm(m.tref, dt), _steps_per(dt)
     z = zero(eltype(V))
     @turbo for i in eachindex(V)
         v = V[i]; r = refrac[i]; it = itot[i]; gt = gtot[i]
@@ -73,8 +73,8 @@ function _turbo_lif!(integ)
         V∞ = (EL + R * it) / denom
         v_adv = V∞ + (v - V∞) * exp(-dt * denom / τ)        # membrane_step = _coba_step
         v1 = ifelse(r > z, Vr, v_adv)
-        rd = r - dt
-        r1 = ifelse(rd > h, rd, z)                          # _refrac_tick
+        k = round(r * idt) - 1
+        r1 = ifelse(k ≤ z, z, dt * k)                       # _refrac_tick
         s = (r1 ≤ z) & (v1 ≥ Vθ)
         V[i] = ifelse(s, Vr, v1)
         refrac[i] = ifelse(s, tref, r1)

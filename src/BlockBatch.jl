@@ -103,17 +103,18 @@ _apply_sweep(base, nt::NamedTuple) = throw(
     )
 )
 # Rebuild a network with named fields replaced, carrying every other field through. The one place that
-# knows `DewdropNetwork`'s field list, so a new field cannot be silently dropped by a mode's rebuild
-# every mode's rebuild.
+# knows `DewdropNetwork`'s field list, so a new field cannot be silently dropped by a mode's rebuild.
 function _respec(net::DewdropNetwork; kw...)
     over = NamedTuple(kw)
     keep(f) = haskey(over, f) ? over[f] : getfield(net, f)
-    return DewdropNetwork(
+    new = DewdropNetwork(
         keep(:model), net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
-        schedule = keep(:schedule), projections = keep(:projections), drive = keep(:drive),
-        noise = keep(:noise), subpops = keep(:subpops), positions = keep(:positions),
-        projlabels = keep(:projlabels), stimuli = keep(:stimuli),
+        schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
+        positions = keep(:positions), projlabels = keep(:projlabels), stimuli = get(over, :stimuli, nothing),
     )
+    # the projections and stimuli of a network are uploaded already, and a second upload could change them
+    uploaded(f) = f === :projections || (f === :stimuli && !haskey(over, f))
+    return DewdropNetwork((uploaded(f) ? keep(f) : getfield(new, f) for f in fieldnames(DewdropNetwork))...)
 end
 
 function batch(base; cartesian::Bool = false, kw...)
@@ -158,18 +159,21 @@ _host_edges(conn::SparseCSR) = (Array(conn.src), Array(conn.post), Array(conn.we
 # Those get one projection per member, each offset into its block (see `_block_diagonal`).
 _block_mergeable(s::AbstractSynapseModel) = !is_source_synapse(s)
 
-# The fixed-point scale that `init` gives the delay ring of a projection over `N` neurons of float type `T`.
-_delay_scale(::Union{Nothing, STD}, conn, ::Type, N) = fixedpoint_scale(conn.post, conn.weight, N)
-_delay_scale(rule::AbstractPlasticityRule, conn, ::Type{T}, N) where {T} =
-    last(_fit_ring(rule, conn.post, clamp.(conn.weight, T(rule.wmin), T(rule.wmax)), N))
+# What `init` fits to the delay ring of a projection over `N` neurons of float type `T`: its fixed-point scale and, if
+# the weights learn, their bounds.
+_ring_fit(::Union{Nothing, STD}, conn, ::Type, N) = (; scale = fixedpoint_scale(conn.post, conn.weight, N))
+function _ring_fit(rule::AbstractPlasticityRule, conn, ::Type{T}, N) where {T}
+    fitted, scale = _fit_ring(rule, conn.post, clamp.(conn.weight, T(rule.wmin), T(rule.wmax)), N)
+    return (; scale, fitted.wmin, fitted.wmax)
+end
 
-# The fixed-point scale a member needs in a stacked projection, given its `own` and the `coarsest` one of all
-# members. Scales are powers of two, so constant weights that are whole counts at the coarsest scale deliver
-# the same values there as at their own: such members (`Float32` weights, mostly) can share one projection.
-function _block_scale(p::Projection, own, coarsest)
-    own == coarsest && return own
+# The fit a member needs in a stacked projection, given its `own` and the `coarsest` scale of all members. Scales are
+# powers of two, so constant weights that are whole counts at the coarsest scale deliver the same values there as at
+# their own: such members (`Float32` weights, mostly) can share one projection.
+function _block_fit(p::Projection, own, coarsest)
+    own.scale == coarsest && return own
     whole = p.plasticity === nothing && all(w -> isinteger(w * coarsest), Array(p.conn.weight))
-    return whole ? coarsest : own
+    return whole ? (; scale = coarsest) : own
 end
 
 # Shift a synapse's internal wiring into member b's block: targets += `off`, post-dimension grows to `Ntot`.
@@ -182,6 +186,7 @@ _offset_synapse(p::PoissonSource, off::Int, Ntot::Int, arch) =
 # the replay pattern is shared verbatim; only the fan-out moves into the member's block
 _offset_synapse(s::SpikeSourceArray, off::Int, Ntot::Int, arch) =
     SpikeSourceArray(s.synapse, _shift_post(s.extconn, off, Ntot, arch), s.spikes)
+_offset_synapse(s::SynapticInput, off::Int, Ntot::Int, arch) = SynapticInput(s.synapse, s.stimulus, s.targets .+ off)
 
 # A CSR with every post index shifted by `off` and the post dimension grown to `Ntot` (sources / weights /
 # delays unchanged), rebuilt on `arch`. Mirrors `_offset_edges` but shifts only the target index.
@@ -214,10 +219,15 @@ stim_point(::Type{<:MemberStimulus{S}}) where {S} = stim_point(S)
 @inline stim_conductance(s::MemberStimulus, x) = stim_conductance(s.stimulus, _member_ctx(s.cell, x))
 @inline stim_noise(s::MemberStimulus, x) = stim_noise(s.stimulus, _member_ctx(s.cell, x))
 _step_limit(s::MemberStimulus, nsteps) = _step_limit(s.stimulus, nsteps)
+_check_rates(s::MemberStimulus, columns, dt) = _check_rates(s.stimulus, columns, dt)
+stim_upload(s::MemberStimulus, arch) = MemberStimulus(s.stimulus, on_architecture(arch, s.cell))   # the member has uploaded its own
 
-# drive, noise and stimuli in the order `_assemble_stimuli` gives them, each wrapped for `cell`
+# drive, noise and stimuli in the order `_assemble_stimuli` gives them, each wrapped for `cell`; and the same for the
+# stimulus of a synapse
 _member_stimuli(net::DewdropNetwork, cell) =
     map(s -> MemberStimulus(s, cell), (_opt_stim(net.drive)..., _opt_stim(net.noise)..., net.stimuli...))
+_member_synapse(s::AbstractSynapseModel, cell) = s
+_member_synapse(s::SynapticInput, cell) = SynapticInput(s.synapse, MemberStimulus(s.stimulus, cell), s.targets)
 
 """
     _block_diagonal(nets; streams = 0:(length(nets) - 1)) -> DewdropNetwork
@@ -227,7 +237,10 @@ cross-member edges), so the scalar engine runs the B members independently. Memb
 of projections. Stimuli see the neuron index within the member, and member `b` draws from the random stream
 `streams[b]`. Per-member ranges are recorded as `memberK` subpops.
 """
-function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(length(nets) - 1))
+_block_diagonal(nets::AbstractVector{<:DewdropNetwork}; kw...) = first(_stack_members(nets; kw...))
+
+# The block network, and where it holds the projections of the members: `place[b, j]` for projection `j` of member `b`.
+function _stack_members(nets; streams = 0:(length(nets) - 1))
     isempty(nets) && error("batch needs at least one member")
     B = length(nets)
     arch = first(nets).arch
@@ -244,47 +257,52 @@ function _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; streams = 0:(le
     input = reduce(vcat, [_expand_input(net.input, net.n) for net in nets])
     # Stacked projections: members share one projection over their concatenated, offset edges when they agree in
     # everything the projection holds once. That is the synapse and the learning rule (otherwise members
-    # differing in a constant would all run member 1's), and the weight type and fixed-point scale of the delay
-    # ring (otherwise the last bits of a member's input would depend on the others). A non-mergeable synapse (a
+    # differing in a constant would all run member 1's), and the weight type, scale and weight limits of the
+    # delay ring (otherwise a member's input would depend on the others). A non-mergeable synapse (a
     # streaming drive) always gets one projection per member, offset into its block, so every member is driven
     # by its own source rather than member 1's.
-    projlist = Projection[]
+    cells = on_architecture(arch, [(; i, b, stream = Int(streams[b])) for b in 1:B for i in 1:Ns[b]])
+    projlist, place = Projection[], zeros(Int, B, nproj)
     Ts = [float_type(net.model) for net in nets]
-    scales = IdDict{Any, Float64}()        # members may share a connectome
+    fits = IdDict{Any, NamedTuple}()       # members may share a connectome
     for j in 1:nproj
         ps = [net.projections[j] for net in nets]
         own = map(ps, Ts, Ns) do p, T, N
-            get!(() -> _delay_scale(p.plasticity, p.conn, T, N), scales, (p.conn, p.plasticity, T))
+            get!(() -> _ring_fit(p.plasticity, p.conn, T, N), fits, (p.conn, p.plasticity, T))
         end
+        coarsest = minimum(fit -> fit.scale, own)
         function stack(bs)
             p = ps[first(bs)]
             edges = reduce(vcat, [_offset_edges(ps[b].conn, offs[b]) for b in bs])
-            syn = _offset_synapse(p.synapse, offs[first(bs)], Ntot, arch)
+            syn = _member_synapse(_offset_synapse(p.synapse, offs[first(bs)], Ntot, arch), cells)
             return Projection(syn, SparseCSR(arch, edges; npre = Ntot, npost = Ntot); plasticity = p.plasticity)
         end
         shared = map(1:B) do b
             p = ps[b]
             _block_mergeable(p.synapse) || return b
-            return (p.synapse, p.plasticity, eltype(p.conn.weight), _block_scale(p, own[b], minimum(own)))
+            return (p.synapse, p.plasticity, eltype(p.conn.weight), _block_fit(p, own[b], coarsest))
         end
         for key in unique(shared)
             bs = findall(isequal(key), shared)
             proj = stack(bs)
-            # under STDP the scale also depends on the largest weight of the projection, which another member may hold
-            same = proj.plasticity === nothing || _delay_scale(proj.plasticity, proj.conn, float_type(model), Ntot) == own[first(bs)]
-            same ? push!(projlist, proj) : append!(projlist, [stack([b]) for b in bs])
+            # under STDP the fit also depends on the largest weight of the projection, which another member may hold
+            same = proj.plasticity === nothing || _ring_fit(proj.plasticity, proj.conn, float_type(model), Ntot) == own[first(bs)]
+            for (members, p) in (same ? [(bs, proj)] : [([b], stack([b])) for b in bs])
+                push!(projlist, p)
+                place[members, j] .= length(projlist)
+            end
         end
     end
     projs = Tuple(projlist)
     subpops = NamedTuple(Symbol("member", b) => (offs[b] + 1):(offs[b] + Ns[b]) for b in 1:B)
     # The members have the same drive, noise and stimuli (`_check_uniform_members`), so member 1's serve all of
     # them, evaluated per neuron at the member's own index and stream.
-    cells = [(; i, b, stream = Int(streams[b])) for b in 1:B for i in 1:Ns[b]]
-    return DewdropNetwork(
+    net = DewdropNetwork(
         model, Ntot; input = input, tspan = first(nets).tspan, arch = arch,
         schedule = first(nets).schedule, projections = projs, subpops = subpops,
-        stimuli = _member_stimuli(first(nets), on_architecture(arch, cells))
+        stimuli = _member_stimuli(first(nets), cells)
     )
+    return net, place
 end
 
 # the unified batch result
@@ -323,12 +341,14 @@ _materialize_member(m, alg, tspan) = throw(
 )
 
 # Equality by content. Members built one by one hold equal data in distinct arrays, and on a device even the
-# same host array is uploaded once per member.
+# same host array is uploaded once per member. `isequal`: 0.0 and -0.0 can give different results, a NaN and itself cannot.
+# So can 5.0 and 5.0f0, in an array too.
 _same(a::AbstractArray, b::AbstractArray) =
-    a === b || (size(a) == size(b) && on_architecture(CPU(), a) == on_architecture(CPU(), b))
+    a === b || (eltype(a) === eltype(b) && size(a) == size(b) && isequal(on_architecture(CPU(), a), on_architecture(CPU(), b)))
 function _same(a, b)
     a === b && return true
-    (typeof(a) === typeof(b) && fieldcount(typeof(a)) > 0) || return a == b
+    typeof(a) === typeof(b) || return !(a isa Number) && isequal(a, b)
+    (fieldcount(typeof(a)) == 0 || a isa Union{BigInt, BigFloat}) && return isequal(a, b)          # a big number holds a pointer
     return all(i -> _same(getfield(a, i), getfield(b, i)), 1:fieldcount(typeof(a)))
 end
 
@@ -382,6 +402,7 @@ function _check_member_input(net, alg, B)
     _check_drive(net.drive, dt)
     extras = (_opt_stim(net.noise)..., net.stimuli...)
     _validate_stimuli((ConstantCurrent(net.input), extras...), net.n, nsteps, dt)
+    foreach(p -> _check_synapse(p.synapse, net.n, nsteps, dt), net.projections)
     for s in extras
         s isa ConstantCurrent && s.input isa AbstractMatrix && size(s.input, 2) != B &&
             throw(ArgumentError("input matrix $(size(s.input)) ≠ (N, B) = ($(net.n), $B)"))
@@ -397,13 +418,22 @@ function _choose_mode(nets)
     shared || return :block                                   # distinct topology → block-diagonal
     all(p -> p.plasticity === nothing || _batch_plastic_supported(p.plasticity), nets[1].projections) ||
         return :block                                         # STDP: every member has its own weights
-    # the tensor batch has one subpopulation registry and no per-group launches
+    # one tensor batch has one subpopulation registry; equal `MultiModel`s could share it (`mode = :shared`), but
+    # keep their separate solutions in `bs.raw`
     all(n -> n.subpops == nets[1].subpops && !(n.model isa MultiModel), nets) || return :multirun
     all(n -> n.model === nets[1].model, nets) && return :shared   # same model too → fused Mode-0 ensemble
     # shared connectome, per-member model: prefer fused Mode A (one launch, O(edges)) if the model type is
-    # uniform; else the shared-connectome multi-run.
+    # uniform and can be rebuilt with the members' values; else the shared-connectome multi-run.
     M = typeof(nets[1].model)
-    return (all(n -> typeof(n.model) === M, nets) && _fusable_model(M)) ? :fused : :multirun
+    fuses = _fusable_model(M) && all(n -> typeof(n.model) === M, nets) &&
+        (isempty(_swept_fields(nets)) || all(n -> _rebuilds(n.model), nets))
+    return fuses ? :fused : :multirun
+end
+
+# The fields in which the models of the members differ, all of one type.
+function _swept_fields(nets)
+    model = nets[1].model
+    return filter(f -> !all(n -> _same(getfield(n.model, f), getfield(model, f)), nets), fieldnames(typeof(model)))
 end
 
 # `:fused` diffs the model's own fields, while `_resolve_member` (src/Batch.jl) matches those override keys
@@ -466,23 +496,28 @@ end
 # Mode A-lite (multi-run): B separate scalar solves, each with its own model and projections. Members that
 # share a connectome share its resolved arrays: Mode-A memory (O(edges)) with no kernel changes.
 # The B solves are independent and a shared connectome is read-only, so `threads` runs them in parallel
-# (outer over members; a large member also threads over its neurons). `threads = :auto` threads when there are
+# (a large member can also use spare threads). `threads = :auto` threads when there are
 # ≥2 members and >1 thread.
 function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :auto, kwargs...)
     runs = map(enumerate(_resolve_members(nets, alg))) do (b, net)
-        return _respec(net; drive = nothing, noise = nothing, stimuli = _member_stimuli(net, (; b, stream = streams[b])))
+        cell = (; b, stream = streams[b])
+        projections = map(p -> Projection(_member_synapse(p.synapse, cell), p.conn, p.plasticity), net.projections)
+        return _respec(net; drive = nothing, noise = nothing, stimuli = _member_stimuli(net, cell), projections)
     end
     v0s = _member_v0(v0, nets, streams, v0_seed)
     dothread = threads === true || (threads === :auto && length(nets) ≥ 2 && Threads.nthreads() > 1)
     sols = Vector{Any}(undef, length(nets))
+    run!(b, inner) = (sols[b] = _solve(runs[b], alg, inner; v0 = v0s[b], kwargs...))
     if dothread
-        Threads.@threads for b in eachindex(runs)
-            sols[b] = solve(runs[b], alg; v0 = v0s[b], kwargs...)
+        full = length(runs) - length(runs) % Threads.nthreads()
+        Threads.@threads for b in 1:full
+            run!(b, false)                                    # the members occupy every thread
+        end
+        Threads.@threads for b in (full + 1):length(runs)
+            run!(b, true)                                     # fewer members than threads: they share the spare ones
         end
     else
-        for b in eachindex(runs)
-            sols[b] = solve(runs[b], alg; v0 = v0s[b], kwargs...)
-        end
+        foreach(b -> run!(b, true), eachindex(runs))
     end
     return BatchSolution([collect(s.spike_count) for s in sols], duration(first(sols)), :multirun, sols)
 end
@@ -490,7 +525,7 @@ end
 # Fused Mode A, per-member params in the (N,B) megakernel: one shared connectome, a `BatchedModel` with
 # per-member override arrays, one fused launch. Best of both (fused throughput + O(edges) memory); needs a
 # uniform model type across members.
-function _solve_fused(nets, alg; kwargs...)
+function _solve_fused(nets, alg; input = nothing, kwargs...)
     B = length(nets)
     base = first(nets)
     M = typeof(base.model)
@@ -502,30 +537,22 @@ function _solve_fused(nets, alg; kwargs...)
             "underlying $(nameof(_leaf_model(M))) fields, so the wrapper's own fields would be silently " *
             "ignored and every member would run member 1's parameters. Use mode = :multirun."
     )
-    overrides = Pair{Symbol, Any}[]
-    for f in fieldnames(M)
-        vals = [getfield(net.model, f) for net in nets]
-        all(==(first(vals)), vals) || push!(overrides, f => collect(vals))   # only the fields that vary
-    end
-    inputmat = reduce(hcat, [_expand_input(net.input, net.n) for net in nets])
+    fields = _swept_fields(nets)
+    model_overrides = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
+    isempty(fields) || all(net -> _rebuilds(net.model), nets) ||
+        error(":fused rebuilds the model of each member from its fields, but the constructor of $M changes them. Use mode = :multirun.")
+    inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
     prob = _respec(base)
     # Hand the overrides to `solve` rather than wrapping the model here: it uploads them to `arch`,
     # which a `BatchedModel` built from host vectors would not survive on a GPU.
-    bsol = solve(prob, alg; batch = B, input = inputmat, model_overrides = NamedTuple(overrides), kwargs...)
+    bsol = solve(prob, alg; batch = B, input = inputmat, model_overrides, kwargs...)
     return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, :fused, bsol)
 end
 
 # Mode B, block-diagonal: stack the B members into one network, one scalar solve.
 function _solve_block(nets, alg; streams, v0 = nothing, v0_seed, record = nothing, kwargs...)
-    stacked = _block_diagonal(_resolve_members(nets, alg); streams = streams)
-    nproj, nstacked = length(nets[1].projections), length(stacked.projections)
-    # projection `i` of a member is that of the stacked network only if the members share every projection
-    nstacked != nproj && record !== nothing && any(_reads_projection, values(record)) && throw(
-        ArgumentError(
-            "cannot record projection `i` of every member: the members do not share their $nproj projections, " *
-                "and the block network has $nstacked. Use mode = :multirun"
-        )
-    )
+    stacked, place = _stack_members(_resolve_members(nets, alg); streams)
+    record === nothing || (record = map(spec -> _stacked_spec(spec, stacked, place), record))
     v0s = _member_v0(v0, nets, streams, v0_seed)
     v = first(v0s) isa AbstractVector ? reduce(vcat, v0s) : v0
     sol = solve(stacked, alg; v0 = v, record = record, kwargs...)
@@ -537,9 +564,25 @@ function _solve_block(nets, alg; streams, v0 = nothing, v0_seed, record = nothin
     )
 end
 
-_reads_projection(spec) = false
-_reads_projection(t::Trace) = t.projection !== nothing
-_reads_projection(a::Aggregate) = _reads_projection(a.inner)
+# A monitor names projection `j` of a member; that of the block network names the one that holds `j` of all it records.
+_stacked_spec(spec, net, place) = spec
+_stacked_spec(a::Aggregate, net, place) = Aggregate(_stacked_spec(a.inner, net, place), a.reducer, a.every, a.bin)
+function _stacked_spec(t::Trace, net, place)
+    j = t.projection
+    j === nothing && return t
+    j in axes(place, 2) ||
+        throw(ArgumentError("a monitor reads `$(t.var)` of projection $j, but a member of the batch has $(size(place, 2))"))
+    of = _resolve_of(CPU(), t.of, net.subpops)
+    reads(name) = of isa Colon || t.of === name || any(in(net.subpops[name]), of)      # by name, a member without neurons too
+    held = unique(place[b, j] for b in axes(place, 1) if reads(Symbol("member", b)))
+    length(held) > 1 && throw(
+        ArgumentError(
+            "cannot record projection $j of these members in one monitor, since they do not share it. Give each member a " *
+                "monitor of its own (`of = :member1`), or use mode = :multirun"
+        )
+    )
+    return Trace(t.var, t.of, get(held, 1, place[1, j]), t.every, t.bin)
+end
 
 """
     solve(b::NetworkBatch, alg; tspan = nothing, mode = :auto, streams = 0:(B - 1), v0 = nothing,
@@ -558,10 +601,10 @@ Force one with `mode = …`; a mode that cannot hold the members is refused. The
 
 The result of a member does not depend on the mode. Member `b` draws its random input, and a `(lo, hi)` `v0`, from
 the stream `streams[b]`: member 1 equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the
-same draws. The spikes of a [`drive!`](@ref) source follow its seed alone. `v0` is a scalar, a `(lo, hi)` interval, a
+same draws. The spikes of a [`PoissonSource`](@ref) follow its seed alone. `v0` is a scalar, a `(lo, hi)` interval, a
 vector over the neurons of a member (the same for all) or of all members in a row, or an `(N, B)` matrix. Other
-keywords, such as `record` and `sync_every`, go to the underlying `solve`; `model_overrides`, and `input` for members
-that share one, need `:shared`.
+keywords, such as `record` and `sync_every`, go to the underlying `solve`; `syn_overrides`, and `input` for
+members that share one, need `:shared` or `:fused`, and `model_overrides` needs `:shared`.
 """
 function CommonSolve.solve(
         b::NetworkBatch, alg::FixedStep; tspan = nothing, mode::Symbol = :auto,
@@ -576,9 +619,16 @@ function CommonSolve.solve(
     _check_uniform_members(nets)
     foreach(net -> _check_member_input(net, alg, B), nets)
     m = mode === :auto ? _choose_mode(nets) : mode
-    for k in (:input, :model_overrides)
-        haskey(kwargs, k) && m !== :shared &&
-            throw(ArgumentError("`$k` needs members with one model and connectome (mode = :shared), but this batch runs with mode = :$m; give each member its own values instead"))
+    data = (:input, :model_overrides, :syn_overrides)
+    kwargs = NamedTuple(k => v for (k, v) in kwargs if !(k in data && v === nothing))      # `nothing` is the default
+    for k in filter(in(keys(kwargs)), data)
+        fused = k !== :model_overrides                      # there `:fused` holds the members' own parameters
+        m === :shared || (fused && m === :fused) || throw(
+            ArgumentError(
+                "`$k` needs members with one " * (fused ? "connectome (mode = :shared or :fused)" : "model and connectome (mode = :shared)") *
+                    ", but this batch runs with mode = :$m; give each member its own values instead"
+            )
+        )
     end
     get(kwargs, :input, nothing) === nothing || allequal(net.input for net in nets) ||
         throw(ArgumentError("`input` would replace the inputs of the members, which differ"))

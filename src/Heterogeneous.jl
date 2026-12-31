@@ -19,6 +19,7 @@ Wrap a scalar neuron `base` model, overriding the named parameter `field`s with 
 (each length `N`, the population size). Fields not overridden keep the scalar value. Use for E/I
 populations with different parameters, or any per-neuron heterogeneity. Fill arrays reproducibly with
 [`per_neuron`](@ref) + the counter RNG. Requires the canonical schedule (runs via the fused megakernel).
+The model of each neuron is made by the constructor of the base's type, called with all fields in order.
 
 As one group of a [`MultiModel`](@ref) the arrays still span the whole population (length `N`, indexed
 by the flat neuron index), not just the group's range; entries outside the group are never read. In
@@ -39,6 +40,10 @@ function Heterogeneous(base::AbstractNeuronModel; kw...)
 end
 export Heterogeneous
 Adapt.@adapt_structure Heterogeneous                          # moves the override arrays to the device
+# An array within a model moves by the constructor of the model, which may change its arguments: on the CPU it stays.
+_upload_model(arch, m) = on_architecture(arch, m)
+_upload_model(::CPU, m) = m
+_upload_model(arch::CPU, h::Heterogeneous) = Heterogeneous(h.base, on_architecture(arch, h.params))
 Base.Broadcast.broadcastable(h::Heterogeneous) = Ref(h)
 
 statevars(::Type{Heterogeneous{M, NT}}) where {M, NT} = statevars(M)
@@ -56,6 +61,18 @@ float_type(h::Heterogeneous) = float_type(h.base)
         f in overkeys ? :(@inbounds(h.params.$f[i])) : :(getfield(h.base, $(QuoteNode(f))))
     end
     return :($(M)($(args...)))
+end
+
+# Does the constructor give `m` back from its own fields, as `_resolve` assumes? Not where it converts an argument (a
+# percentage stored as a fraction) or derives a field. It gets copies on the host, since it may read or change an array.
+function _rebuilds(m)
+    return try
+        host = on_architecture(CPU(), deepcopy(m))              # by its constructor too
+        x = deepcopy(host)
+        _same(typeof(x)(ntuple(i -> getfield(x, i), fieldcount(typeof(x)))...), host)
+    catch                                                       # it takes other arguments, or refuses these
+        false
+    end
 end
 
 # Default initial V reads each neuron's resolved model, so an overridden `EL` (or `VL`) sets that

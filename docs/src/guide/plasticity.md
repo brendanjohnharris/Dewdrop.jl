@@ -32,7 +32,7 @@ and `Aminus·exp(-|Δt|/τminus)` in the spike-time difference `Δt`. Every weig
 
 The bounds are infinite by default, but the delay ring of the projection has a fixed range. [`init`](@ref)
 therefore narrows wider bounds to the largest weight that the ring can hold on all synapses of a neuron at
-once: at least `2^29` (5e8) times the larger of `Aplus` and `Aminus`, and `2^19` (5e5) times the largest weight at
+once: at least `2^19` (5e5) times the larger of `Aplus` and `Aminus`, and `2^9` (5e2) times the largest weight at
 the start. Bounds close to the expected weights give the ring a finer resolution.
 
 | parameter | meaning |

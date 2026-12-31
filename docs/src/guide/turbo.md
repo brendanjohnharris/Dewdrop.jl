@@ -37,7 +37,8 @@ extension). Requesting `Turbo()` for an unsupported model errors at `init` with 
 | `@neuron` models | ❌ by default | add a specialization (below) |
 
 Constraints for the `Turbo` backend (checked at `init`): the **canonical schedule**, **no
-`WhiteNoise`** (the SIMD kernel is deterministic), and the CPU architecture.
+`WhiteNoise`** (the SIMD kernel is deterministic), and the CPU architecture. A `Float16` network runs the scalar loop of
+[`Fused`](@ref) instead of the kernel.
 
 ## Adding a Turbo specialization to a model
 
@@ -52,7 +53,7 @@ scalar math exactly** so it stays spike-identical.
 
 ```julia
 using LoopVectorization
-import Dewdrop: turbo_kernel, _refrac_arm
+import Dewdrop: turbo_kernel, _refrac_arm, _steps_per
 
 # register it
 turbo_kernel(::Type{<:MyLIF}) = _turbo_mylif!
@@ -63,15 +64,15 @@ function _turbo_mylif!(integ)
     itot, gtot, dt = integ.itot, integ.gtot, integ.dt
     m = integ.model::MyLIF
     z = zero(eltype(V))
-    tref, h = _refrac_arm(m.tref, dt), dt / 2              # a whole number of steps
+    tref, idt = _refrac_arm(m.tref, dt), _steps_per(dt)    # the timer counts whole steps
     @turbo for i in eachindex(V)
         v = V[i]; r = refrac[i]; it = itot[i]; gt = gtot[i]
         denom = 1 + m.R * gt
         V∞  = (m.EL + m.R * it) / denom
         v_adv = V∞ + (v - V∞) * exp(-dt * denom / m.τ)     # the exact propagator
         v1 = ifelse(r > z, m.Vr, v_adv)                    # refractory clamp
-        rd = r - dt
-        r1 = ifelse(rd > h, rd, z)                         # less than half a step left is rounding
+        k = round(r * idt) - 1                             # steps left
+        r1 = ifelse(k ≤ z, z, dt * k)
         s  = (r1 ≤ z) & (v1 ≥ m.Vθ)                        # threshold
         V[i]      = ifelse(s, m.Vr, v1)
         refrac[i] = ifelse(s, tref, r1)

@@ -60,9 +60,13 @@ end
     end
 
     @testset "runtime regimes pick the right specialised path" begin
-        sparse_big = _gpuprob(; N = 4000, p = 0.1)           # nedges ≈ 1.6M, mean degree 400
+        sparse = _gpuprob(; N = 4000, p = 0.1)               # nedges ≈ 1.6M, mean degree 400
+        advice(args...) = (Dewdrop.reset_advice!(); Dewdrop._advise_runtime(sparse, 0.005, args...))
+        @test_logs (:info, r"compacted scatter") advice(:edge, 8)                             # `:auto` would choose it
+        @test_logs advice(:auto, 8)                                                           # and does
+        few = _gpuprob(; N = 500, p = 0.1)                   # too few edges to gain, even on a GPU with a small cache
         Dewdrop.reset_advice!()
-        @test_logs (:info, r"compacted scatter") Dewdrop._advise_runtime(sparse_big, 0.005)  # sparse + large
+        @test_logs (:info, r"launch-bound") Dewdrop._advise_runtime(few, 0.005, :edge, 1)
 
         dense = _gpuprob(; N = 4000, p = 0.16)               # mean degree ≈ 640 (> 500)
         Dewdrop.reset_advice!()

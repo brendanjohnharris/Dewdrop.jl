@@ -37,7 +37,13 @@ deposit their weight into the postsynaptic target's slot `(now + delay) mod L`. 
 whatever backend owns `buf.slots` (CPU or device) via `get_backend`; the device path is
 edge-parallel (one thread per synapse), the CPU path a serial per-neuron walk.
 """
-function scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer; sync::Bool = true)
+scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer; sync::Bool = true) =
+    _scatter!(buf, conn, spiked, now, true; sync)
+
+@inline _scatter_nosync!(buf, conn, spiked, integ) =
+    _scatter!(buf, conn, spiked, integ.n, integ.threaded; sync = false)
+
+function _scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer, threaded::Bool; sync::Bool)
     backend = get_backend(buf.slots)
     ne = nedges(conn)
     if ne > 0
@@ -74,15 +80,15 @@ const _SCATTER_MIN_PER_THREAD = 625
 # so the batched scatters (which thread over the member axis) use the same estimate and threshold.
 @inline _scatter_work(conn, spiked) = count(spiked) * (nedges(conn) ÷ max(size(spiked, 1), 1))
 
-function scatter!(
+function _scatter!(
         buf::DelayBuffer{<:Array},
         conn::SparseCSR{<:Array, <:Array, <:Array, <:Array},
-        spiked::AbstractArray, now::Integer; sync::Bool = true,   # `sync` ignored: a serial CPU walk
+        spiked::AbstractArray, now::Integer, threaded::Bool; sync::Bool,
     )
     slots, L, scale = buf.slots, buf.L, buf.scale
     rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
     n = Int(now)
-    if Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
+    if !threaded || Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
         # serial: no contention, so no atomics needed.
         @inbounds for pre in eachindex(spiked)
             spiked[pre] || continue

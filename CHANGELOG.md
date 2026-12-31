@@ -6,6 +6,19 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
+  `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
+- `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
+  a function `f(i, t, b)` of the member `b` of a batch (1 in a single run).
+- `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
+  kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
+  `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus left at seed 0 gets a seed of its own, so that
+  inputs are independent unless they are given the same seed.
+- A `SynapticInput`, `PoissonSource`, or `SpikeSourceArray` is a `projection` of a `DewdropNetwork` by itself, without
+  an empty connectome around it.
+- The function of a stimulus may capture arrays on the GPU; they are copied to the device.
+- `scatter = :auto` counts the members of a batch, so that a GPU batch takes the compacted scatter once that is
+  faster: with 2e6 edges and 16 members on an L40S, a step takes 28 µs instead of 106 µs. The results are the same.
 - `solve` of a `batch(…)` takes `streams` in every mode; `streams = zeros(Int, B)` gives all members the same
   draws.
 - Any integer is accepted as a seed in `project!`, the connectome builders, `random_positions`,
@@ -17,17 +30,30 @@ All notable changes to Dewdrop.jl are documented here.
 - The guide states how synaptic variables are held during a step, and how the response differs from Brian2 and
   from the exact solution. It describes `bin`, defines the windows of `Fano`, and says when `Serial` and `Fused`
   agree to the last bit: at any number of threads, except where one neuron receives several voltage jumps,
-  noises, or conductance stimuli in a step, or where the stimuli have another float type than the network.
+  noises, or conductance stimuli in a step.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.
 
 ### Fixed
 
-- The refractory period after a spike is `tref`, rounded up to whole steps (in `Float32`, up to 5000 steps).
-  Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half of those
-  up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or 0.5 no
-  step was added.
+- `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
+  number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.
+- A `MultiModel` with an empty group runs on the GPU.
+- A `batch(…)` takes members that differ in the sign of a zero for different: where a mode takes a stimulus, a
+  projection, or a model from the first member, it refuses them. Such members ran with those of the first.
+- A `Trace` of a projection that lacks the variable (`Trace(:g; projection = 1)` of a `DeltaSynapse`) and a `MultiModel`
+  with a `MultiModel` as a group are refused with a message, at `init` and when the model is made. Both failed at the
+  first step.
+- A batch without members (`batch = 0`) steps with `scatter = :compacted`.
+- The function of a stimulus may be a composition of a function of the time, such as `FunctionalCurrent(abs ∘ sin)`.
+- The advisor suggests `scatter = :compacted` only to a run that forced `:edge` where `:auto` would not. It did so
+  for every sparsely firing GPU network with more than 1e6 edges, although the compacted scatter was 2.7 times
+  slower at 2e6 edges (L40S).
+- The refractory period after a spike is `tref`, rounded up to whole steps (up to 1e6 steps in `Float32`, and 500 in
+  `Float16`). Rounding in the countdown added a step for many `tref` that are a multiple of `dt` (for more than half
+  of those up to 10 ms with `dt = 0.1`), so affected networks now fire slightly faster. With a `dt` of 0.125, 0.25, or
+  0.5 no step was added.
 - Poisson counts in `Float32` follow the distribution for means of 90 to 700 events per step as well. They were
   biased, and from a mean of about 100 many or all draws returned the cap of 1000 events. In both float types, a
   uniform draw next to 1 could return the cap at any mean.
@@ -38,8 +64,9 @@ All notable changes to Dewdrop.jl are documented here.
   times too large. A window that ends with the run counts; it was left out. A `τ` shorter than `dt` is refused.
 - `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
   fifth of the firing rate.
-- `raster` and the spike statistics refuse a `name` that belongs to another kind of record; `mua(sol; name = :V)`
-  returned a sum of voltages.
+- `raster` and the spike statistics refuse a `name` that belongs to a record without spikes; `mua(sol; name = :V)`
+  returned a sum of voltages. `mua` and `susceptibility` still take a `Probe`, `mua` an `Aggregate`, and
+  `power_spectrum` any signal.
 - `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
   unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
@@ -60,6 +87,8 @@ All notable changes to Dewdrop.jl are documented here.
 - A run starts exactly at `tspan[1]`, and step `n` at `t0 + n·dt`. The start was recomputed from the end, so a
   `step_input` from `t = 0` could miss its first step, and a window that is not a whole number of steps was
   shifted. The `tspan` of a solution is the window that its steps cover.
+- `step_input`, `pulses`, and a `ramp` of zero width switch in the step that starts at the given time. The time of a
+  step is rounded, which could delay a switch by a step: 118 of 420 pulse trains differed from exact arithmetic.
 - `step!` past the end of a run throws when a `TimedArray`, a rate matrix, a `SpikeSourceArray`, or a monitor
   does not cover the step. It read out of bounds or dropped the sample.
 - A monitor refuses `of` indices outside `1:N`, and a Boolean mask, whose entries it read as the indices 0 and 1.
@@ -91,6 +120,12 @@ All notable changes to Dewdrop.jl are documented here.
 - A threaded `:multirun` runs each member on its default backend, as the member's own solve does, so plain and
   `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
   adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
+  Members start threads of their own only where the batch leaves some idle.
+- A neuron model keeps its values where its constructor changes the arguments, such as a percentage that is stored as a
+  fraction. Populations of a builder and members of a `batch(…)` (modes `:auto` and `:fused`) that differ in such a
+  model were made anew from their stored fields, which changed them again. `:fused` now refuses such members.
+- `Spikes(; bin)` counts in `UInt32` from `bin = 65536`. A neuron that fired on all 65536 steps was recorded with 0
+  spikes.
 - A builder accepts several populations with `Heterogeneous` models, and a block batch accepts `Heterogeneous`
   and `MultiModel` members.
 - `batch(net; param = values)` sweeps `input` together with model parameters, and networks with a
@@ -114,7 +149,8 @@ All notable changes to Dewdrop.jl are documented here.
 - The worked example in the neuron macro guide spikes, and its `QuadIF` model is simulated.
 - A current vector or matrix that does not match the network is refused at `init`, whether it comes from
   `input =` or from a `ConstantCurrent` in `stimuli =`. A scalar run read past the end of a short vector under
-  `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`.
+  `@inbounds` and ignored the tail of a long one; a batched run did the same with a `ConstantCurrent`. A matrix with
+  a single row or column of `N` values counts as a vector.
 - A vector `ConstantCurrent` in `stimuli =` moves to the device with `arch = GPU()`. It stayed on the host, so
   the kernel failed to compile.
 - A `ConstantCurrent` in `stimuli =` takes `Unitful` currents, as `input =` does.
@@ -136,10 +172,18 @@ All notable changes to Dewdrop.jl are documented here.
   which gave all members the same ones, and in `:block`.
 - Members with one neuron-model type share one kernel launch in a block batch; 64 members run in 0.9 s instead of
   9.7 s on an RTX 3070.
+- A step of a `Float32` network computes in `Float32`, whatever the number type of the parameters of its synapses and
+  stimuli. `Float64` parameters turned a part of the step into `Float64`, which the backends rounded at different
+  points. In such a network the last digits of `V` change, and about one Poisson count in 1e7.
+- In a block batch, the `projection` of a monitor counts the projections of the member that `of` selects, as in the
+  other modes. It counted those of the stacked network, whose number depends on what the members share. One monitor of
+  several members needs members that share the projection.
+- `Fused` starts threads for `LIF` neurons without random input only if the network is large enough to gain from them: a
+  step of 1024 neurons without synapses takes 0.5 µs instead of 8 µs on 4 threads.
 - `init` refuses a `PoissonDrive` in `stimuli =`, or an `InhomogeneousPoisson` with a scalar, vector, or matrix
-  rate, whose mean reaches 700 events per step, as it does for `drive =`.
+  rate, whose mean reaches 700 events per step within the run, as it does for `drive =`.
 - `init` narrows infinite or extremely wide `wmin` and `wmax` of `STDP` to the largest weights that the delay ring
-  can hold, at least `2^29` times the larger of `Aplus` and `Aminus`.
+  can hold: at least `2^19` times the larger of `Aplus` and `Aminus`, and `2^9` times the largest weight at the start.
 - `Float32` parameters of `AdEx`, `STD`, `STDP`, and the input shapes stay `Float32` beside integers and defaults,
   and those of `@neuron` models beside integers; they became `Float64`.
 - A custom `turbo_kernel`, and any other code that repeats the refractory countdown (such as a replay of single

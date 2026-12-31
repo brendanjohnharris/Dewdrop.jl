@@ -292,7 +292,7 @@ end
     Spikes(; of=:all, bin=1)
 
 Record spikes for the selected units: a `Neuron × Time` boolean raster at `bin = 1`, or per-window
-spike counts (`UInt16`) when `bin > 1`, each column summing `bin` steps.
+spike counts (`UInt16`, or `UInt32` from `bin = 65536`) when `bin > 1`, each column summing `bin` steps.
 
 `every > 1` is refused here; see `bin`. A `bin > 1` discards spike times within a window,
 so [`raster`](@ref) and the statistics built on it require an unbinned recording.
@@ -394,6 +394,18 @@ function _ncols(nsteps, every, bin = 1)
     return bin > 1 ? fld(nsteps, bin) : cld(nsteps, every)
 end
 
+# A trace of a projection names one of its accumulators. Checked at init: the read is first compiled at a sample.
+_check_source(m, syns) = hasproperty(m, :src) ? _check_source(m.src, syns) : nothing
+function _check_source(::SynSrc{P, V}, syns) where {P, V}
+    P in 1:length(syns) || throw(
+        ArgumentError("a monitor reads `$V` of projection $P, but the network has $(length(syns)) projection$(length(syns) == 1 ? "" : "s")")
+    )
+    names = keys(_syn_acc(syns[P]))
+    V in names || throw(
+        ArgumentError("projection $P has no `$V` to record: " * (isempty(names) ? "its synapse jumps the voltage" : "it has $(join(names, ", "))"))
+    )
+    return nothing
+end
 _srcof(t::Trace) = t.projection === nothing ? (t.var in (:gtot, :itot) ? AccumSrc{t.var}() : StateSrc{t.var}()) : SynSrc{t.projection, t.var}()
 
 # materialise a spec → a runtime monitor (called per entry of the `record` NamedTuple at init).
@@ -403,13 +415,12 @@ function _materialize(spec::Trace, arch, ::Type{T}, N, nsteps, subpops) where {T
     buf = WindowBuffer(arch, T, _nsel(N, idx), _ncols(nsteps, spec.every, spec.bin))
     return PerUnitMonitor(_srcof(spec), idx, buf, spec.every, spec.bin)
 end
-# A binned spike column holds a count, which `Bool` cannot: `UInt16` is one byte more per element
-# than the raster it replaces and cannot overflow at any usable bin width (refractoriness bounds a
-# neuron's count at bin/t_ref).
+# A binned spike column holds a count, of at most one spike per step.
+_spiketype(bin) = bin == 1 ? Bool : bin ≤ typemax(UInt16) ? UInt16 : UInt32
 function _materialize(spec::Spikes, arch, ::Type{T}, N, nsteps, subpops) where {T}
     idx = _resolve_of(arch, spec.of, subpops)
     buf = WindowBuffer(
-        arch, spec.bin > 1 ? UInt16 : Bool, _nsel(N, idx),
+        arch, _spiketype(spec.bin), _nsel(N, idx),
         _ncols(nsteps, spec.every, spec.bin)
     )
     return PerUnitMonitor(SpikeSrc(), idx, buf, spec.every, spec.bin)

@@ -30,6 +30,7 @@ end
 function MultiModel(models::AbstractVector, sizes::AbstractVector)
     isempty(models) && error("MultiModel needs at least one group")
     length(models) == length(sizes) || error("MultiModel: $(length(models)) models but $(length(sizes)) sizes")
+    any(m -> m isa MultiModel, models) && error("MultiModel: a group cannot be a MultiModel itself; list its groups in this one")
     T = float_type(first(models))
     all(m -> float_type(m) === T, models) ||
         error("MultiModel: all groups must share one float type (got $(unique(float_type.(models))))")
@@ -43,6 +44,7 @@ function MultiModel(models::AbstractVector, sizes::AbstractVector)
 end
 export MultiModel
 Adapt.@adapt_structure MultiModel                              # moves each group model (isbits) + the ranges
+_upload_model(arch::CPU, mm::MultiModel) = MultiModel(map(m -> _upload_model(arch, m), mm.models), mm.ranges)
 Base.Broadcast.broadcastable(m::MultiModel) = Ref(m)
 
 # union of the groups' statevars, first-seen order (so :V, :refrac lead). Not in the inner loop:
@@ -80,15 +82,15 @@ end
 # single-model `Population`, so the merged NamedTuple type is inferred and the StructArray is
 # concretely typed (no @generated, so @neuron group models work too).
 function Population(arch::AbstractArchitecture, mm::MultiModel, N::Integer)
-    return Population(StructArray(_union_columns(arch, float_type(mm), Int(N), mm.models)))
+    return Population(StructArray(_union_columns(arch, float_type(mm), (Int(N),), mm.models)))
 end
-@inline _union_columns(arch, ::Type{T}, N::Int, ::Tuple{}) where {T} = NamedTuple()
-@inline function _union_columns(arch, ::Type{T}, N::Int, models::Tuple) where {T}
-    this = _group_columns(arch, T, N, Val(statevars(typeof(first(models)))))
-    return merge(this, _union_columns(arch, T, N, Base.tail(models)))
+@inline _union_columns(arch, ::Type{T}, dims::Dims, ::Tuple{}) where {T} = NamedTuple()
+@inline function _union_columns(arch, ::Type{T}, dims::Dims, models::Tuple) where {T}
+    this = _group_columns(arch, T, dims, Val(statevars(typeof(first(models)))))
+    return merge(this, _union_columns(arch, T, dims, Base.tail(models)))
 end
-@inline function _group_columns(arch, ::Type{T}, N::Int, ::Val{names}) where {T, names}
-    cols = ntuple(_ -> fill!(allocate(arch, T, N), zero(T)), Val(length(names)))
+@inline function _group_columns(arch, ::Type{T}, dims::Dims, ::Val{names}) where {T, names}
+    cols = ntuple(_ -> fill!(allocate(arch, T, dims...), zero(T)), Val(length(names)))
     return NamedTuple{names}(cols)
 end
 
@@ -102,7 +104,7 @@ function _init_voltage_model!(V, mm::MultiModel, ::Nothing, ::Type{T}, seed, off
     for (m, r) in zip(mm.models, mm.ranges)
         # per-group, and per-neuron for a Heterogeneous group; the group's `V` is a view but its
         # override arrays are indexed globally, so pass the range's offset through
-        _init_voltage_model!(view(V, r), m, nothing, T, seed, offset + first(r) - 1)
+        _init_voltage_model!(selectdim(V, 1, r), m, nothing, T, seed, offset + first(r) - 1)   # rows of all members, in a batch
     end
     return V
 end

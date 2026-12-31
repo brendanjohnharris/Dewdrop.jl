@@ -155,9 +155,10 @@ using CUDA
 
         @testset "refractory period, Poisson counts, and growing STDP weights in Float32" begin
             lif(tref) = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref)
-            for (tref, k) in ((0.5f0, 5), (2.5f0, 25), (9.5f0, 95))       # fires on its first free step, `k` clamped ones after a spike
-                net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 3 * (tref + 0.1f0)), arch = Dewdrop.GPU())
-                fired = solve(net, FixedStep(0.1f0); record = (spikes = Spikes(),)).record.spikes.data
+            for (tref, dt, k) in ((0.5f0, 0.1f0, 5), (2.5f0, 0.1f0, 25), (9.5f0, 0.1f0, 95), (120.0f0, 0.01f0, 12_000))
+                net = DewdropNetwork(lif(tref), 1; input = 1.0f6, tspan = (0.0f0, 2.5f0 * (tref + dt)), arch = Dewdrop.GPU())
+                fired = solve(net, FixedStep(dt); record = (spikes = Spikes(),)).record.spikes.data
+                # fires on its first free step, `k` clamped ones after a spike
                 @test diff(findall(vec(fired))) == [k + 1, k + 1]
             end
 
@@ -179,6 +180,50 @@ using CUDA
             (Vg, wg), (Vc, wc) = grown(Dewdrop.GPU()), grown(Dewdrop.CPU())
             @test all(==(5), wg) && all(==(5), wc)
             @test Vg ≈ Vc
+        end
+
+        @testset "a Float32 network computes in Float32, whatever the number type of its parameters" begin
+            alg, N, gpu = FixedStep(0.1f0), 64, Dewdrop.GPU()
+            conn = fixed_prob(gpu, N, N, 0.2; weight = 0.4f0, delay = 1.5f0, seed = 7)
+            lif = LIF(; τ = 20.0f0, EL = -60.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 1.0f0, tref = 2.0f0)
+            net(n) = DewdropNetwork(
+                lif, N; input = 11.0f0, tspan = (0.0f0, 50.0f0), arch = gpu,
+                projections = map(s -> Projection(s, conn), (CurrentSynapse(; τ = n(2)), ConductanceSynapse(; τ = n(2), Erev = n(0)))),
+                stimuli = (PoissonDrive(; rate = n(2), weight = n(1), seed = 3), WhiteNoise(n(3); seed = 3), TimedArray(n.(mod.(1:500, 7))))
+            )
+            V(n; kw...) = solve(net(n), alg; record = (; V = Trace(:V)), progress = false, kw...).record.V.data
+            for kw in ((;), (; batch = 2)), number in (Float64, Int)
+                @test V(number; kw...) == V(Float32; kw...)
+            end
+        end
+
+        @testset "pulses, rate tables, and a member's projection act as on the CPU" begin
+            alg = FixedStep(0.1f0)
+            lif = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
+            table = hcat(fill(3.0f0, 40, 100), fill(NaN32, 40))       # the run does not reach the last column
+            driven(arch, rates = table) = DewdropNetwork(
+                lif, 40; input = 0.0f0, tspan = (0.3f0, 10.3f0), arch, stimuli = (
+                    pulses(; amplitude = 8.0f0, period = 0.7f0, width = 0.3f0, t0 = 0.6f0),
+                    InhomogeneousPoisson(rates; weight = 9.0f0, seed = 3),
+                )
+            )
+            run(args...) = solve(driven(args...), alg; record = (i = Trace(:itot), s = Spikes()), progress = false).record
+            c = run(Dewdrop.CPU())
+            for rates in (table, permutedims(table)', PermutedDimsArray(permutedims(table), (2, 1)))
+                g = run(Dewdrop.GPU(), rates)
+                @test g.i.data == c.i.data && sum(g.i.data[1, :] .> 0) == 42
+                @test g.s.data == c.s.data && any(g.s.data)
+                integ = init(driven(Dewdrop.GPU(), rates), alg)
+                solve!(integ)
+                @test_throws ArgumentError step!(integ)
+            end
+
+            conn(arch) = fixed_prob(arch, 40, 40, 0.3; weight = 4.0f0, delay = steps(5), seed = 1)
+            coupled(arch, τ) = DewdropNetwork(lif, 40; input = 25.0f0, tspan = (0.0f0, 50.0f0), arch, projection = Projection(CurrentSynapse(; τ), conn(arch)))
+            Isyn(net; kw...) = solve(net, alg; record = (; i = Trace(:Isyn; projection = 1, kw...)), progress = false)
+            nets = [coupled(Dewdrop.GPU(), τ) for τ in (5.0f0, 9.0f0)]
+            second = solve(batch(nets), alg; mode = :block, record = (; i = Trace(:Isyn; of = :member2, projection = 1)), progress = false)
+            @test second.raw.record.i.data == Isyn(nets[2]).record.i.data != Isyn(nets[1]).record.i.data
         end
 
         @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
@@ -360,6 +405,68 @@ using CUDA
                 net(arch, Heterogeneous(faster; Vθ = Dewdrop.on_architecture(arch, Float32.(Vθ)))), net(arch, faster),
             ]
             @test counts(differ(gpu), :block) == counts(differ(cpu), :multirun)
+        end
+
+        @testset "batched groups, inputs per member, and inputs through a synapse" begin
+            alg, N, B = FixedStep(0.1), 40, 3
+            gain = [(0.5 + i / N) * (1 + b / 2) for i in 1:N, b in 1:B]       # held by the functions, so it moves with them
+            E = AdEx(;
+                C = 200.0, gL = 10.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -58.0, Vpeak = 0.0,
+                a = 2.0, b = 60.0, τw = 120.0, tref = 2.0
+            )
+            I = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+            ampa = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
+            conn = fixed_prob(Dewdrop.CPU(), N, N, 0.2; weight = 0.5, delay = steps(5), seed = 1)
+            function net(arch)
+                through(stim, targets) = Projection(SynapticInput(ampa, stim, targets), Dewdrop._empty_csr(arch, N))
+                return DewdropNetwork(
+                    MultiModel([E, I], [30, 10]), N; input = vcat(fill(300.0, 30), fill(100.0, 10)), tspan = (0.0, 100.0), arch,
+                    projections = (
+                        Projection(ampa, Dewdrop.on_architecture(arch, conn)),
+                        through(InhomogeneousPoisson((i, t, b) -> 0.4 * gain[i, b]; weight = 1.0, seed = 2), 1:30),
+                        through(PoissonDrive(; rate = 0.5, weight = 1.0, seed = 3), 31:40),
+                    ),
+                    stimuli = (FunctionalCurrent((i, t, b) -> 10 * gain[i, b]), FunctionalConductance((i, t, b) -> gain[i, b]; Erev = -80.0))
+                )
+            end
+            cpu = solve(net(Dewdrop.CPU()), alg; batch = B, progress = false)
+            @test allunique(eachcol(cpu.spike_count)) && all(>(0), sum(cpu.spike_count[31:40, :]; dims = 1))
+            chosen(members) = init(net(Dewdrop.GPU()), alg; batch = members, progress = false).compaction
+            many = 11 * 10^6 ÷ Dewdrop.nedges(conn) + 1
+            @test chosen(B) === nothing && chosen(many) !== nothing             # `:auto` counts the members
+            for scatter in (:edge, :compacted)
+                gpu = solve(net(Dewdrop.GPU()), alg; batch = B, scatter, progress = false)
+                @test Array(gpu.spike_count) == cpu.spike_count
+                @test Array(gpu.state.state.V) ≈ cpu.state.state.V rtol = 1.0e-8
+            end
+            for mode in (:shared, :multirun, :block)
+                bs = solve(batch(fill(net(Dewdrop.GPU()), B)), alg; mode, progress = false)
+                @test reduce(hcat, bs.spike_counts) == cpu.spike_count
+            end
+            @test Array(solve(net(Dewdrop.GPU()), alg; progress = false).spike_count) == cpu.spike_count[:, 1]
+        end
+        @testset "launches of awkward size" begin
+            alg, m = FixedStep(0.1f0), LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
+            grouped(arch) = DewdropNetwork(MultiModel([m, m, m], [3, 0, 2]), 5; input = 30.0f0, tspan = (0.0f0, 50.0f0), arch)
+            for kw in ((;), (; batch = 2))                                          # one group is empty
+                counts(arch) = Array(solve(grouped(arch), alg; progress = false, kw...).spike_count)
+                @test counts(Dewdrop.GPU()) == counts(Dewdrop.CPU()) && all(>(0), counts(Dewdrop.CPU()))
+            end
+            net = DewdropNetwork(grouped(Dewdrop.GPU()).model, 5; input = 30.0f0, tspan = (0.0f0, 50.0f0), subpops = (; none = 4:3), arch = Dewdrop.GPU())
+            of = :none
+            @testset "$name of an empty group" for (name, spec) in (
+                    "Trace" => Trace(:V; of), "Spikes" => Spikes(; of), "SpikeRate" => SpikeRate(; of),
+                    "MADev" => MADev(:V; of, lags = [1]), "Fano" => Fano(; of, taus = [1.0]), "Welch" => Welch(:V; of, f_min = 0.5),
+                )
+                @test isempty(solve(net, alg; batch = 2, record = (; r = spec), progress = false).record.r.data)
+            end
+            N, B = 2^18, 64                      # all fire at once and one reaches all: N² threads per member if compacted
+            star = Dewdrop.SparseCSR(Dewdrop.GPU(), [(1, j, 1.0f0, 1) for j in 1:N]; npre = N, npost = N, index_type = Int32)
+            net = DewdropNetwork(m, N; input = 1.0f4, tspan = (0.0f0, 0.5f0), arch = Dewdrop.GPU(), projection = Projection(DeltaSynapse(), star))
+            for batch in (nothing, B)
+                V(scatter) = Array(solve(net, alg; batch, scatter, progress = false).state.state.V)
+                @test V(:compacted) == V(:edge)
+            end
         end
     end
 end

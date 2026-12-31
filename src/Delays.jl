@@ -62,7 +62,7 @@ function fixedpoint_scale(post, weight, N::Integer; safety = _FP_SAFETY, reach =
     # costs nothing on the ordinary path.
     eltype(weight) <: Base.IEEEFloat || return _FP_DEFAULT_SCALE
     isempty(weight) && return _FP_DEFAULT_SCALE
-    w, p = Array(weight), Array(post)
+    w, p = on_architecture(CPU(), weight), on_architecture(CPU(), post)     # no copy on the CPU
     isempty(p) && return _FP_DEFAULT_SCALE
     # Sized from the targets actually named by `post`, not from `N`: a projection's ring is built for
     # its own postsynaptic population, and `post` is not guaranteed to index into `1:N`.

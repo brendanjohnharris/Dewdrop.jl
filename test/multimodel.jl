@@ -1,6 +1,7 @@
 using Dewdrop
 using Test
 using Adapt
+using GPUArrays
 using JLArrays
 
 # Multi-type populations: `MultiModel` holds an ordered tuple of (model, range) groups
@@ -10,6 +11,10 @@ using JLArrays
 # megakernel, launched once per group over its range with the group's concrete model; each launch
 # is monomorphic, so it specialises exactly like the single-model kernel. One group spanning the
 # whole population reduces to the single-model run.
+
+# A stand-in for a device: arrays placed on it are `JLArray`s.
+struct MMDevice <: Dewdrop.AbstractArchitecture end
+Dewdrop.array_type(::MMDevice) = JLArray
 
 mE() = AdEx(;
     C = 200.0, gL = 10.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -58.0, Vpeak = 0.0,
@@ -84,8 +89,81 @@ end
     @test integ.state.state.V == vcat(fill(-70.0, 4), fill(-61.0, 4))
 end
 
-@testset "MultiModel: batched run errors clearly (scope)" begin
-    mm = Dewdrop.MultiModel([mE(), mI()], [30, 30])
-    prob = DewdropNetwork(mm, 60; input = vcat(fill(700.0, 30), fill(400.0, 30)), tspan = (0.0, 50.0))
-    @test_throws Exception init(prob, FixedStep(0.05); batch = 4)
+# AdEx E cells with a threshold of their own each, and LIF I cells that rest at another potential, coupled and noisy
+function _coupled(::Type{T} = Float64; NE = 30, NI = 10, arch = Dewdrop.CPU(), kw...) where {T}
+    N = NE + NI
+    E = AdEx(;
+        C = T(200), gL = T(10), EL = T(-70), VT = T(-50), ΔT = T(2), Vr = T(-58), Vpeak = T(0),
+        a = T(2), b = T(60), τw = T(120), tref = T(2)
+    )
+    I = LIF(; τ = T(20), EL = T(-65), Vθ = T(-50), Vr = T(-60), R = T(0.1), tref = T(2))
+    mm = MultiModel([Heterogeneous(E; VT = T[-52 + 4i / N for i in 1:N]), I], [NE, NI])
+    conn(w, sources, seed) = fixed_prob(arch, N, N, 0.3; weight = T(w), delay = steps(4), seed, sources)
+    return DewdropNetwork(
+        mm, N; input = T.(vcat(fill(500, NE), fill(100, NI))), tspan = (T(0), T(60)), arch,
+        projections = (
+            Projection(ConductanceSynapse(; τ = T(5), Erev = T(0)), conn(1.5, 1:NE, 1)),
+            Projection(CurrentSynapse(; τ = T(10)), conn(-20, (NE + 1):N, 2)),
+        ),
+        drive = PoissonDrive(; rate = T(1), weight = T(1), seed = 3), noise = WhiteNoise(T(4); seed = 4),
+        subpops = (E = 1:NE, I = (NE + 1):N), kw...
+    )
+end
+_recs() = (; V = Trace(:V), w = Trace(:w), s = Spikes(), i = Trace(:itot; of = :I), g = Trace(:g; projection = 1))
+
+@testset "MultiModel: a member of a batch equals its own run ($T, $scatter)" for T in (Float64, Float32), scatter in (:edge, :compacted)
+    net, alg, B = _coupled(T), FixedStep(T(0.1)), 3
+    one = solve(net, alg; record = _recs(), progress = false)
+    all_ = solve(net, alg; batch = B, record = _recs(), scatter, progress = false)
+    @test all(k -> all_.record[k].data[:, 1, :] == one.record[k].data, keys(one.record))    # member 1 has stream 0
+    @test all_.spike_count[:, 1] == one.spike_count
+    @test all(>(0), [sum(firing_rate(all_, p)) for p in (:E, :I)])
+    each = solve(batch(fill(net, B)), alg; mode = :multirun, record = _recs(), progress = false)
+    @test all(b -> all(k -> all_.record[k].data[:, b, :] == each.raw[b].record[k].data, keys(one.record)), 1:B)
+    @test allunique(eachcol(all_.spike_count))
+end
+
+@testset "MultiModel: a batch starts every group at its own rest" begin
+    lif(EL) = LIF(; τ = 20.0, EL, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    own = Heterogeneous(lif(-70.0); EL = vcat(fill(-70.0, 4), fill(-61.0, 2), fill(-62.0, 2)))    # indexed by the neuron
+    net = DewdropNetwork(MultiModel([lif(-66.0), own], [4, 4]), 8; input = 0.0, tspan = (0.0, 1.0))
+    V(; kw...) = init(net, FixedStep(0.1); kw...).state.state.V
+    @test V(; batch = 3) == repeat([-66.0, -66.0, -66.0, -66.0, -61.0, -61.0, -62.0, -62.0], 1, 3)
+    @test V(; batch = 3)[:, 1] == V()
+    @test V(; batch = 3, v0 = (-70.0, -60.0))[:, 1] == V(; v0 = (-70.0, -60.0))                  # over all neurons
+end
+
+@testset "MultiModel: a batch on a device" begin
+    GPUArrays.allowscalar(false)
+    alg, B = FixedStep(0.1), 3
+    ref = solve(_coupled(), alg; batch = B, progress = false)
+    @testset "$scatter" for scatter in (:edge, :compacted)
+        ig = init(_coupled(; arch = MMDevice()), alg; batch = B, scatter)                           # set up there
+        @test ig.state.state.V isa JLArray
+        @test Array(ig.state.state.V) == init(_coupled(), alg; batch = B).state.state.V
+        solve!(ig)
+        @test Array(ig.spike_count) == ref.spike_count
+    end
+end
+
+@testset "MultiModel: parameters per member are refused" begin
+    # a field name does not say which group is meant
+    @test_throws "model_overrides" init(_coupled(), FixedStep(0.1); batch = 2, model_overrides = (; R = [0.1, 0.2]))
+end
+
+@testset "MultiModel: another schedule is refused, in single runs and in batches" begin
+    net = _coupled(; schedule = Schedule(:deliver, :integrate, :threshold, :propagate, :record))
+    for kw in ((;), (; batch = 2))
+        message = try
+            string(init(net, FixedStep(0.1); kw...).n)
+        catch e
+            sprint(showerror, e)
+        end
+        @test occursin("canonical schedule", message) && !occursin("multirun", message)            # which refuses it too
+    end
+end
+
+@testset "a group is not a MultiModel itself" begin
+    lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    @test_throws "itself" MultiModel([MultiModel([lif, lif], [1, 1]), lif], [2, 1])        # not a `MethodError` at the first step
 end

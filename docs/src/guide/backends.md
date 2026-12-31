@@ -35,7 +35,9 @@ occasion you need to name it; being the default, you usually do not.
 [`Auto`](@ref) (the default) resolves to:
 
 - `Fused` for the default [`Schedule`](@ref), on the CPU and the GPU and at every network size. On the CPU it
-  threads over the neurons from 256 neurons per thread; on a single thread it takes about as long as `Serial`;
+  threads over the neurons once that is faster: from 256 neurons per thread, or, for [`LIF`](@ref) neurons without
+  random input, from between 1,000 and 50,000 neurons, depending on their synapses and the number of threads. On a
+  single thread it takes about as long as `Serial`;
 - `Serial` for any other schedule on the CPU. On a GPU, too, such a schedule runs phase by phase.
 
 `Turbo` is never chosen automatically (it is not bit-identical); request it explicitly.
@@ -59,12 +61,13 @@ the per-neuron compute dominates the sparse scatter.
 ## Reproducibility
 
 - `Serial` and `Fused` are **bit-identical** to each other, at any thread count: the dense update treats every
-  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. In two
-  cases the last digit of `V` can differ and, in a long run, some of the spikes. Several voltage jumps in one
-  step (from delta synapses or kicks), several noises, or several conductance stimuli on one neuron are added
-  in different orders. Stimuli in another float type than the network, such as `Float64` kicks in a `Float32`
-  network, are rounded at different points; [`convertfloat`](@ref) converts all of them but functions and
-  ranges, so give [`sinusoid`](@ref) and the like `Float32` parameters.
+  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. The exception
+  is a neuron that receives several voltage jumps (from delta synapses or kicks), several noises, or several
+  conductance stimuli in one step: the two backends add them in different orders, so the last digit of `V` can
+  differ and, in a long run, some of the spikes. They can also differ in the last bit if Julia compiled the package
+  for a CPU without fused multiply-add (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
+- A `Float32` network computes its steps in `Float32`, whatever the number type of its parameters: `Float64`
+  coefficients of a synapse and values of a stimulus are rounded before they enter the step.
 - `Turbo` is **spike-identical** but not bit-identical: SIMD `exp` (SLEEF) differs from scalar `libm`
   `exp` at the ULP level (`max|ΔV|` ~ 1e-5 to 1e-1 over a run).
 
@@ -79,12 +82,17 @@ default):
   degrades superlinearly.
 - **`:compacted`**: processes only the out-edges of neurons that actually spiked (work ∝ spikes, for the
   usual sparse firing), at the cost of one per-step device→host sync. Far faster on large networks, a
-  small loss on small ones (the sync dominates when the step is launch-bound).
+  small loss on small ones (the sync dominates when the step is launch-bound). Its launch takes the largest
+  out-degree times the number of spikes; a step in which that exceeds the number of edges scatters by edge.
 
 `:auto` switches from `:edge` to `:compacted` once the connectome's index footprint exceeds about half
-the device L2 (the measured crossover), keeping the GPU step on the lower envelope at every size. On the
-CPU the scatter already walks only spiking rows, so `:auto` is always `:edge` there. Force a mode with
-`solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
+the device L2 (the measured crossover), keeping the GPU step on the lower envelope at every size. In a
+[batch](batching.md) of two or more members, the edge scatter visits every edge once per member, so
+`:compacted` also takes over beyond 1e7 visits per step plus 1e6 per projection: with 5e5 edges in one
+projection, from 23 members. A projection in which one neuron reaches more than 10 times the mean number of
+targets does not count, since the compacted scatter is then the slower of the two at high firing rates (from about
+5% of the neurons in a step). On the CPU the scatter already walks only spiking rows, so `:auto` is always `:edge`
+there. Force a mode with `solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
 
 ## Guidance (the advisor)
 

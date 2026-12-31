@@ -40,6 +40,7 @@ include("Advisor.jl")
 include("Macro.jl")
 include("Builder.jl")
 include("PoissonSource.jl")     # generic streaming Poisson drive: PoissonSource{Synapse} over any synapse
+include("SynapticInput.jl")     # a stimulus through a synapse: SynapticInput{Synapse, Stimulus}
 include("NetworkSpec.jl")       # deferred network spec: specify a network without building the connectome
 include("BlockBatch.jl")        # batching: run B members together (block-diagonal general path; batch(...) forms)
 include("Stats.jl")             # statistical observables (host-side spatial-network analysis)

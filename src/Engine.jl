@@ -34,11 +34,11 @@ function _check_projection(p::Projection, N)
     hasproperty(s, :synapse) && is_source_synapse(s.synapse) && throw(
         ArgumentError("a $(nameof(typeof(s))) cannot wrap a $(nameof(typeof(s.synapse))): give each source a projection of its own")
     )
-    _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
+    hasproperty(s, :extconn) && _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
     nedges(p.conn) == 0 || throw(      # its delays are not those the ring was sized for
         ArgumentError(
             "the connectome of a $(nameof(typeof(s))) projection has $(nedges(p.conn)) edges, but must be empty: the " *
-                "drive is wired by its `extconn`, and a recurrent connectome needs a projection of its own"
+                "drive holds its own targets, and a recurrent connectome needs a projection of its own"
         )
     )
     return nothing
@@ -101,7 +101,7 @@ export PoissonDrive
 
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
-@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(d.rate * x.dt, d.seed, x.n, x.i, x.stream)
+@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_narrow(typeof(x.dt), d.rate) * x.dt, d.seed, x.n, x.i, x.stream)
 stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """
@@ -109,8 +109,10 @@ stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 A simulation problem: `N` units of neuron `model` driven by external `input` (a scalar
 constant current, or a per-unit array) over `tspan`. An optional recurrent [`Projection`](@ref)
-adds synaptic coupling. A run starts at `tspan[1]` and takes the whole number of steps nearest to the length of
-`tspan`. The arrays of `model`, `input`, and `stimuli` move to `arch`; a connectome stays where it was built.
+adds synaptic coupling; a source that holds its own targets ([`SynapticInput`](@ref), [`PoissonSource`](@ref),
+[`SpikeSourceArray`](@ref)) is a `projection` by itself. A run starts at `tspan[1]` and takes the whole number of steps
+nearest to the length of `tspan`. The arrays of `model`, `input`, and `stimuli` move to `arch`; a connectome stays
+where it was built.
 """
 struct DewdropNetwork{M <: AbstractNeuronModel, In, A <: AbstractArchitecture, S <: Schedule, T, P <: Tuple, DR, NO, SP <: NamedTuple, PO, PG, SM <: Tuple}
     model::M
@@ -127,14 +129,19 @@ struct DewdropNetwork{M <: AbstractNeuronModel, In, A <: AbstractArchitecture, S
     projlabels::PG              # per-projection `:src => :dst` names (host metadata, from the builder), or `nothing`
     stimuli::SM                 # extra AbstractStimulus tuple (TimedArray/Functional/…); folded with input/drive/noise
 end
-# normalise the `projection` (singular) / `projections` (plural) keywords to a tuple
-_normalize_projections(p::Projection, ::Nothing) = (p,)
-_normalize_projections(::Nothing, ::Nothing) = ()
-_normalize_projections(::Nothing, ps) = Tuple(ps)
+# normalise the `projection` (singular) / `projections` (plural) keywords to a tuple. A source holds its own targets,
+# so it may come without the empty connectome of its projection.
+_normalize_projections(::Nothing, ::Nothing, arch, N) = ()
+_normalize_projections(p, ::Nothing, arch, N) = (_as_projection(p, arch, N),)
+_normalize_projections(::Nothing, ps, arch, N) = map(p -> _as_projection(p, arch, N), Tuple(ps))
+_as_projection(p::Projection, arch, N) = p
+_as_projection(s::AbstractSynapseModel, arch, N) = is_source_synapse(s) ? Projection(s, _empty_csr(arch, N)) :
+    throw(ArgumentError("a $(nameof(typeof(s))) between neurons needs their connectome: `Projection(synapse, connectome)`"))
 # normalise the subpop registry: always carry an implicit `:all` spanning the whole population, with
 # any user-named subpops layered on top (a user-supplied `:all` wins). Pure host-side metadata.
 _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
 _normalize_subpops(nt::NamedTuple, N::Int) = merge((all = 1:N,), nt)
+_upload_projection(p, arch) = p        # its connectome is built on `arch`; a stimulus inside its synapse is not (SynapticInput)
 function DewdropNetwork(
         model::AbstractNeuronModel, N::Integer; input, tspan,
         arch::AbstractArchitecture = CPU(), schedule::Schedule = default_schedule(),
@@ -142,10 +149,10 @@ function DewdropNetwork(
         subpops = nothing, positions = nothing, projlabels = nothing, stimuli = nothing
     )
     T = float_type(model)
-    in_ = on_architecture(arch, to_current(input))     # per-unit input arrays move to the architecture
-    model = on_architecture(arch, model)               # and so do the arrays of a Heterogeneous model or group
-    projs = _normalize_projections(projection, projections)
-    stim = _upload_stimuli(_stimtuple(stimuli), arch)  # extra AbstractStimulus data → architecture (validated at init)
+    in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
+    model = _upload_model(arch, model)                 # and so do the arrays of a Heterogeneous model or group
+    projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
+    stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
 end
 export DewdropNetwork
@@ -192,6 +199,7 @@ mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, MO, CO, BK, S
     const sync_every::Int        # periodic device-sync cadence for long runs (0 = never); see Fused.jl
     const compaction::CO         # CompactionScratch (scatter = :compacted) or `nothing`; see Compaction.jl
     const backend::BK            # resolved execution backend (Serial/Fused/Turbo); routes the step, see Fused.jl
+    const threaded::Bool         # false when the batch already occupies the CPU threads
     const subpops::SP            # named-subpopulation registry (host-side metadata; travels onto the solution)
     const positions::PO          # per-neuron positions (host-side metadata; travels onto the solution)
     const progress::PG           # the `progress` kwarg spec (:auto/Bool/String/Int); host-side, read by solve!
@@ -203,7 +211,7 @@ Adapt.adapt_structure(to, integ::DewdropIntegrator) = DewdropIntegrator(
     integ.n, integ.t, integ.t0, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
     adapt(to, integ.spike_count), adapt(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
     adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
-    integ.backend, integ.subpops, integ.positions, integ.progress,
+    integ.backend, integ.threaded, integ.subpops, integ.positions, integ.progress,
 )
 
 # `input` / `streams` / `syn_overrides` / `model_overrides` are per-member data and only the batched
@@ -240,17 +248,20 @@ Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`so
 `solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. `advise` is accepted, so
 that `init` takes every keyword of `solve`, but has no effect: the advisor runs after a `solve`.
 """
-function CommonSolve.init(
-        prob::DewdropNetwork, alg::FixedStep;
+CommonSolve.init(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _init(prob, alg, true; kwargs...)
+
+# Propagate the default scatter mode so the compiler knows the type of the compaction scratch.
+Base.@constprop :aggressive function _init(
+        prob::DewdropNetwork, alg::FixedStep, threaded::Bool;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
         progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
     )
-    # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size
-    # (the L2-spill crossover, see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
+    # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size and the
+    # number of members (see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
     # Resolved before the batched dispatch so both the scalar and batched paths receive a concrete mode.
-    scatter = _resolve_scatter(scatter, prob.arch, prob.projections)
+    scatter = _resolve_scatter(scatter, prob.arch, prob.projections, Int(something(batch, 1)))
     # `batch = B` routes to the ensemble (tensor) batched path (src/Batch.jl); `batch = nothing`
     # (the default) takes the scalar path below. Each path reads a different subset of the keywords, so
     # say which ones do not apply rather than accepting them and quietly doing nothing with them.
@@ -274,8 +285,7 @@ function CommonSolve.init(
     # override array lengths / group ranges against N.
     hetero = _is_hetero(prob.model)
     hetero && _check_hetero(prob.model, N)
-    hetero && prob.schedule != default_schedule() &&
-        throw(ArgumentError("Heterogeneous / MultiModel models require the canonical schedule (they run via the fused per-neuron step)"))
+    hetero && _check_hetero_schedule(prob.schedule)
     state = Population(arch, prob.model, N)                 # type-stable (names from model type)
     _init_voltage_model!(state.state.V, prob.model, v0, T, v0_seed)   # refrac stays 0; per-group EL via _resting
     # `spiked`/`spike_count` eltype is Bool/Int for every backend (bit-identical), except the
@@ -297,18 +307,22 @@ function CommonSolve.init(
     itot = fill!(allocate(arch, T, N), zero(T))
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
+    foreach(m -> _check_source(m, syns), monitors)
     compaction = _make_compaction(scatter, arch, N)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
     foreach(_check_single, stimuli)
-    foreach(p -> _check_synapse(p.synapse, nsteps), prob.projections)   # and a replay synapse's own per-step data
+    foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
         0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
-        gtot, itot, monitors, Int(sync_every), compaction, bk,
+        gtot, itot, monitors, Int(sync_every), compaction, bk, threaded,
         prob.subpops, prob.positions, progress,
     )
 end
+
+_check_hetero_schedule(schedule) = schedule == default_schedule() ||
+    throw(ArgumentError("Heterogeneous / MultiModel models require the canonical schedule (they run via the fused per-neuron step)"))
 
 # `:edge` → the edge-parallel scatter (no per-step sync); `:compacted` → the compacted device fast path
 # (src/Compaction.jl), allocating the per-step active-neuron scratch. `:auto` is resolved to one of these
@@ -324,7 +338,7 @@ const _DEFAULT_L2_BYTES = 40 * 1024 * 1024
 _l2_cache_bytes(::AbstractArchitecture) = _DEFAULT_L2_BYTES
 
 """
-    _resolve_scatter(scatter, arch, projections) -> Symbol
+    _resolve_scatter(scatter, arch, projections, members = 1) -> Symbol
 
 Pick the scatter strategy for `scatter = :auto`.
 
@@ -334,20 +348,32 @@ step turns bandwidth-bound and scales with edge count: a large GPU network then 
 superlinearly. The compacted scatter (Compaction.jl) touches only active sources (work ∝ spikes, for
 the usual sparse firing) and wins past that crossover despite its per-step host sync.
 
+A batch visits every edge once per member and scatters each projection with one launch. On an L40S, a step of the
+edge scatter takes 2 µs, 3 µs per projection, and 3.2 µs per 1e6 visits, and one of the compacted scatter 20 µs and
+7 µs per projection, whatever the index type, so that the two cross over at 6e6 visits plus 1e6 per projection.
+
 So: a CPU run always takes `:edge`, since the CPU scatter already walks only spiking rows and
 compaction would add a compactify pass for nothing; a plastic projection always takes `:edge`, since
 the compacted scatter cannot drive the postsynaptic potentiation branch; a GPU run takes
-`:compacted` once the index footprint exceeds about half the L2 (calibrated to a measured crossover
-near 1.3e7 edges at 96 MB of L2) and `:edge` below it.
+`:compacted` once the index footprint exceeds about half the L2 (calibrated to a measured crossover near
+1.3e7 edges at 96 MB of L2) and `:edge` below it. A batch of two or more members also takes `:compacted` beyond 1e7
+visits plus 1e6 per projection, where it saves about 14 µs per step (measured with 1 to 20 projections). Projections
+in which one neuron reaches more than 10 times the mean number of targets do not count. The compacted scatter takes a
+thread per target of that neuron for every neuron that fires, and is the slower of the two (by up to 24%) once those
+threads number about half the visits of the edge scatter (measured at 5 to 50 times the mean, with 16 and 64 members):
+at 10 times the mean, from about 5% of the neurons firing in a step; at 50 times, from between 1% and 2%.
 
 The firing rate is unknown at init, so the GPU threshold assumes the sparse firing typical of
 spiking networks. Pass `scatter = :edge` or `:compacted` to override it for a dense large network.
 """
-function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projections)
+function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projections, members::Integer = 1)
     scatter === :auto || return scatter
     (arch isa GPU && !isempty(projections) && all(p -> p.plasticity === nothing, projections)) || return :edge
     src_bytes = sum(p -> nedges(p.conn) * sizeof(eltype(p.conn.src)), projections; init = 0)
-    return src_bytes > _l2_cache_bytes(arch) ÷ 2 ? :compacted : :edge
+    src_bytes > _l2_cache_bytes(arch) ÷ 2 && return :compacted
+    members > 1 || return :edge
+    counted = [nedges(p.conn) for p in projections if 0 < p.conn.maxdeg * npre(p.conn) ≤ 10 * nedges(p.conn)]
+    return members * sum(counted; init = 0) > 10^7 + 10^6 * length(counted) ? :compacted : :edge
 end
 
 # Guard the Poisson stimuli against the sampler's underflow cliff: `poisson_count` inverts the
@@ -359,7 +385,7 @@ _check_drive(d::PoissonDrive, dt) = _check_poisson_mean("PoissonDrive", d.rate, 
 _check_drive(d, dt) = throw(ArgumentError("`drive` takes a PoissonDrive; give a $(nameof(typeof(d))) through `stimuli =`"))
 function _check_poisson_mean(name, rate, dt)
     λ = rate * dt
-    λ < 700 || throw(
+    isless(λ, 700) || throw(                                      # refuses `NaN` and `missing` as well
         ArgumentError(
             "$name mean events/step λ = rate*dt = $λ is too large (≥ 700): the Poisson " *
                 "sampler underflows. `rate` is in events per unit time matching `dt` " *
@@ -455,7 +481,11 @@ end
 
 # Compile-time tuple unrolls (dispatch on each element's concrete type → no runtime dispatch).
 @inline _deliver_all!(s::Tuple, integ) = _foreach_tuple!(_deliver!, s, integ)
-@inline _deliver_jump_all!(s::Tuple, integ) = _foreach_tuple!(_deliver_jump!, s, integ)
+@inline _stage_jump!(::AbstractSynapseState, integ) = nothing      # a SynapticInput works its jumps out before any is added
+@inline function _deliver_jump_all!(s::Tuple, integ)
+    _foreach_tuple!(_stage_jump!, s, integ)
+    return _foreach_tuple!(_deliver_jump!, s, integ)
+end
 @inline _accum_all!(s::Tuple, gtot, itot, V) = _foreach_tuple!(_accumulate!, s, gtot, itot, V)
 @inline _decay_all!(s::Tuple) = _foreach_tuple!(_decay!, s)
 
@@ -565,12 +595,15 @@ _covered_tspan(integ) = (integ.t0, integ.n == integ.nsteps ? integ.tend : integ.
 
 # The number of steps for which `x` (a stimulus, synapse state or monitor) holds data or has room.
 _step_limit(x, nsteps) = typemax(Int)
-_check_room(x, integ) = integ.n < _step_limit(x, integ.nsteps) || throw(
-    ArgumentError(
-        "cannot take step $(integ.n + 1): the run was set up for $(integ.nsteps) steps, and an input or monitor of it " *
-            "($(nameof(typeof(x)))) covers only $(_step_limit(x, integ.nsteps)). Give the network a longer `tspan`."
+function _check_room(x, integ)
+    integ.n < _step_limit(x, integ.nsteps) || throw(
+        ArgumentError(
+            "cannot take step $(integ.n + 1): the run was set up for $(integ.nsteps) steps, and an input or monitor of it " *
+                "($(nameof(typeof(x)))) covers only $(_step_limit(x, integ.nsteps)). Give the network a longer `tspan`."
+        )
     )
-)
+    return _check_rates(x, (integ.n + 1):(integ.n + 1), integ.dt)
+end
 @noinline function _check_extra_step(integ)
     _foreach_tuple!(_check_room, integ.stimuli, integ)
     _foreach_tuple!(_check_room, integ.syns, integ)
@@ -729,12 +762,12 @@ function raster(sol::DewdropSolution; name = nothing, of = nothing)
 end
 export raster
 
-function _find_spikes(record, name::Symbol)
+function _find_spikes(record, name::Symbol, kinds = (:spikes,))
     kind = record[name].kind
-    kind === :spikes || throw(ArgumentError("`record.$name` holds no spikes, but a record of kind :$kind"))
+    kind in kinds || throw(ArgumentError("`record.$name` holds no spikes, but a record of kind :$kind"))
     return record[name]
 end
-function _find_spikes(record, ::Nothing)
+function _find_spikes(record, ::Nothing, kinds = (:spikes,))
     for r in values(record)
         r.kind === :spikes && return r
     end

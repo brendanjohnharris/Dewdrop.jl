@@ -27,9 +27,10 @@ function _fftfreq(n::Integer, d::Real = 1.0)
 end
 
 # extract a Neuron×Time spike raster (Bool) from the solution's Spikes monitor, restricted to subpop
-# `of`. Requires a full `Spikes()` recording (idx = Colon) when slicing a named subpop.
-function _spike_raster(sol::DewdropSolution; of = :all, name = nothing)
-    res = _find_spikes(sol.record, name)
+# `of`. Requires a full `Spikes()` recording (idx = Colon) when slicing a named subpop. A probe asked for by
+# `name` may hold spikes too, and an aggregate their sum.
+function _spike_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
+    res = _find_spikes(sol.record, name, kinds)
     res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
     _require_unbinned(res, "this statistic")
     data = res.data                                   # (neuron × time), over the recorded set res.idx
@@ -112,7 +113,7 @@ raster). `bin` (in time units) coarse-grains time first.
 """
 mua(S::AbstractMatrix) = vec(sum(S; dims = 1))
 function mua(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    S = _spike_raster(sol; of = of, name = name)
+    S = _spike_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate))
     bin === nothing || (S = coarsegrain(S, round(Int, bin / sol.dt); dims = 2))
     return mua(S)
 end
@@ -231,7 +232,7 @@ function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt::Real = 1
     return psd, _fftfreq(seg, dt)
 end
 function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
-    S = _spike_raster(sol; of = of, name = name)
+    S = _spike_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate, :trace))
     return power_spectrum(S; n_segments = n_segments, dt = sol.dt)
 end
 export power_spectrum

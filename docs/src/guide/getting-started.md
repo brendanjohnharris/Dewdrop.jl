@@ -145,7 +145,8 @@ connectivity](connectivity.md) and the [network builder](networks.md).
 - [Building networks](networks.md): the [`network`](@ref) / [`population!`](@ref) /
   [`project!`](@ref) / [`build`](@ref) builder, named subpopulations, and spatial layouts.
 - [Inputs & stimuli](inputs.md): time-varying / functional currents, [`TimedArray`](@ref),
-  [`InhomogeneousPoisson`](@ref), and [`SpikeSourceArray`](@ref) spike replay.
+  [`InhomogeneousPoisson`](@ref), inputs through a synapse with [`SynapticInput`](@ref), and
+  [`SpikeSourceArray`](@ref) spike replay.
 - [Neuron models](models.md): [`AdaptLIF`](@ref), [`AdEx`](@ref), [`FNSNeuron`](@ref),
   [`Heterogeneous`](@ref) per-neuron parameters, [`MultiModel`](@ref) mixed populations, and
   [`@neuron`](@ref) for your own.

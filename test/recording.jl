@@ -114,6 +114,13 @@ using GPUArrays
             @test r.record.s.every == k && r.record.s.bin == k    # `every` = steps per column
         end
 
+        # a neuron that fires in every step fills the widest bins
+        always = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0), 1; input = 1.0e6, tspan = (0.0, 7000.0))
+        for kw in ((;), (; batch = 2)), (bin, count) in (65_535 => UInt16(65_535), 65_536 => UInt32(65_536), 70_000 => UInt32(70_000))
+            counts = solve(always, FixedStep(0.1); record = (s = Spikes(; bin),), progress = false, kw...).record.s.data
+            @test unique(counts) == [count] && eltype(counts) === typeof(count)
+        end
+
         bv = solve(
             prob, FixedStep(dt); record = (
                 v = Trace(:V; bin = 10),
@@ -150,6 +157,16 @@ using GPUArrays
         @test_throws ErrorException cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
         @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
+        @test_throws "`record.v` holds no spikes" susceptibility(ref; name = :v)
+
+        # A probe or an aggregate may hold spikes, and any signal has a spectrum.
+        ro = solve(prob, FixedStep(dt); record = (s = Spikes(), p = Probe(i -> i.spiked; n = 4), a = Aggregate(Spikes(), :sum), v = Trace(:V)))
+        @test mua(ro; name = :p) == mua(ro; name = :a) == mua(ro; name = :s)
+        @test susceptibility(ro; name = :p) == susceptibility(ro; name = :s)
+        @test power_spectrum(ro; name = :p) == power_spectrum(ro; name = :s)
+        @test power_spectrum(ro; name = :v) == power_spectrum(ro.record.v.data; dt = ro.dt)
+        @test_throws "holds no spikes" raster(ro; name = :p)
+        @test_throws "holds no spikes" susceptibility(ro; name = :a)      # one row: the synchrony of the neurons is lost
 
         B = 3                                             # the batched path mirrors the scalar one
         ba = solve(
@@ -299,4 +316,15 @@ end
     end
     probe = take(10; record = (r = Probe(integ -> integ.itot; n = 4),))
     @test_throws "cannot take step 11" step!(probe)
+end
+
+@testset "a trace of a projection is checked at init" begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    conn = fixed_prob(Dewdrop.CPU(), 4, 4, 0.5; weight = 1.0, delay = steps(1), seed = 1)
+    net = DewdropNetwork(m, 4; input = 0.0, tspan = (0.0, 1.0), projection = Projection(DeltaSynapse(), conn))
+    for kw in ((;), (; batch = 2))
+        start(record) = init(net, FixedStep(0.1); record, kw...)
+        @test_throws "no `g`" start((; g = Trace(:g; projection = 1)))                     # a jump has no accumulator
+        @test_throws "1 projection" start((; g = Aggregate(Trace(:g; projection = 2), :mean)))
+    end
 end

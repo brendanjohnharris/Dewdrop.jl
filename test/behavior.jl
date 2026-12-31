@@ -82,11 +82,61 @@ end
         @test clamped(Dewdrop._block_diagonal([net(lif(t)) for t in trefs])) == expected
     end
 
+    @testset "the refractory timer counts whole steps, however many ($T)" for T in (Float64, Float32, Float16)
+        function held(tref, dt)
+            r, n = Dewdrop._refrac_arm(T(tref), T(dt)), 0
+            while r > 0 && n < 2_000_000
+                r = Dewdrop._refrac_tick(r, T(dt))
+                n += 1
+            end
+            return n
+        end
+        dts = (1 // 1000, 1 // 500, 1 // 200, 1 // 100, 1 // 50, 1 // 40, 1 // 20, 1 // 10, 1 // 8, 1 // 5, 1 // 4, 1 // 2, 1 // 1)
+        whole = T === Float16 ? (10, 50, 100, 200) : (5_000, 12_000, 100_000, 1_000_000)
+        @test all(held(n * dt, dt) == n for n in whole, dt in dts)
+        @test held(1 // 100_000, 1 // 10) == 1                         # a positive period is one step at least
+        many = T === Float16 ? (1:1024) : T === Float32 ? ((2^20):9973:(2^23)) : ((2^20):99_991:(2^30))
+        @test all(Dewdrop._refrac_tick(T(k * dt), T(dt)) < T(k * dt) for k in many, dt in dts)      # it never stands still
+        T === Float16 && @test held(256, 1 // 8) == 2048 && held(512, 1) == 512
+        positive = reinterpret.(Float16, 0x0001:0x7bff)
+        T === Float16 && @test all(Dewdrop._refrac_tick(r, T(dt)) < r for r in positive, dt in dts if r - T(dt) < r)
+        T === Float16 && continue                                      # it cannot tell a fraction of a step from its rounding
+        @test all(held(k // 20, dt) == ceil(k // 20 / dt) for k in 1:400, dt in dts)      # exact arithmetic
+    end
+
+    @testset "long, tiny and undefined refractory periods in a run ($T)" for T in (Float64, Float32)
+        dt = T(0.01)
+        lif(tref) = LIF(; τ = T(1), EL = T(0), Vθ = T(1), Vr = T(0), R = T(1), tref = T(tref))
+        function fired(tref; kw...)                                  # the neuron fires on its first free step
+            net = DewdropNetwork(lif(tref), 1; input = T(1.0e4), tspan = (0, 125))
+            return findall(vec(solve(net, FixedStep(dt); record = (s = Spikes(),), progress = false, kw...).record.s.data))
+        end
+        for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
+            @test fired(120; kw...) == [1, 12_002]
+            @test unique(diff(fired(1.0e-7; kw...))) == [2]
+            @test fired(Inf; kw...) == fired(NaN; kw...) == [1]       # held for good
+        end
+    end
+
     @testset "refractory period next to a whole number of steps" begin
         @test Dewdrop._refrac_arm(2.0005, 1.0) == 2.0 && Dewdrop._refrac_arm(2.0015, 1.0) == 3.0
         @test Dewdrop._refrac_arm(1.9995, 1.0) == 2.0 && Dewdrop._refrac_arm(Inf, 0.1) == Inf
         @test Dewdrop._refrac_arm(0.0, 0.1) === 0.0
         @test Dewdrop._refrac_arm(2, 0.1f0) isa Float32                # a hook may return any number type
+        for (tref, dt, held) in (                                      # each quotient is exact, and above what rounding can add
+                (64.0000152587890625f0, 1 / 128.0f0, 8193), (131072.03125f0, 1.0f0, 131_073),
+                (Float16(256.5), Float16(1), 257), (Float16(4.008), Float16(1 / 32), 129), (Float16(1.0e-7), Float16(8), 1),
+            )
+            @test Dewdrop._refrac_arm(tref, dt) == held * dt
+        end
+    end
+
+    @testset "a long refractory period ends in `Float16` too" begin
+        lif = LIF(; map(Float16, (; τ = 0.001, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = 2.098))...)      # 2097 steps
+        net = DewdropNetwork(lif, 1; input = Float16(3), tspan = (0.0, 5.0))
+        for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
+            @test only(solve(net, FixedStep(Float16(0.001)); progress = false, kw...).spike_count) == 3
+        end
     end
 
     @testset "custom schedule (arbitrary order/subset honoured)" begin

@@ -18,6 +18,15 @@ using ForwardDiff
         sum(s.spike_count) / (8 * duration(s))
     end
 
+    @testset "an input function may serve dual numbers alone" begin
+        both(i, t::ForwardDiff.Dual) = 2 + t
+        both(i, t, b) = 9 + t
+        member(i, t::ForwardDiff.Dual, b) = 2b + t
+        net(f, R) = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R, tref = 0.0), 1; input = 1.0, tspan = (0.0, 1.0), stimuli = FunctionalCurrent(f))
+        V(f) = ForwardDiff.derivative(R -> sum(solve(net(f, R), FixedStep(0.1); backend = Differentiable(β = 0.05)).spike_count), 1.0)
+        @test V(both) == V(member) == V((i, t) -> 2 + t)
+    end
+
     @testset "default eltype is unchanged (the bit-identical guarantee)" begin
         s = solve(build(1.0), FixedStep(0.1))                  # default (Auto) backend
         @test eltype(s.spike_count) == Int                     # Bool/Int preserved for every non-Differentiable run
@@ -67,6 +76,55 @@ using ForwardDiff
         expected = [[ceil(Int, rationalize(t) / rationalize(dt))] for t in trefs]
         for R in (1.0, 1.0f0, ForwardDiff.Dual(1.0, 1.0))
             @test clamped.(R, trefs) == expected
+        end
+    end
+
+    @testset "a rate may be a dual number, although a Poisson draw has no gradient" begin
+        function spikes(rate)
+            m = LIF(; τ = 1.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+            net = DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 1.0), stimuli = InhomogeneousPoisson(rate; weight = 0.1))
+            return only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 1.0)).spike_count)
+        end
+        for form in (identity, r -> fill(r, 1, 8), r -> (t -> r))
+            @test spikes(form(2.0)) > 0 && ForwardDiff.derivative(spikes ∘ form, 2.0) == 0
+        end
+    end
+
+    @testset "a refractory period is a whole number of steps, which has no gradient" begin
+        function timer(tref::T) where {T}                      # 9 steps after the spike of the first step
+            m = LIF(; τ = T(20.0), EL = T(0.0), Vθ = T(20.0), Vr = T(0.0), R = T(1.0), tref)
+            net = DewdropNetwork(m, 1; input = 1.0e6, tspan = (0.0, 1.0))
+            return only(solve(net, FixedStep(0.1); backend = Differentiable(; β = 30.0)).state.state.refrac)
+        end
+        @test timer(2.05) == timer(2.1) ≈ 1.2 && timer(2.15) ≈ 1.3
+        @test ForwardDiff.derivative(timer, 2.05) == 0
+        @test timer(ForwardDiff.Dual(0.0, 1.0)) == timer(0.0) == 0
+    end
+
+    @testset "a partial spike arms the refractory timer in part, with a gradient" begin
+        function timers(R)                                     # the first of three steps spikes in part
+            m = LIF(; τ = 1.0, EL = 0.0, Vθ = 0.0, Vr = -1.0, R, tref = 5.0)
+            integ = init(DewdropNetwork(m, 1; input = 1.0, tspan = (0.0, 3.0)), FixedStep(1.0); backend = Differentiable(; β = 1.0))
+            return [(step!(integ); only(integ.state.state.refrac)) for _ in 1:3]
+        end
+        spike(R) = 1 / (1 + exp(-R * (1 - exp(-1))))
+        @test timers(1.0) ≈ 5 * spike(1.0) .- (0:2)
+        @test ForwardDiff.derivative(timers, 1.0) ≈ fill(5 * ForwardDiff.derivative(spike, 1.0), 3)
+    end
+
+    @testset "a spike holds the neuron until the refractory time is over" begin
+        function spikes(T; tref, dt = 1, β = 200, nsteps = 5)
+            m = LIF(; map(T, (; τ = 1, EL = 0, Vθ = 1, Vr = 0, R = 1, tref))...)
+            integ = init(DewdropNetwork(m, 1; input = T(1.0e3), tspan = (0, nsteps * dt)), FixedStep(T(dt)); backend = Differentiable(; β = T(β)))
+            return [(step!(integ); Float64(only(integ.spiked))) for _ in 1:nsteps]
+        end
+        for T in (Float64, Float32)
+            @test spikes(T; tref = 2, β = 0.0005)[1:2] ≈ [1 / (1 + exp(-0.0005 * (1.0e3 * (1 - exp(-1)) - 1))), 0]     # 1.15 of 2 steps
+            @test spikes(T; tref = NaN) ≈ spikes(T; tref = Inf) ≈ [1, 0, 0, 0, 0]
+            for (tref, dt) in ((5, 1 // 10), (2, 1 // 10), (3, 1 // 100), (1 // 4, 1 // 10), (100, 1 // 100))
+                held = ceil(Int, tref / dt)                          # from the end of the last on, it spikes in part, as at any potential
+                @test findall(>(0), spikes(T; tref, dt, β = 20, nsteps = held + 1)) == [1, held + 1]
+            end
         end
     end
 
@@ -130,6 +188,24 @@ using ForwardDiff
             return solve(prob, FixedStep(0.1); backend = Differentiable(), record = (V = Trace(:V),)).record.V.data
         end
         @test trace(; input = 0.0, stimuli = step_input(; amplitude = 30.0)) == trace(; input = 30.0)
+        drive = PoissonDrive(; rate = 20.0, weight = 0.5, seed = 3)                    # as itself, and through a synapse
+        through = Projection(SynapticInput(DeltaSynapse(), drive, 1:2), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
+        @test trace(; input = 0.0, projection = through) == trace(; input = 0.0, drive) != trace(; input = 0.0)
+    end
+
+    @testset "gradient with respect to the weight of an input through a synapse" begin
+        function count(weight::T) where {T}
+            stim = InhomogeneousPoisson([0.1, 0.4]; weight, seed = 4)
+            net = DewdropNetwork(
+                LIF(; τ = T(20.0), EL = T(0.0), Vθ = T(20.0), Vr = T(0.0), R = T(1.0), tref = T(0.0)), 2;
+                input = 12.0, tspan = (0.0, 100.0),
+                projection = Projection(SynapticInput(ConductanceSynapse(; τ = 5.0, Erev = 60.0), stim, 1:2), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
+            )
+            return sum(solve(net, FixedStep(0.1); backend = Differentiable(; β = 0.5), progress = false).spike_count)
+        end
+        h = 1.0e-6
+        @test ForwardDiff.derivative(count, 0.1) ≈ (count(0.1 + h) - count(0.1 - h)) / 2h rtol = 1.0e-5
+        @test count(0.2) > count(0.1)
     end
 
     @testset "error paths (CPU-only, no plastic projections, canonical for now)" begin

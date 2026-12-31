@@ -247,6 +247,13 @@ end
     @test sol.record.m.data == sol.record.s.data ./ N
 end
 
+@testset "the number of members is any whole number" begin
+    net = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0), 4; input = 30.0, tspan = (0.0, 50.0))
+    count(batch) = solve(net, FixedStep(0.1); batch, progress = false).spike_count
+    @test count(2.0) == count(2 // 1) == count(2)
+    @test_throws InexactError count(1.5)
+end
+
 # The batched step runs the canonical order in one pass, so it could only ignore another schedule.
 @testset "a batched run refuses another schedule" begin
     lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)

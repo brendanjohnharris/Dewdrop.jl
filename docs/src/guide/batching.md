@@ -40,8 +40,9 @@ sol.record              # NamedTuple of batched monitor results (B is the middle
 Each member draws its drive and SDE noise from an independent, bit-reproducible counter-based stream
 (the Philox high counter word keys per member; see [reproducibility](#Reproducibility)). The batched
 path is always the fused megakernel, so `backend` does not apply; the architecture (`CPU()`/`GPU()`
-on the [`DewdropNetwork`](@ref)) still selects where state lives. The spikes of a [`drive!`](@ref)
-source follow its seed alone, so they are the same for all members.
+on the [`DewdropNetwork`](@ref)) still selects where state lives. A [`SynapticInput`](@ref) also draws anew for every
+member, whereas the spikes of the virtual sources of a [`PoissonSource`](@ref) follow its seed alone and are the same
+for all members.
 
 ### Per-member variation
 
@@ -52,6 +53,10 @@ source follow its seed alone, so they are the same for all members.
 | `v0` | scalar, `(lo, hi)`, `(N,)` vector, or `(N, B)` matrix | the initial voltage per member |
 | `model_overrides` | `NamedTuple` of length-`B` (per member) or `(N, B)` (per neuron and member) arrays | neuron-model fields |
 | `syn_overrides` | `Dict` from projection index to `(; field = vec)`, or a (named) tuple of these in projection order, with length-`B` vectors | synapse parameters |
+
+A time-varying input differs between members through a function `f(i, t, b)` of the neuron, the time, and the member,
+in a [`FunctionalCurrent`](@ref), [`FunctionalKick`](@ref), [`FunctionalConductance`](@ref), or as the rate of an
+[`InhomogeneousPoisson`](@ref).
 
 An unknown field or projection, and an array of another size, are refused at `init`. So is a sweep in
 which the rise and decay times of a dual-exponential synapse become equal.
@@ -81,14 +86,15 @@ from distinct conditions; useful for noise/realisation ensembles.
 The shared-connectome design rejects what cannot be tensorised over a single CSR:
 
 - connectivity *structure* and per-synapse *delays* must be identical across the batch;
-- [`MultiModel`](@ref) (several model groups) is not supported; use the block-diagonal batch;
+- `model_overrides` does not reach the groups of a [`MultiModel`](@ref), as a field name does not say which group is
+  meant; use a multi-run (`mode = :multirun` of [`batch`](@ref));
 - [`STDP`](@ref) is not supported, as each member would need its own weights; run `B` sequential
   solves, or the block batch. [`STD`](@ref) keeps the weights fixed and is supported;
 - a [`Schedule`](@ref) other than the default is not supported; use a multi-run (`mode = :multirun` of
   [`batch`](@ref)).
 
-A single-group [`Heterogeneous`](@ref) model *is* supported (it resolves per neuron through the same
-megakernel seam).
+[`Heterogeneous`](@ref) and [`MultiModel`](@ref) networks *are* supported; each group of the latter has its own kernel
+launch.
 
 ## Reproducibility
 
@@ -99,6 +105,9 @@ collision-free and bit-reproducible regardless of architecture or thread count, 
 pure function of `(seed, step, entity, stream)`. On the CPU the batch axis is a contention-free
 parallelisation axis (each column writes a disjoint ring slab, no atomics), so the ensemble batch is
 deterministic at any thread count.
+
+Only an `Aggregate` of a floating-point variable can differ from the scalar run, in the last digit, since the batch sums
+it in another order.
 
 ## Block-diagonal batch
 
@@ -130,12 +139,14 @@ vary one population of several, or a frozen builder, use a generator.
 | mode | when | how |
 |---|---|---|
 | `:shared` | same model + connectome, vary input | the fused `(N, B)` ensemble above |
-| `:multirun` | shared connectome, and members that differ in model *type*, subpopulations, or a [`Heterogeneous`](@ref) model, or that have a [`MultiModel`](@ref); any schedule other than the default | `B` scalar solves sharing the connectome array (threaded over members) |
+| `:multirun` | shared connectome, and members that differ in model *type*, subpopulations, or a [`Heterogeneous`](@ref) model, or that have a [`MultiModel`](@ref) (`mode = :shared` also takes equal ones); any schedule other than the default | `B` scalar solves sharing the connectome array (threaded over members) |
 | `:fused` | shared connectome, uniform plain model *type*, per-member params | one fused `(N, B)` launch with per-member overrides |
 | `:block` | distinct topology, or [`STDP`](@ref) | block-diagonal stack, one scalar solve |
 
 The realised mode is `bs.mode`; the underlying solution(s) are in `bs.raw` for full access (e.g. the
-block solution exposes `memberB` subpopulations via `bs.raw[:member2]`).
+block solution exposes `memberB` subpopulations via `bs.raw[:member2]`). A monitor of the block network selects a
+member in the same way, and numbers the projections as the member does: `Trace(:Isyn; of = :member2, projection = 1)`
+records the first projection of member 2. One monitor can record several members only if they share that projection.
 
 A member gives the same result in every mode. Its stimuli see its own neuron indices, and it draws its
 random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensemble batch: member 1
@@ -155,6 +166,6 @@ in a [`MultiModel`](@ref), each group keeps its own launch.
 - **Simulation-based inference**: ensemble batch over a `(N, B)` parameter grid, one solve per call.
 - **Noise / initial-condition realisations**: ensemble batch with default `streams` (independent per
   member) and a `(lo, hi)` `v0`.
-- **Heterogeneous topology / STDP / multi-model members**: block-diagonal [`batch`](@ref).
+- **Heterogeneous topology / STDP**: block-diagonal [`batch`](@ref).
 
 See also [building networks](networks.md) and [choosing a backend](backends.md).

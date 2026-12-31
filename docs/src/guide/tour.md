@@ -129,8 +129,9 @@ The whole sweep is one launch: slower excitatory synapses integrate more input, 
 
 The [`Differentiable`](@ref) backend makes a run automatically differentiable: it replaces the hard
 spike with a smooth surrogate and deposits `weight · s` through a surrogate-weighted scatter, so
-gradients flow to the **synaptic weights of a connected network** (and to neuron parameters). Pair it
-with any autodiff tool: `ForwardDiff` for a few parameters, `Enzyme` for many.
+gradients flow to the **synaptic weights of a connected network** (and to neuron parameters other than the
+refractory period, which lasts a whole number of steps). Pair it with any autodiff tool: `ForwardDiff` for a
+few parameters, `Enzyme` for many.
 
 Here we train a recurrent network's synaptic weight, by gradient descent, to *raise* its population rate
 to a target. Building the network inside the loss at the differentiated element type lets a

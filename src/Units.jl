@@ -19,5 +19,9 @@
 @inline to_weight(x) = x        # dimension inferred by the ext (voltage / current / conductance)
 
 # The parameters of a constructor as floats of one type. `promote` first: an integer then takes the type of
-# the floats beside it, so `Float32` parameters stay `Float32`.
-@inline _promote_float(xs...) = map(float, promote(xs...))
+# the floats beside it, so `Float32` parameters stay `Float32`. Integers alone skip it: `UInt64`, the common type
+# of `UInt(200)` and `-70`, holds no -70.
+@inline function _promote_float(xs...)
+    T = promote_type(map(typeof, xs)...)
+    return T <: Union{Integer, Rational} ? map(x -> convert(float(T), x), xs) : map(float, promote(xs...))
+end

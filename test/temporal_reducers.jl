@@ -93,6 +93,16 @@ end
     @test_throws ArgumentError Fano(taus = [1.0], every = 5)
 end
 
+@testset "a reducer of an empty group returns an empty result" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(MultiModel([m, m, m], [3, 0, 2]), 5; input = 30.0, tspan = (0.0, 50.0), subpops = (; none = 4:3))
+    size_of(spec) = size(solve(net, FixedStep(0.1); batch = 2, record = (; r = spec), progress = false).record.r.data)
+    @test size_of(SpikeRate(; of = :none)) == (0, 2)
+    @test size_of(MADev(:V; of = :none, lags = [1, 3])) == (0, 2, 2)
+    @test size_of(Fano(; of = :none, taus = [1.0])) == (0, 2, 1)
+    @test size_of(Welch(:V; of = :none, f_min = 0.5)) == (0, 2, 11)
+end
+
 @testset "MADev keeps the order of its lags" begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 2; input = [0.3, 0.5], tspan = (0.0, 50.0))
@@ -181,4 +191,15 @@ end
     integ = init(prob, FixedStep(0.1); batch = 2, record = (f = Fano(; taus = [1.0]),))
     foreach(_ -> step!(integ), 1:50)
     @test_throws "cannot take step 51: the run was set up for 50 steps" step!(integ)
+end
+
+@testset "Fano takes widths in Float32 as the decimals they stand for" begin
+    m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 1.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
+    for dt in (1 // 100, 1 // 20, 1 // 10, 3 // 10), D in (Float32, Float64)
+        widths = [12 // 10, 3 // 2, 5 // 2, 47 // 10, 10 // 1]
+        prob = DewdropNetwork(m, 4; input = 0.0f0, tspan = (0.0f0, Float32(3001 * dt)), drive = PoissonDrive(; rate = Float32(0.35 / dt), weight = 2.0f0, seed = 1))
+        r = solve(prob, FixedStep(Float32(dt)); batch = 1, record = (s = Spikes(), f = Fano(; taus = D.(widths .* dt)))).record
+        ref = [fano_exact(r.s.data[i, 1, :], w) for i in 1:4, _ in 1:1, w in widths]
+        @test maximum(abs, r.f.data ./ ref .- 1) < 8 * eps(Float32)
+    end
 end

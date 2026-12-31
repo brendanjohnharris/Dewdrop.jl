@@ -117,23 +117,24 @@ end
 end
 
 # Learned weights can exceed the initial ones by orders of magnitude, while the range of the delay ring is fixed at `init`.
-@testset "STDP: the delay ring holds the largest weights ($T, wmin = $lo, wmax = $hi)" for T in (Float32, Float64),
+@testset "STDP: the delay ring holds the largest weights ($T, rule in $R, wmin = $lo, wmax = $hi)" for (T, R) in
+        ((Float32, Float32), (Float64, Float64), (Float64, Float16)),
         (lo, hi) in ((0.0, 5.0), (-5.0, 2.0), (-Inf, Inf), (0.0, Inf), (0.0, 1.0e30))
 
     N, d = 30, 5
     m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
-    rule = STDP(; Aplus = T(0.1), Aminus = T(0.12), τplus = T(20), τminus = T(20), wmin = T(lo), wmax = T(hi))
+    rule = STDP(; Aplus = R(0.1), Aminus = R(0.12), τplus = R(20), τminus = R(20), wmin = R(lo), wmax = R(hi))
     for w₀ in (0.0, 1.0e-4, 1.0e-3, 1.0)
         conn = Dewdrop.fixed_prob(Dewdrop.CPU(), N, N, 1.0; weight = T(w₀), delay = steps(d), seed = UInt64(1), allow_self = false)
         prob = DewdropNetwork(m, N; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
         syn = init(prob, FixedStep(T(0.1))).syns[1]
         for bound in (syn.rule.wmin, syn.rule.wmax)
-            abs(bound) > 5 && @test 2.0^29 * rule.Aminus ≤ abs(bound) < Inf          # what the ring can hold
+            abs(bound) > 5 && @test min(2.0^19 * rule.Aminus, floatmax(R)) ≤ abs(bound) < Inf       # what the ring can hold
             syn.weight .= bound                                                      # on every synapse, and all neurons spike at once
             Dewdrop.plastic_scatter!(syn, trues(N), 0)
-            @test Dewdrop.collect_due!(syn.base.buf, d) ≈ fill((N - 1) * bound, N)
+            @test Dewdrop.collect_due!(syn.base.buf, d) ≈ fill((N - 1) * T(bound), N)
         end
-        (isfinite(hi) && hi < 1.0e30) && @test (syn.rule.wmin, syn.rule.wmax) === (T(lo), T(hi))
+        (isfinite(hi) && hi < 1.0e30) && @test (syn.rule.wmin, syn.rule.wmax) === (R(lo), R(hi))
     end
 end
 
@@ -141,7 +142,7 @@ end
     # one neuron with 2000 synapses, all but one silent, and no plasticity that would make room for more
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(i, 1, i == 2 ? 1.0 : 0.0, 1) for i in 1:2000]; npre = 2000, npost = 2000)
-    for (wmax, kept) in ((1.0, 1.0), (Inf, 2.0^19), (1.0e30, 2.0^19))
+    for (wmax, kept) in ((1.0, 1.0), (Inf, 2.0^9), (1.0e30, 2.0^9))
         plasticity = STDP(; Aplus = 0.0, Aminus = 0.0, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax)
         prob = DewdropNetwork(m, 2000; input = 0.0, tspan = (0.0, 1.0), projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity))
         syn = init(prob, FixedStep(0.1)).syns[1]
@@ -149,6 +150,31 @@ end
         Dewdrop.plastic_scatter!(syn, trues(2000), 0)
         @test syn.weight == conn.weight
         @test Dewdrop.collect_due!(syn.base.buf, 1)[1] == 1.0
+    end
+end
+
+@testset "STDP: a rule may hold whole numbers" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    conn = fixed_prob(Dewdrop.CPU(), 20, 20, 0.5; weight = 3.0, delay = steps(2), seed = UInt64(1))
+    function learnt(plasticity)
+        prob = DewdropNetwork(m, 20; input = range(25.0, 40.0; length = 20), tspan = (0.0, 100.0), projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity))
+        integ = init(prob, FixedStep(0.1))
+        return solve!(integ).spike_count, integ.syns[1].weight
+    end
+    @test learnt(STDP(1, 1, 20, 20, 0, 5)) == learnt(STDP(1.0, 1.0, 20.0, 20.0, 0.0, 5.0))
+end
+
+@testset "STDP: a weak synapse arrives beside many strong ones ($T, wmax = $wmax)" for T in (Float32, Float64), wmax in (Inf, 2.0)
+    # 1025 synapses onto one neuron, all of weight 1 but the first, which alone transmits
+    K = 1025
+    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
+    rule = STDP(; Aplus = T(0.01), Aminus = T(0.01), τplus = T(20), τminus = T(20), wmin = T(-wmax), wmax = T(wmax))
+    for (w, rtol) in ((1.0e-3, 1.0e-6), (1.0e-6, 1.0e-3), (1.0e-8, 0.05))
+        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(j, K + 1, T(j == 1 ? w : 1), 1) for j in 1:K]; npre = K + 1, npost = K + 1)
+        prob = DewdropNetwork(m, K + 1; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
+        syn = init(prob, FixedStep(T(0.1))).syns[1]
+        Dewdrop.plastic_scatter!(syn, (1:(K + 1)) .== 1, 0)
+        @test Dewdrop.collect_due!(syn.base.buf, 1)[K + 1] ≈ w rtol = rtol
     end
 end
 
@@ -241,4 +267,12 @@ end
     @test STD(; U = 0.5f0) isa STD{Float32}
     @test STD(; τD = 100.0f0) === STD(; U = 0.2f0, τD = 100.0f0)    # both defaults take the type of the other
     @test STD() isa STD{Float64}
+end
+
+@testset "STDP: a network without neurons runs" begin
+    rule = STDP(; Aplus = 0.01, Aminus = 0.01, τplus = 20.0, τminus = 20.0)
+    none = SparseCSR(Dewdrop.CPU(), Tuple{Int, Int, Float64, Int}[]; npre = 0, npost = 0)
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    net = DewdropNetwork(m, 0; input = 0.0, tspan = (0.0, 1.0), projection = Projection(DeltaSynapse(), none; plasticity = rule))
+    @test isempty(solve(net, FixedStep(1.0)).spike_count)
 end

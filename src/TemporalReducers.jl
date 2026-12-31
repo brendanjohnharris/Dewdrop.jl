@@ -49,6 +49,7 @@ end
 
 # Feed the s-th (1-based) recorded sample `xt` (an (n_out × B) view of the engine's selected state).
 function update!(m::StreamingMADev, xt::AbstractMatrix, s::Integer)
+    isempty(xt) && return m                          # an empty group; a GPU cannot launch over nothing
     _madev_update_kernel!(get_backend(m.acc))(m.ring, m.acc, xt, m.lags, m.Lring, Int(s); ndrange = size(xt))
     return m
 end
@@ -124,7 +125,7 @@ function StreamingWelch(arch, ::Type{T}, n_out::Integer, B::Integer, fs::Real, f
     sumr = fill!(allocate(arch, Float64, Int(n_out), Int(B)), 0.0)
     sumr2 = fill!(allocate(arch, Float64, Int(n_out), Int(B)), 0.0)
     hann = on_architecture(arch, hann_h)
-    plan = plan_rfft(buf, 1)
+    plan = isempty(buf) ? nothing : plan_rfft(buf, 1)                           # an empty group; CUFFT has no plan for it
     seg = fill!(allocate(arch, T, nfft, Int(n_out), Int(B)), zero(T))
     Yr = fill!(allocate(arch, Complex{T}, nfreq, Int(n_out), Int(B)), zero(Complex{T}))
     return StreamingWelch{
@@ -144,7 +145,7 @@ function update!(m::StreamingWelch, xt::AbstractMatrix, ::Integer = 0)
     @inbounds @views m.buf[m.fill, :, :] .= xt
     if m.fill == m.nfft
         m.seg .= m.buf .* reshape(m.hann, m.nfft, 1, 1)  # Hann-windowed raw segment (into scratch)
-        mul!(m.Yr, m.plan, m.seg)                        # (nfreq, n_out, B) complex, in place
+        isempty(m.seg) || mul!(m.Yr, m.plan, m.seg)      # (nfreq, n_out, B) complex, in place
         m.accP2 .+= abs2.(m.Yr)
         m.accP1 .+= m.Yr
         m.nseg += 1
@@ -234,13 +235,17 @@ Adapt.adapt_structure(to, m::StreamingFano) = StreamingFano(
     adapt(to, m.close_k), m.close_off,
 )
 
+# A time in Float64; `0.1f0` stands for 0.1.
+_decimal(t) = Float64(t)
+_decimal(t::Union{Float16, Float32}) = isfinite(t) ? Float64(rationalize(t)) : Float64(t)
+
 # `nrec` upper-bounds the number of recorded samples (the `update!` step index `s ∈ 1:nrec`). Whether a window
 # closes depends only on `(τ, s)`, not on the neuron or member, so we precompute, per step, exactly which
 # timescales close a window. Each step then folds only its few closing τ's instead of launching a thread per
 # (i,b,τ) that re-derives the identical test and mostly exits. An edge that falls on a step is decided by the
 # last digit, so the windows are laid out in Float64, from `taus` and `dt` as given, whatever the state type `T`.
 function StreamingFano(arch, ::Type{T}, n_out::Integer, B::Integer, taus, dt::Real, nrec::Integer) where {T}
-    step = dt isa Union{Float16, Float32} ? Float64(rationalize(dt)) : Float64(dt)   # `0.1f0` stands for 0.1
+    step = _decimal(dt)
     widths = map(taus) do τ                                  # in steps
         w = Float64(τ) / step
         isapprox(w, round(w); rtol = 2 * eps(Float32)) ? round(w) : w   # `taus` may have been Float32
@@ -288,7 +293,7 @@ function update!(m::StreamingFano, xt::AbstractMatrix, s::Integer)
     if s + 1 <= length(m.close_off)                         # in schedule range (always true under `solve!`)
         off = m.close_off[s]                                # host lookup: this step's closing-τ slice
         nc = m.close_off[s + 1] - off
-        if nc > 0                                           # skip the launch on steps that close no window
+        if nc > 0 && !isempty(xt)                           # skip the launch on steps that close no window
             n_out, B, _ = size(m.sumc)
             _fano_fold_kernel!(get_backend(m.cum))(
                 m.cum, m.cum_last, m.sumc, m.sumc2, m.close_k, off; ndrange = (n_out, B, nc)
@@ -306,8 +311,9 @@ function result(m::StreamingFano, nseen::Integer)
     close_k = Array(m.close_k)
     foreach(k -> nbs[k] += 1, @view close_k[1:m.close_off[min(nseen + 1, end)]])
     if nseen + 2 ≤ length(m.close_off)                        # windows that end with the run: no later step folds them
-        cum = Array(m.cum); cum_last = Array(m.cum_last)
-        for k in @view close_k[(m.close_off[nseen + 1] + 1):m.close_off[nseen + 2]]
+        closing = @view close_k[(m.close_off[nseen + 1] + 1):m.close_off[nseen + 2]]
+        cum, cum_last = isempty(closing) ? (nothing, nothing) : on_architecture.(Ref(CPU()), (m.cum, m.cum_last))    # no copy on the CPU
+        for k in closing
             c = cum .- @view cum_last[:, :, k]
             sumc[:, :, k] .+= c; sumc2[:, :, k] .+= c .* c; nbs[k] += 1
         end
@@ -390,7 +396,7 @@ On-device analogue of `TimeseriesTools.fano_factor(spikes, taus)` (fixed grid al
 Result is `(n_out, B, ntau)`. `every > 1` is refused: a stride drops spikes.
 
 Window `j = 0, 1, …` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
-that is a multiple of `dt` gives windows of `τ/dt` steps. A window counts once a later step is recorded.
+that is a multiple of `dt` gives windows of `τ/dt` steps. The last one counts if it is complete.
 """
 struct Fano
     of::Any
@@ -400,7 +406,7 @@ struct Fano
 end
 function Fano(; of = :all, taus, transient::Integer = 0, every::Integer = 1)
     _check_reduction(Int(every), 1, true, "Fano", _NO_STRIDE)
-    return Fano(of, collect(Float64, taus), Int(transient), Int(every))
+    return Fano(of, Float64[_decimal(τ) for τ in taus], Int(transient), Int(every))
 end
 
 export MADev, Welch, SpikeRate, Fano
