@@ -11,8 +11,8 @@
     # connectivity STRUCTURE. The correctness check is a SCALAR REFERENCE: with the per-column drive
     # stream forced to 0 (the scalar default), batched column b must equal a scalar solve configured
     # with that column's input/v0: BIT-IDENTICALLY (delta synapses + counter RNG are exact). With
-    # distinct streams the columns are independent realizations. No GPU is needed: KA kernels run on
-    # the CPU backend, and JLArrays' allowscalar(false) proves the batched path never scalar-indexes.
+    # distinct streams the columns are independent realizations. The CPU runs the loop directly.
+    # JLArrays with allowscalar(false) exercises the device kernel without a GPU.
     # (Real-CUDA correctness + the ensemble speedup are in test/cuda.jl, behind a functional GPU.)
 
     const ARCH = Dewdrop.CPU()
@@ -277,5 +277,23 @@ end
         @test r.count.spike_reducer === :sum
         @test r.fraction.spike_reducer === :mean
         @test isnothing(r.voltage.spike_reducer)
+    end
+end
+
+@testitem "a CPU batch below the threading threshold allocates nothing per step" tags = [:fast] begin
+    m = LIF(10.0f0, -70.0f0, -50.0f0, -60.0f0, 1.0f0, 2.0f0)
+    conn = fixed_prob(CPU(), 64, 64, 0.1; weight = 0.5f0, delay = steps(3), seed = 1)
+    net = DewdropNetwork(m, 64; input = 30.0f0, tspan = (0, 10), projection = Projection(CurrentSynapse(5.0f0), conn))
+    function step_bytes(g)
+        step!(g)
+        return @allocated step!(g)
+    end
+    for B in (1, 2, 8)
+        @test step_bytes(init(net, FixedStep(0.1); batch = B)) == 0
+        swept = init(
+            net, FixedStep(0.1); batch = B, model_overrides = (; Vθ = -50.0f0 .+ (1:B) ./ 8.0f0),
+            syn_overrides = ((; τ = Float32.(1:B)),), record = (; i = Trace(:itot))
+        )
+        @test step_bytes(swept) == 0
     end
 end

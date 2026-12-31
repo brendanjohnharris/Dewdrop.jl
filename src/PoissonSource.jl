@@ -81,8 +81,6 @@ function _make_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, dt) where 
     return PoissonSourceState(inner, ext, conn, inner.buf, spiked, _poisson_p(syn.rate, dt, T), syn.seed)
 end
 
-# Batched (N,B) drive state (see `BatchedPoissonSourceState` in src/Batch.jl): build the batched inner synapse
-# (its (N,B,L) ring receives the deposits), the (n_ext, B) firing mask, and the (n_ext,) source-row index.
 # Keying the draw on the source alone makes it shared across the B columns: the same drive realization per
 # member, the right default for a parameter sweep at a fixed connectome.
 function _make_batched_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, B, dt, over) where {T}
@@ -90,16 +88,15 @@ function _make_batched_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, B,
     inner = _make_batched_synstate(arch, syn.synapse, ext, T, N, B, dt, over)   # recurse the sweep into the inner synapse
     next = npre(ext)
     spiked = fill!(allocate(arch, Bool, next, Int(B)), false)
-    srcidx = on_architecture(arch, collect(1:next))   # (n_ext,), broadcast across the B columns
-    return BatchedPoissonSourceState(inner, ext, conn, inner.buf, spiked, srcidx, _poisson_p(syn.rate, dt, T), syn.seed)
+    return BatchedPoissonSourceState(inner, ext, conn, inner.buf, spiked, _poisson_p(syn.rate, dt, T), syn.seed)
 end
 
 # Once-per-step: which virtual sources fire (counter RNG keyed by (seed, step, source)), then scatter their
 # events through `extconn` into the wrapped synapse's buffer: the same `scatter!` that delivers network
 # spikes (so the CPU/device paths and per-edge delays are shared, not re-implemented).
-@inline function _synprestep!(s::PoissonSourceState, integ)
+@inline function _synprestep!(s::Union{PoissonSourceState, BatchedPoissonSourceState}, integ)
     n = integ.n
-    idx = eachindex(s.spiked)
+    idx = axes(s.spiked, 1)
     @. s.spiked = draw_uniform(Float64, s.seed, n, idx) < s.p_spike
     # `sync = false`: this scatter and the next read of `s.buf` run on the same device stream, so ordering
     # already guarantees visibility. Synchronising here instead would drain the pipeline every step (twice
@@ -108,8 +105,6 @@ end
     return nothing
 end
 
-@inline _decay!(s::PoissonSourceState) = _decay!(s.inner)
-@inline _syn_one(s::PoissonSourceState, i, n, v0, vj, gtot, itot) = _syn_one(s.inner, i, n, v0, vj, gtot, itot)
 
 # * SpikeSourceArray: the deterministic sibling of `PoissonSource`. Instead of drawing Poisson spikes each
 # step, it replays a precomputed pattern `spikes` (n_ext × nsteps, source × step) through the identical
@@ -187,18 +182,13 @@ end
 # and scatter it through `extconn` into the wrapped synapse's buffer (the same scatter path as real spikes;
 # copying into the scratch, rather than passing a device view to `scatter!`, keeps the device path allocation-
 # and scalar-index-free; `sync = false` pipelines it on the device stream, like the Poisson source).
-@inline function _synprestep!(s::SpikeSourceArrayState, integ)
+@inline function _synprestep!(s::Union{SpikeSourceArrayState, BatchedSpikeSourceArrayState}, integ)
     n = integ.n
     s.spiked .= view(s.spikes, :, n + 1)
     _scatter_nosync!(s.buf, s.extconn, s.spiked, integ)
     return nothing
 end
-@inline _decay!(s::SpikeSourceArrayState) = _decay!(s.inner)
-@inline _syn_one(s::SpikeSourceArrayState, i, n, v0, vj, gtot, itot) = _syn_one(s.inner, i, n, v0, vj, gtot, itot)
 
-@inline _transmission(s::Union{PoissonSourceState, SpikeSourceArrayState}) = s.inner
-
-# monitors: `Trace(:Isyn; projection = j)` of a drive reads the wrapped synapse (as for the plastic wrappers)
-@inline _syn_acc(
+@inline _transmission(
     s::Union{PoissonSourceState, SpikeSourceArrayState, BatchedPoissonSourceState, BatchedSpikeSourceArrayState}
-) = _syn_acc(s.inner)
+) = s.inner

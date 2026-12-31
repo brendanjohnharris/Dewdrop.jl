@@ -71,7 +71,7 @@ the per-neuron compute dominates the sparse scatter.
   coefficients of a synapse and values of a stimulus are rounded before they enter the step.
 - In a `Float16` network, a stimulus can return a wider number. `Serial` stores the voltage and conductance
   in `Float16` between phases. A value that `Fused` keeps at higher precision can round or overflow there.
-- `Differentiable()` uses the same order. With ForwardDiff dual numbers,
+- `Differentiable()` runs the cell step of `Fused` on one thread. With ForwardDiff dual numbers,
   the delay ring sums weights directly to retain their derivatives. The ordinary ring sums integer counts.
   In 200 ms runs of 60 recurrent LIF neurons with current synapses, 1 ms delays, a 0.1 ms step and either
   0 or 2 ms of refractory time, every spike matched. The largest absolute voltage difference over all neurons

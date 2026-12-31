@@ -11,6 +11,15 @@ function threshold_voltage end
 @inline threshold_voltage(m::AdaptLIF) = m.Vθ
 @inline threshold_voltage(m::AdEx) = m.Vpeak
 
+struct SurrogateSpikes{T}
+    β::T
+end
+struct FractionalSpikes{T}
+    β::T
+end
+@inline _spike_rule(b::Differentiable{T, false}) where {T} = SurrogateSpikes(b.β)
+@inline _spike_rule(b::Differentiable{T, true}) where {T} = FractionalSpikes(b.β)
+
 # Take the value of x and the derivatives of y. Plain numbers need only the first argument.
 @inline _with_gradient(x::AbstractFloat, y::AbstractFloat) = x
 @inline _with_gradient(::Nothing, ::Nothing) = nothing            # a model without adaptation
@@ -40,22 +49,22 @@ end
 end
 
 # Fractional spikes for finite differences: value and derivative agree.
-@inline function _soft_reset(m, v, w, r, dt, β)
-    s = oftype(v, r ≤ zero(r)) * _logistic(β * (v - threshold_voltage(m)))
+@inline function _reset(rule::FractionalSpikes, m, v, w, r, dt)
+    r = _soft_tick(r, dt)
+    s = oftype(v, r ≤ zero(r)) * _logistic(rule.β * (v - threshold_voltage(m)))
     v1 = v - s * (v - reset_value(m))
     return v1, _diff_spike_aux(m, w, s), r + s * (_refrac_arm(refractory(m), dt) - r), s
 end
 
 # Use the model's exact reset and jump, including when v - (v - Vr) would round away Vr.
-@inline function _hard_reset(m, v, w, r, dt, β)
-    free = r ≤ zero(r)
-    fired = free & threshold(m, _threshold_input(m, v))
-    y = _logistic(β * (v - threshold_voltage(m)))
+@inline function _reset(rule::SurrogateSpikes, m, v, w, r, dt)
+    v = oftype(r, v)    # a custom membrane step may return an integer
+    v1, w1, r1, fired, free = _hard_reset(m, v, w, _primal(r), dt, _threshold_input(m, v), _primal(refractory(m)))
+    y = _logistic(rule.β * (v - threshold_voltage(m)))
     s = free ? _with_gradient(oftype(v, fired), oftype(v, y)) : zero(v)
     vr = oftype(v, reset_value(m))
-    v1 = _with_gradient(ifelse(fired, vr, v), v - s * (v - vr))
-    w1 = _with_gradient(_spike_aux(m, w, fired), _diff_spike_aux(m, w, s))
-    r1 = fired ? _refrac_arm(_primal(refractory(m)), dt) : _primal(r)
+    v1 = _with_gradient(oftype(v, v1), v - s * (v - vr))
+    w1 = _with_gradient(w1, _diff_spike_aux(m, w, s))
     return v1, w1, r1, s
 end
 @inline _threshold_input(m, v) = v
@@ -77,9 +86,8 @@ end
     _surrogate_scatter!(syn.buf, syn.conn, integ.spiked, integ.n)
 
 # The numerical cutoff must not cancel the derivative of V - Vpeak on a firing step.
-@inline _training_V(m, args...) = _step_V(m, args...)
-@inline function _training_V(m::AdEx, args...)
-    v = _adex_voltage(m, args...)
+@inline function _step_V(::SurrogateSpikes, m::AdEx, V, w, gtot, itot, dt)
+    v = _adex_voltage(m, V, w, gtot, itot, dt)
     return _with_gradient(_adex_cutoff(m, v), v)
 end
 
@@ -88,22 +96,8 @@ _check_record(::Differentiable{T, true}, ::PerUnitMonitor{SpikeSrc}) where {T} =
     ArgumentError("`Spikes()` records whole spikes, and `smooth = true` gives fractions. Record `Aggregate(Spikes(), sum)`, or read `spike_count`.")
 )
 
-# The phases of Serial, with a spike that carries a derivative.
-function _step_backend!(backend::Differentiable{T, Smooth}, ::_KA.CPU, integ::DewdropIntegrator) where {T, Smooth}
-    run_phase!(Val(:deliver), integ)
-    Smooth ? _integrate!(integ, _step_V, _soft_tick) : _integrate!(integ, _training_V, _refrac_tick)
-    reset = Smooth ? _soft_reset : _hard_reset
-    st = integ.state.state
-    aux = _aux_col(st, integ.model)
-    @inbounds for i in eachindex(st.V)
-        v, w, r, s = reset(integ.model, st.V[i], _aux_read(aux, i), st.refrac[i], integ.dt, backend.β)
-        st.V[i] = v
-        st.refrac[i] = r
-        _aux_write!(aux, w, i)
-        integ.spiked[i] = s
-        integ.spike_count[i] += s
-    end
+@inline _threaded(integ, ::Union{SurrogateSpikes, FractionalSpikes}) = false
+@inline _propagate_step!(::Union{SurrogateSpikes, FractionalSpikes}, integ) =
     _foreach_tuple!(_surrogate_propagate!, integ.syns, integ)
-    _record_all!(integ.monitors, integ)
-    return nothing
-end
+@inline _step_backend!(backend::Differentiable, ::_KA.CPU, integ::DewdropIntegrator) =
+    _fused_step!(integ, _spike_rule(backend))

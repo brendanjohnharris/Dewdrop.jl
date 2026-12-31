@@ -189,6 +189,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- A batch on the CPU (`batch = B`) is faster, and its members share the threads: a step of 8 `LIF` networks takes
+  1.5 instead of 12.0 ns per neuron on one thread. An `@neuron` model with a current synapse takes 1.4 instead of
+  7.8 ns on `Fused` (#43).
 - `Differentiable()` now fires, resets, adapts and counts refractory steps as `Serial()` does. The logistic
   curve supplies the spike derivative alone. A refractory period no longer nearly silences the network.
   Use `smooth = true` for the previous fractional spikes and finite difference checks (#47, #17).

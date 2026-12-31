@@ -9,10 +9,10 @@ Base.Broadcast.broadcastable(s::AbstractStimulus) = Ref(s)
 # The application point, a type trait (isbits + JET-stable; never a runtime field).
 stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must define stim_point (one of :current/:conductance/:kick/:noise)")
 
-# Per-(neuron, step) context, isbits, rebuilt inside every kernel. The only scalar-vs-batched delta is
-# `b`/`stream` (scalar: b=1, stream=0, matching the 4-arg RNG; batched: b, streams[b]). `m` is the
-# neuron's own model (`:noise` needs `_tau`); `v` the membrane; `t = t0 + n * dt` the current time.
-@inline stim_ctx(m, v, i, b, n, t, dt, stream) = (; m, v, i, b, n, t, dt, stream)
+# What a stimulus sees of a cell: the model with the parameters of the neuron, the voltage, the neuron `i` and member `b`
+# (1 in a single run), the step and its time, and the stream of random numbers (0 in a single run). `index`, `(i,)` or
+# `(i, b)`, addresses the state of the cell. A stimulus of a stacked batch gets the `i` and `b` of its own network.
+@inline stim_ctx(m, v, index::Tuple, b, n, t, dt, stream) = (; m, v, i = first(index), b, n, t, dt, stream, index)
 
 # The current step's simulation time, from the step count (so no accumulated-float drift under Float32).
 # Generic over the integrator (scalar and batched both carry n/dt/t0). No `muladd`: the product must be rounded
@@ -102,7 +102,7 @@ Adapt.@adapt_structure _StimStep
 Base.broadcastable(step::_StimStep) = (step,)   # a `Ref` of an argument allocates in Julia 1.12
 @inline _StimStep(integ, stimuli = integ.stimuli) = _StimStep(stimuli, integ.model, integ.n, _step_time(integ), integ.dt)
 @inline function _stim_at(f::F, step::_StimStep, v, i) where {F}
-    x = stim_ctx(_resolve(step.model, i), v, i, 1, step.n, step.t, step.dt, 0)
+    x = stim_ctx(_resolve(step.model, i), v, (i,), 1, step.n, step.t, step.dt, 0)
     return f(step.stimuli, x)
 end
 @inline _has_stim(step, point) = any(s -> stim_point(typeof(s)) === point, step.stimuli)

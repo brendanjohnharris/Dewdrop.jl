@@ -119,6 +119,9 @@ One exact linear-propagator update toward the fixed point `V∞`:
 """
 @inline subthreshold_step(V, V∞, decay) = V∞ + (V - V∞) * decay
 
+# Inlined, an exponential no longer stops the loop over neurons from vectorizing, with the same bits.
+@inline _inline_exp(x) = @inline exp(x)
+
 # COBA-capable exact subthreshold step (shared by LIF and the adaptation models): conductances
 # set an effective leak (`denom`) and reversal drive, while `itot` carries every current term
 # (external input, synaptic current, and (for the adaptation models) the adaptation current

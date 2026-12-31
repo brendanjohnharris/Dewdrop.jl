@@ -78,17 +78,12 @@ _make_batched_synstate(arch, s::SynapticInput, conn, ::Type{T}, N, B, dt, over) 
     _input_state(s, conn, _make_batched_synstate(arch, s.synapse, conn, T, N, B, dt, over; ringrows = 0))
 _step_limit(s::SynapticInputState, nsteps) = _step_limit(s.stimulus, nsteps)
 _check_rates(s::SynapticInputState, columns, dt) = _check_rates(s.stimulus, columns, dt)
-@inline _syn_acc(s::SynapticInputState) = _syn_acc(s.inner)
 
 # Only targets take part. Even adding zero to a non-target can change the sign of its voltage or current.
 @inline _arriving(stimulus, x) = oftype(x.v, stim_kick(stimulus, x))
 @inline function _syn_one(s::SynapticInputState, x, vj, gtot, itot)
     x.i in s.targets || return (vj, gtot, itot)
-    return _syn_apply(_syn_couple(typeof(s.inner.model)), s.inner, x.i, _arriving(s.stimulus, x), x.v, vj, gtot, itot)
-end
-@inline function _bsyn_one(s::SynapticInputState, x, vj, gtot, itot)
-    x.i in s.targets || return (vj, gtot, itot)
-    return _bsyn_apply(_syn_couple(typeof(s.inner.model)), s.inner, x.i, x.b, _arriving(s.stimulus, x), x.v, vj, gtot, itot)
+    return _syn_one(s.inner, x, vj, gtot, itot, _arriving(s.stimulus, x))
 end
 
 @inline _transmission(s::SynapticInputState) = s.inner
@@ -115,4 +110,3 @@ end
     acc = _target_views(values(_syn_acc(s)), r)
     return _accumulate!(s.inner, view(gtot, r), view(itot, r), view(V, r), acc)
 end
-@inline _decay!(s::SynapticInputState) = _decay!(s.inner)

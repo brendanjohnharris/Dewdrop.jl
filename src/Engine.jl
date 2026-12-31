@@ -47,6 +47,7 @@ end
 # physics lives entirely in the descriptor methods (src/Synapses.jl: `_syn_accumulators`, `_syn_coeffs`,
 # `_syn_membrane`, `_syn_decay`, `_syn_couple`), from which the serial / fused / batched paths are generated.
 abstract type AbstractSynapseState end
+@inline _transmission(s::AbstractSynapseState) = s                 # a wrapper (a source, a plastic projection) gives the synapse inside
 
 # The per-target accumulators (`acc`, a NamedTuple of (N,) arrays keyed by `_syn_accumulators`), the delay
 # ring, the connectivity, the synapse model (dispatches the descriptor hooks; frozen ≠ exact dual by model
@@ -452,7 +453,6 @@ end
 # (broadcast through `_syn_Δgtot` / `_syn_Δitot`), so serial ≡ fused by construction.
 
 # Both phases deliver to a tuple of arrays. Only the destination differs for a voltage jump.
-@inline _transmission(s::SynState) = s
 @inline _is_jump(s) = _syn_couple(typeof(_transmission(s).model)) === Val(:jump)
 _shared_arrivals(s) = false
 
@@ -493,7 +493,10 @@ end
 
 # decay: diagonal (each channel × its own coefficient). Extract the coefficients via `_syn_decay` on a unit
 # tuple (`true` is a strong one → the stored coefficient, bit-identical), then `@.` multiply each accumulator.
-@inline _decay!(s::SynState) = _syn_decay!(values(s.acc), s.model, s.coeffs)
+@inline function _decay!(s)
+    syn = _transmission(s)
+    return _syn_decay!(values(syn.acc), syn.model, syn.coeffs)
+end
 @inline _syn_decay!(::Tuple{}, m, c) = nothing
 @inline function _syn_decay!(a::Tuple, m, c)
     d = _syn_decay(m, map(_ -> true, a), c)
@@ -528,7 +531,7 @@ end
 # Per-neuron subthreshold membrane update, dispatched on the model: advance V over `dt` given
 # the accumulated conductance `gtot` and current `itot`. The engine calls this rather than
 # inlining any particular model's fields, so a model defined by hand or by `@neuron` plugs in
-# by providing its own method. LIF inlines the exponential as in the fused loop.
+# by providing its own method.
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt, _inline_exp)
 
 # Synapses and kicks read the voltage at the start of the step.
@@ -542,8 +545,7 @@ end
     return nothing
 end
 
-@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _step_V, _refrac_tick)
-@inline function _integrate!(integ, step_V, tick)
+@inline function run_phase!(::Val{:integrate}, integ::DewdropIntegrator)
     st = integ.state.state
     V, refrac = st.V, st.refrac
     m = integ.model
@@ -555,9 +557,9 @@ end
     z = zero(eltype(refrac))
     # subthreshold membrane step, dispatched on the model's state shape: V-only models (LIF, every
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
-    _integrate_membrane!(Val(_has_w(typeof(m))), step_V, m, st, gtot, itot, dt, refrac, Vr, z)
+    _integrate_membrane!(Val(_has_w(typeof(m))), m, st, gtot, itot, dt, refrac, Vr, z)
     _apply_noises!(step, V, refrac, z)
-    @. refrac = tick(refrac, dt)
+    @. refrac = _refrac_tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
 end

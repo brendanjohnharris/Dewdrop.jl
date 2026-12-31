@@ -11,7 +11,8 @@
 Wrap a scalar neuron `base` model, overriding the named parameter `field`s with per-neuron arrays
 (each length `N`, the population size). Fields not overridden keep the scalar value. Use for E/I
 populations with different parameters, or any per-neuron heterogeneity. Fill arrays reproducibly with
-[`per_neuron`](@ref) + the counter RNG. Requires the canonical schedule (runs via the fused megakernel).
+[`per_neuron`](@ref) + the counter RNG. The fused cell step resolves the parameters at each neuron.
+Use the canonical schedule.
 If the constructor changes the stored fields or requires other arguments, define [`rebuild`](@ref).
 
 As one group of a [`MultiModel`](@ref) the arrays still span the whole population (length `N`, indexed
@@ -42,7 +43,7 @@ Base.Broadcast.broadcastable(h::Heterogeneous) = Ref(h)
 
 statevars(::Type{<:Heterogeneous{M}}) where {M} = statevars(M)
 float_type(h::Heterogeneous) = float_type(h.base)
-@inline _is_hetero(::Heterogeneous) = true                    # → init routes it through the fused kernel
+@inline _is_hetero(::Heterogeneous) = true                    # init selects the fused step
 @inline _resting(h::Heterogeneous) = _resting(h.base)         # default initial V uses the base's EL
 
 @inline _resolve(h::Heterogeneous, i) = _resolved(h.make, h.base, h.params, i, i)

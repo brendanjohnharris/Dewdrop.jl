@@ -365,7 +365,7 @@ end
     end
 
     @testset "a wrapped (Heterogeneous) model routes away from :fused" begin
-        # `:fused` diffs `fieldnames(typeof(model))`, but `_resolve_member` matches those keys against the
+        # `:fused` diffs `fieldnames(typeof(model))`, but `_resolve` matches those keys against the
         # LEAF model's fields: for a wrapper they match nothing, so every member would silently run
         # member 1's parameters. Such a sweep must route to :multirun and stay correct there.
         h(vθ) = Heterogeneous(_lif(); Vθ = fill(vθ, 6))

@@ -78,7 +78,7 @@ end
     end
 end
 
-@testitem "native CPU step = :fused ≡ broadcast" setup = [Fused] begin
+@testitem "the CPU step selected by :fused matches Serial" setup = [Fused] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     ce = fixed_prob(Dewdrop.CPU(), 160, 160, 0.1; weight = 0.5, delay = steps(5), seed = UInt64(1), sources = 1:120, allow_self = false)
     ci = fixed_prob(Dewdrop.CPU(), 160, 160, 0.1; weight = -1.0, delay = steps(5), seed = UInt64(2), sources = 121:160, allow_self = false)
@@ -87,15 +87,15 @@ end
         projections = (Projection(DeltaSynapse(), ce), Projection(DeltaSynapse(), ci)),
         drive = PoissonDrive(rate = 20.0, weight = 0.5, seed = UInt64(3))
     )
-    bcast = solve(prob, FixedStep(0.1); backend = Serial(), advise = false, record = (spikes = Spikes(), V = Trace(:V)))
+    serial = solve(prob, FixedStep(0.1); backend = Serial(), advise = false, record = (spikes = Spikes(), V = Trace(:V)))
     fused = solve(prob, FixedStep(0.1); step = :fused, advise = false, record = (spikes = Spikes(), V = Trace(:V)))
-    @test sum(bcast.spike_count) > 0
-    @test fused.spike_count == bcast.spike_count            # bit-identical (exact weights + same libm)
-    @test fused.state.state.V == bcast.state.state.V
-    @test fused.record.spikes.data == bcast.record.spikes.data
-    @test fused.record.V.data == bcast.record.V.data
+    @test sum(serial.spike_count) > 0
+    @test fused.spike_count == serial.spike_count
+    @test fused.state.state.V == serial.state.state.V
+    @test fused.record.spikes.data == serial.record.spikes.data
+    @test fused.record.V.data == serial.record.V.data
 
-    # a multi-state model (AdEx) also fuses on the native CPU
+    # Compare the AdEx loop with the phases of Serial.
     ad = AdEx(;
         C = 200.0, gL = 10.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -58.0, Vpeak = -40.0,
         a = 0.0, b = 40.0, τw = 100.0, tref = 0.0

@@ -161,7 +161,7 @@ end
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     # the generic advance for a V-only model is exactly membrane_step (no w plumbing)
     v = -65.0
-    @test Dewdrop._advance_unit(m, v, nothing, 0.0, 0.1, 0.1) ===
+    @test Dewdrop._advance_unit(Dewdrop.ThresholdSpikes(), m, v, nothing, 0.0, 0.1, 0.1) ===
         (Dewdrop.membrane_step(m, v, 0.0, 0.1, 0.1), nothing)
     @test Dewdrop._has_w(typeof(m)) == false
     @test Dewdrop._has_w(
