@@ -258,6 +258,8 @@ struct BatchedModel{M <: AbstractNeuronModel, NT <: NamedTuple, F} <: AbstractNe
 end
 _scalar(m) = m
 _scalar(h::Heterogeneous) = h.base
+# The values of members with models of their own: no constructor or method of `rebuild` has to accept them.
+@inline _complete(m, fields) = _stored(m, fields)
 BatchedModel(base, params) = BatchedModel(base, params, _custom(_scalar(base)) ? rebuild : _stored)
 Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
 statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
@@ -279,6 +281,7 @@ function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
         (a isa AbstractMatrix ? size(a) == (N, B) : length(a) == B) ||
             throw(DimensionMismatch("model_overrides: `$k` must hold one value per member (B = $B) or an N × B = $N × $B matrix, got $(summary(a))"))
     end
+    bm.make === _complete && return nothing
     per_neuron = bm.base isa Heterogeneous ? bm.base.params : (;)
     return _check_updates(base, bm.params, N, B, per_neuron)
 end

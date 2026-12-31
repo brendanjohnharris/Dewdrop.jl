@@ -48,6 +48,7 @@ All notable changes to Dewdrop.jl are documented here.
   inconsistent fields now raises an `ArgumentError` before the run (#38).
 - Rebuilding a network for a batch keeps the model on its device. An input sweep could upload it
   again and change an array of the original network (#12).
+- `batch(…)` fuses members that differ in the parameters of a model whose constructor changes its arguments.
 - Members of a batch with inputs of different number types keep their values. Beside a `Float32`, an integer above
   2^24 was rounded, also in a `Float64` network (#15).
 

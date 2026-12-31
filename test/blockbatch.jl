@@ -1056,12 +1056,11 @@ end
         nets = [net(low), net(80)]                                 # only zero survives a second division by 100
         own = [solve(n, alg; progress = false).spike_count for n in nets]
         @test own == [[1], [0]]
-        for mode in (:auto, :multirun, :block)
+        for mode in (:auto, :multirun, :fused, :block)
             bs = solve(batch(nets), alg; mode, progress = false)
             @test bs.spike_counts == own
-            mode === :auto && @test bs.mode === :multirun
+            mode === :auto && @test bs.mode === :fused          # stores the fields that the members have
         end
-        @test_throws "mode = :multirun" solve(batch(nets), alg; mode = :fused, progress = false)
         nb = network(; tspan = (0.0, 1.0))
         foreach(percent -> population!(nb, Symbol(:p, percent), M(0.6, percent), 1), (low, 80))
         @test solve(build(nb), alg; progress = false).spike_count == [1, 0]
@@ -1080,14 +1079,13 @@ end
     table(target) = net(_InPlace(target, [80.0]))
     alone(net) = solve(net, alg; progress = false).spike_count
     for (nets, modes) in (
-                [table(0.6), table(0.6)] => (:auto, _MODES...), [table(0.6), table(0.9)] => (:auto, :multirun, :block),
+                [table(0.6), table(0.6)] => (:auto, _MODES...), [table(0.6), table(0.9)] => (:auto, :multirun, :fused, :block),
                 [table(0.6), net(_Percent(0.6, 80))] => (:auto, :multirun, :block),
             ), mode in modes
         own = alone.(nets)
         @test solve(batch(nets), alg; mode, progress = false).spike_counts == own == alone.(nets)
         @test nets[1].model.levels == [0.8]
     end
-    @test_throws "mode = :multirun" solve(batch([table(0.6), table(0.9)]), alg; mode = :fused, progress = false)
     for mode in (:auto, _MODES...), targets in ((0.6, 0.6), (0.6, 0.9))
         mode === :shared && !allequal(targets) && continue
         models = [_InPlaceAdapted(target, [80.0]) for target in targets]

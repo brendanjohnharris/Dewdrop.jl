@@ -421,7 +421,7 @@ function _choose_mode(nets)
     all(n -> n.subpops == nets[1].subpops && !(n.model isa MultiModel), nets) || return :multirun
     all(n -> n.model === nets[1].model, nets) && return :shared   # same model too → fused Mode-0 ensemble
     # shared connectome, per-member model: prefer fused Mode A (one launch, O(edges)) if the model type is
-    # uniform and can be rebuilt with the members' values; else the shared-connectome multi-run.
+    # uniform and its values can be stored per member; else the shared-connectome multi-run.
     M = typeof(nets[1].model)
     fuses = !(nets[1].model isa Heterogeneous) && all(n -> typeof(n.model) === M, nets) &&
         isnothing(_fusion_error(nets, _swept_fields(nets)))
@@ -433,7 +433,7 @@ function _fusion_error(nets, fields)
     nets[1].model isa MultiModel && return ArgumentError(":fused cannot sweep a MultiModel. Use mode = :multirun.")
     nets[1].arch isa CPU || all(f -> all(n -> isbits(getfield(n.model, f)), nets), fields) ||
         return ArgumentError(":fused needs isbits values in the per-member arrays on a device. Use mode = :multirun.")
-    return all(n -> _can_update(n.model), nets) ? nothing : _update_error(nets[1].model)
+    return nothing
 end
 
 # The fields in which the models of the members differ, all of one type.
@@ -536,9 +536,8 @@ function _fused_network(nets)
     err = _fusion_error(nets, fields)
     isnothing(err) || throw(err)
     isempty(fields) && return base
-    # The members already hold complete fields. A second call to a custom method could round them again.
     params = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
-    return _respec(base; model = BatchedModel(base.model, params, _stored))
+    return _respec(base; model = BatchedModel(base.model, params, _complete))
 end
 
 # Mode B, block-diagonal: stack the B members into one network, one scalar solve.
