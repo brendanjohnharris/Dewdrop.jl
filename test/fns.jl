@@ -9,13 +9,9 @@
     # `w`), so it folds onto the same exact COBA propagator: `gK` adds to the total conductance and a
     # reversal drive `gK·VK`. E neurons adapt (`ΔgK > 0`); I neurons have `ΔgK = 0` (a plain
     # conductance-LIF). Reuses the multi-state seam (the generic aux column `:w` holds `gK`).
-
-    # exact engine recursion for one FNS neuron, no synapses/drive (matches the broadcast phases:
-    # w-first split, refractory V-clamp, threshold after refrac decrement, reset + gK increment).
-    _coba(V, EL, R, τ, gtot, itot, dt) = (denom = 1 + R * gtot; V∞ = (EL + R * itot) / denom; V∞ + (V - V∞) * exp(-dt * denom / τ))
 end
 
-@testitem "FNS: hooks + metadata" tags = [:fast] setup = [Fns] begin
+@testitem "FNS: hooks + metadata" tags = [:fast] setup = [Fns, Voltage] begin
     m = FNSNeuron(;
         C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
         tref = 4.0, τK = 80.0, ΔgK = 0.01
@@ -47,7 +43,7 @@ end
     @test only(sol.state.state.w) ≈ 0.0 atol = 1.0e-9       # gK relaxes to 0
 end
 
-@testitem "FNS: exact (V, gK) recursion vs the engine (machine precision, spiking)" tags = [:fast] setup = [Fns] begin
+@testitem "FNS: exact (V, gK) recursion vs the engine (machine precision, spiking)" tags = [:fast] setup = [Fns, Voltage] begin
     let
         m = FNSNeuron(;
             C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,

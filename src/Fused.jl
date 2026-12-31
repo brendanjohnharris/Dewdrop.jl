@@ -16,10 +16,14 @@ end
 # out of the CPU loop even with an inlined exponential.
 @inline function _ring_take!(buf, x)
     slot = buf.slots isa Array ? signed(unsigned(x.n) % unsigned(buf.L)) + 1 : _slotof(x.n, buf.L)
-    @inbounds due = _fp_value(buf.slots[x.index..., slot], buf.scale)
-    @inbounds buf.slots[x.index..., slot] = zero(eltype(buf.slots))
-    return due
+    @inbounds due = buf.slots[x.index..., slot]
+    @inbounds buf.slots[x.index..., slot] = _emptied(due)
+    return _fp_value(due, buf.scale)
 end
+# Julia copies a constant zero from memory, which LLVM cannot tell from the table of a `Float64` exponential. The loop
+# over neurons would not be vectorized.
+@inline _emptied(due::Integer) = due - due
+@inline _emptied(due) = zero(typeof(due))
 
 @inline function _syn_one(s, x, vj, gtot, itot, due = _ring_take!(_transmission(s).buf, x))
     syn = _transmission(s)
@@ -206,8 +210,7 @@ function _fused_step!(integ, rule = ThresholdSpikes())
     return nothing
 end
 
-# `backend = Turbo`: the deliver / accumulate / decay / scatter / monitor work stays scalar (it is not
-# vectorisable: ring buffers, the projection tuple, the sparse scatter), and only the dense
+# `backend = Turbo`: the deliver / accumulate / decay / scatter / monitor work runs in phases, and only the dense
 # membrane + threshold + reset + count phase is replaced by a SIMD `@turbo` kernel chosen per model
 # (`turbo_kernel`, registered by the LoopVectorization extension). So this orchestration lives in the
 # core; the vectorised kernels live in the extension. `_check_backend` (init) guarantees a supported

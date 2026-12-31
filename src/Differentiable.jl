@@ -32,10 +32,10 @@ end
 # multiplied by the incoming derivative before the reciprocal is differentiated.
 @inline function _logistic(x)
     if x < zero(x)
-        e = exp(x)
+        e = _inline_exp(x)
         return e / (one(e) + e)
     end
-    return inv(one(x) + exp(-x))
+    return inv(one(x) + _inline_exp(-x))
 end
 
 @inline _diff_spike_aux(m, ::Nothing, s) = nothing
