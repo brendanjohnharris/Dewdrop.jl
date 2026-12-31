@@ -1,17 +1,17 @@
-using Dewdrop
-using Test
-using CairoMakie
-using Fathom
+@testitem "scenario plots (CairoMakie + Fathom)" begin
+    using CairoMakie
 
-set_theme!(fathom())
+    using Fathom
 
-# Scenario tests double as classical-figure reproductions: each saves its canonical plot to
-# test/plots/ (gitignored) for visual inspection, and asserts the artifact was produced. The
-# headline classical figures (Brunel regimes, Vogels-Abbott raster) are included here.
-const PLOTDIR = joinpath(@__DIR__, "plots")
-isdir(PLOTDIR) || mkpath(PLOTDIR)
+    set_theme!(fathom())
 
-@testset "scenario plots (CairoMakie + Fathom)" begin
+    # Scenario tests double as classical-figure reproductions: each saves its canonical plot to
+    # test/plots/ (gitignored) for visual inspection, and asserts the artifact was produced. The
+    # headline classical figures (Brunel regimes, Vogels-Abbott raster) are included here.
+    const PLOTDIR = joinpath(@__DIR__, "plots")
+
+    isdir(PLOTDIR) || mkpath(PLOTDIR)
+
     @testset "current synapse PSC" begin
         # the post-synaptic current kernel: a delayed unit spike then exponential decay.
         syn = CurrentSynapse(τ = 5.0)

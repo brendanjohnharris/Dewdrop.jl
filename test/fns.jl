@@ -1,20 +1,21 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
+@testsnippet Fns begin
+    using Adapt
 
-# `FNSNeuron`, a conductance-adaptation LIF (Treves-style).
-# `C dV/dt = -gL(V-VL) - gK(V-VK) + I`, `τK dgK/dt = -gK`; spike (`V ≥ Vθ`) → `V ← Vr`,
-# `gK += ΔgK`. The adaptation is a CONDUCTANCE `gK` with reversal `VK` (not a current like AdaptLIF's
-# `w`), so it folds onto the same exact COBA propagator: `gK` adds to the total conductance and a
-# reversal drive `gK·VK`. E neurons adapt (`ΔgK > 0`); I neurons have `ΔgK = 0` (a plain
-# conductance-LIF). Reuses the multi-state seam (the generic aux column `:w` holds `gK`).
+    using JLArrays
 
-# exact engine recursion for one FNS neuron, no synapses/drive (matches the broadcast phases:
-# w-first split, refractory V-clamp, threshold after refrac decrement, reset + gK increment).
-_coba(V, EL, R, τ, gtot, itot, dt) = (denom = 1 + R * gtot; V∞ = (EL + R * itot) / denom; V∞ + (V - V∞) * exp(-dt * denom / τ))
+    # `FNSNeuron`, a conductance-adaptation LIF (Treves-style).
+    # `C dV/dt = -gL(V-VL) - gK(V-VK) + I`, `τK dgK/dt = -gK`; spike (`V ≥ Vθ`) → `V ← Vr`,
+    # `gK += ΔgK`. The adaptation is a CONDUCTANCE `gK` with reversal `VK` (not a current like AdaptLIF's
+    # `w`), so it folds onto the same exact COBA propagator: `gK` adds to the total conductance and a
+    # reversal drive `gK·VK`. E neurons adapt (`ΔgK > 0`); I neurons have `ΔgK = 0` (a plain
+    # conductance-LIF). Reuses the multi-state seam (the generic aux column `:w` holds `gK`).
 
-@testset "FNS: hooks + metadata" begin
+    # exact engine recursion for one FNS neuron, no synapses/drive (matches the broadcast phases:
+    # w-first split, refractory V-clamp, threshold after refrac decrement, reset + gK increment).
+    _coba(V, EL, R, τ, gtot, itot, dt) = (denom = 1 + R * gtot; V∞ = (EL + R * itot) / denom; V∞ + (V - V∞) * exp(-dt * denom / τ))
+end
+
+@testitem "FNS: hooks + metadata" tags = [:fast] setup = [Fns] begin
     m = FNSNeuron(;
         C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
         tref = 4.0, τK = 80.0, ΔgK = 0.01
@@ -32,7 +33,7 @@ _coba(V, EL, R, τ, gtot, itot, dt) = (denom = 1 + R * gtot; V∞ = (EL + R * it
         _coba(-65.0, m.VL, inv(m.gL), m.C / m.gL, 0.02, 0.3 + 0.02 * m.VK, 0.1)
 end
 
-@testset "FNS: subthreshold fixed point (gK decays to 0 → conductance-LIF)" begin
+@testitem "FNS: subthreshold fixed point (gK decays to 0 → conductance-LIF)" tags = [:fast] setup = [Fns] begin
     # no spikes (I below rheobase gL·(Vθ−VL)); gK starts and stays 0 → V* = VL + I/gL
     m = FNSNeuron(;
         C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
@@ -45,35 +46,37 @@ end
     @test only(sol.state.state.w) ≈ 0.0 atol = 1.0e-9       # gK relaxes to 0
 end
 
-@testset "FNS: exact (V, gK) recursion vs the engine (machine precision, spiking)" begin
-    m = FNSNeuron(;
-        C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
-        tref = 4.0, τK = 80.0, ΔgK = 0.01
-    )
-    I = 0.6; dt = 0.1; tend = 250.0                       # supra-threshold (V∞|gK=0 = -34 > Vθ)
-    sol = solve(
-        DewdropNetwork(m, 1; input = I, tspan = (0.0, tend)), FixedStep(dt);
-        record = (V = Trace(:V), w = Trace(:w))
-    )
-    V, w, refr = m.VL, 0.0, 0.0
-    nsteps = size(sol.record.V.data, 2)
-    nspk = 0
-    for n in 1:nsteps
-        w *= exp(-dt / m.τK)                              # gK decays (w-first)
-        V = refr > 0 ? m.Vr : _coba(V, m.VL, inv(m.gL), m.C / m.gL, w, I + w * m.VK, dt)
-        refr = max(refr - dt, 0.0)
-        spiked = (refr ≤ 0) && (V ≥ m.Vθ)
-        if spiked
-            V = m.Vr; refr = m.tref; w += m.ΔgK; nspk += 1
+@testitem "FNS: exact (V, gK) recursion vs the engine (machine precision, spiking)" tags = [:fast] setup = [Fns] begin
+    let
+        m = FNSNeuron(;
+            C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
+            tref = 4.0, τK = 80.0, ΔgK = 0.01
+        )
+        I = 0.6; dt = 0.1; tend = 250.0                       # supra-threshold (V∞|gK=0 = -34 > Vθ)
+        sol = solve(
+            DewdropNetwork(m, 1; input = I, tspan = (0.0, tend)), FixedStep(dt);
+            record = (V = Trace(:V), w = Trace(:w))
+        )
+        V, w, refr = m.VL, 0.0, 0.0
+        nsteps = size(sol.record.V.data, 2)
+        nspk = 0
+        for n in 1:nsteps
+            w *= exp(-dt / m.τK)                              # gK decays (w-first)
+            V = refr > 0 ? m.Vr : _coba(V, m.VL, inv(m.gL), m.C / m.gL, w, I + w * m.VK, dt)
+            refr = max(refr - dt, 0.0)
+            spiked = (refr ≤ 0) && (V ≥ m.Vθ)
+            if spiked
+                V = m.Vr; refr = m.tref; w += m.ΔgK; nspk += 1
+            end
+            @test sol.record.V.data[1, n] ≈ V
+            @test sol.record.w.data[1, n] ≈ w
         end
-        @test sol.record.V.data[1, n] ≈ V
-        @test sol.record.w.data[1, n] ≈ w
+        @test nspk ≥ 4                                        # actually spiking (so gK is exercised)
+        @test only(sol.spike_count) == nspk
     end
-    @test nspk ≥ 4                                        # actually spiking (so gK is exercised)
-    @test only(sol.spike_count) == nspk
 end
 
-@testset "FNS: conductance adaptation (E adapts; ΔgK=0 I does not)" begin
+@testitem "FNS: conductance adaptation (E adapts; ΔgK=0 I does not)" tags = [:fast] setup = [Fns] begin
     base = (; C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0, tref = 4.0, τK = 80.0)
     dt, tend, I = 0.1, 1500.0, 0.6
     # E: ΔgK > 0 → gK accumulates, hyperpolarising toward VK → ISIs lengthen (adaptation)
@@ -89,7 +92,7 @@ end
     @test only(sI.spike_count) > only(sE.spike_count)
 end
 
-@testset "FNS + Heterogeneous: E adapts, I doesn't (the E/I pattern)" begin
+@testitem "FNS + Heterogeneous: E adapts, I doesn't (the E/I pattern)" tags = [:fast] setup = [Fns] begin
     # one concatenated FNS population, per-neuron ΔgK: E (1:NE) adapts, I (NE+1:N) does not
     base = FNSNeuron(;
         C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
@@ -103,22 +106,24 @@ end
     @test sum(sol.spike_count[1:NE]) < sum(sol.spike_count[(NE + 1):end])   # E adaptation suppresses E
 end
 
-@testset "FNS: CPU broadcast ≡ JLArray fused; allocation-free" begin
-    m = FNSNeuron(;
-        C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
-        tref = 4.0, τK = 80.0, ΔgK = 0.015
-    )
-    dt = 0.1
-    prob = DewdropNetwork(m, 48; input = 0.7, tspan = (0.0, 300.0))
-    cpu = init(prob, FixedStep(dt))
-    gpu = adapt(JLArray, init(prob, FixedStep(dt)))
-    for _ in 1:3000
-        step!(cpu); step!(gpu)
+@testitem "FNS: CPU broadcast ≡ JLArray fused; allocation-free" tags = [:fast] setup = [Fns] begin
+    let
+        m = FNSNeuron(;
+            C = 0.25, gL = 0.0167, VL = -70.0, VK = -85.0, Vθ = -50.0, Vr = -60.0,
+            tref = 4.0, τK = 80.0, ΔgK = 0.015
+        )
+        dt = 0.1
+        prob = DewdropNetwork(m, 48; input = 0.7, tspan = (0.0, 300.0))
+        cpu = init(prob, FixedStep(dt))
+        gpu = adapt(JLArray, init(prob, FixedStep(dt)))
+        for _ in 1:3000
+            step!(cpu); step!(gpu)
+        end
+        @test sum(cpu.spike_count) > 0
+        @test Array(gpu.spike_count) == cpu.spike_count
+        @test Array(gpu.state.state.V) ≈ cpu.state.state.V
+        @test Array(gpu.state.state.w) ≈ cpu.state.state.w
+        warm = init(prob, FixedStep(dt)); step!(warm)
+        @test @allocated(step!(warm)) == 0
     end
-    @test sum(cpu.spike_count) > 0
-    @test Array(gpu.spike_count) == cpu.spike_count
-    @test Array(gpu.state.state.V) ≈ cpu.state.state.V
-    @test Array(gpu.state.state.w) ≈ cpu.state.state.w
-    warm = init(prob, FixedStep(dt)); step!(warm)
-    @test @allocated(step!(warm)) == 0
 end

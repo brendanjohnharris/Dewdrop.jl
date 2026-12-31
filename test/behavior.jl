@@ -1,21 +1,18 @@
-using Dewdrop
-using Test
-
-@neuron StepRefracLIF begin
-    @parameters τ = 20.0 EL = 0.0 Vθ = 20.0 Vr = 0.0 R = 1.0 tref = 2.0
-    @state V refrac
-    @asymptote EL + R * I
-    @resistance R
-    @timeconstant τ
-    @threshold V ≥ Vθ
-    @reset Vr
-    @refractory tref
-end
-
 # Engine behaviours not covered by the subthreshold / f-I tests: the CommonSolve verb
 # interface, solution metadata, the exact refractory branch semantics, custom schedules,
 # float-type propagation.
-@testset "engine behaviour" begin
+@testitem "engine behaviour" begin
+    @neuron StepRefracLIF begin
+        @parameters τ = 20.0 EL = 0.0 Vθ = 20.0 Vr = 0.0 R = 1.0 tref = 2.0
+        @state V refrac
+        @asymptote EL + R * I
+        @resistance R
+        @timeconstant τ
+        @threshold V ≥ Vθ
+        @reset Vr
+        @refractory tref
+    end
+
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
 
     @testset "CommonSolve verb interface" begin

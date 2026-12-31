@@ -1,21 +1,120 @@
-using Dewdrop
-using Test
-using JLArrays
-using GPUArrays
-using Statistics
-using Adapt: Adapt, adapt
+@testsnippet Stimuli begin
+    using JLArrays
 
-# Unified stimulus seam (src/Stimuli.jl): every external input is an `AbstractStimulus` applied at a compile-time
-# point (:current / :conductance / :kick / :noise). This file covers the families BEYOND the three legacy inputs
-# (input / drive / noise, which the whole suite already exercises byte-identically): FunctionalCurrent/Kick (live
-# f(t) / f(i,t)), TimedArray (tabulated, indexed by step), the analytic shapes, InhomogeneousPoisson, and
-# SpikeSourceArray. The oracle is BACKEND AGREEMENT (Serial == Fused == batched-column-0, stream 0), plus
-# JLArrays under `allowscalar(false)` to prove the device megakernel path never scalar-indexes.
+    using GPUArrays
 
-_slif() = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
-const SARCH = Dewdrop.CPU()
+    using Statistics
 
-@testset "unified stimulus seam" begin
+    using Adapt: Adapt, adapt
+
+    # Unified stimulus seam (src/Stimuli.jl): every external input is an `AbstractStimulus` applied at a compile-time
+    # point (:current / :conductance / :kick / :noise). This file covers the families BEYOND the three legacy inputs
+    # (input / drive / noise, which the whole suite already exercises byte-identically): FunctionalCurrent/Kick (live
+    # f(t) / f(i,t)), TimedArray (tabulated, indexed by step), the analytic shapes, InhomogeneousPoisson, and
+    # SpikeSourceArray. The oracle is BACKEND AGREEMENT (Serial == Fused == batched-column-0, stream 0), plus
+    # JLArrays under `allowscalar(false)` to prove the device megakernel path never scalar-indexes.
+
+    _slif() = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+
+    const SARCH = Dewdrop.CPU()
+
+    # A custom stimulus that reads the parameters of its neuron. Merged and swept models hand it their wrapper otherwise.
+    struct LeakPull{P} <: Dewdrop.AbstractStimulus end
+
+    Dewdrop.stim_point(::Type{LeakPull{P}}) where {P} = Val(P)
+
+    Dewdrop.stim_current(::LeakPull, x) = 0.5 * (x.m.EL - x.v)
+
+    Dewdrop.stim_kick(::LeakPull, x) = 0.01 * (x.m.EL - x.v)
+
+    Dewdrop.stim_conductance(::LeakPull, x) = (0.5, 0.5 * x.m.EL)
+
+    # A stand-in for a device: arrays placed on it are `JLArray`s.
+    struct StimDevice <: Dewdrop.AbstractArchitecture end
+
+    Dewdrop.array_type(::StimDevice) = JLArray
+
+    both(i, t) = 1.0 * i                                   # a function with a method for either call
+
+    both(i, t, b) = error("called with the member")
+
+    # The call that a function takes is settled once, from the methods it has when the stimulus is made.
+    narrow(i, t::Float32) = 2.0f0                          # serves networks in Float32 alone
+
+    narrow(i, t, b) = 3.0f0
+
+    narrowmember(i, t::Float32, b) = 5.0f0 * b
+
+    struct Growing end
+
+    (::Growing)(i, t::Float32) = 4.0f0
+
+    const GROWING = (FunctionalCurrent(Growing()), FunctionalKick(Growing()))
+
+    (::Growing)(t) = 9.0f0                                 # comes too late to change them
+
+    mixedform(t) = 9.0f0
+
+    mixedform(i, t::Float32) = 2.0f0 * i
+
+    struct Gain{T}                                         # its form depends on its float type
+        a::T
+    end
+
+    (g::Gain)(t::Float32) = g.a + t
+
+    (g::Gain{Float32})(i, t::Float32) = i * g.a + t
+
+    struct Stored{A}                                       # its form depends on where its array is
+        values::A
+    end
+
+    Adapt.@adapt_structure Stored
+
+    (f::Stored{<:Array})(i, t) = f.values[1]
+
+    (f::Stored)(t) = f.values[1]
+
+    # A stimulus of one's own may return numbers of any type, and a conductance its two values in any container.
+    struct _Given{P, V} <: AbstractStimulus
+        value::V
+    end
+
+    _Given(point, value) = _Given{point, typeof(value)}(value)
+
+    Dewdrop.stim_point(::Type{<:_Given{P}}) where {P} = Val(P)
+
+    Dewdrop.stim_conductance(s::_Given, x) = s.value
+
+    Dewdrop.stim_noise(s::_Given, x) = s.value
+
+    struct _TwoValues                                      # has no `length`
+        g::Float64
+        i::Float64
+    end
+
+    Base.iterate(s::_TwoValues, k = 1) = k == 1 ? (s.g, 2) : k == 2 ? (s.i, 3) : nothing
+
+    struct _Whole <: Dewdrop.AbstractNeuronModel           # its voltage advances to a whole number
+        EL::Float64
+    end
+
+    Dewdrop.float_type(::_Whole) = Float64
+
+    Dewdrop.statevars(::Type{_Whole}) = (:V, :refrac)
+
+    Dewdrop.membrane_step(::_Whole, V, gtot, itot, dt) = round(Int, V + dt * itot)
+
+    Dewdrop.threshold(::_Whole, V) = V ≥ 1.2
+
+    Dewdrop.threshold_voltage(::_Whole) = 1.2
+
+    Dewdrop.reset_value(::_Whole) = 0.0
+
+    Dewdrop.refractory(::_Whole) = 0.0
+end
+
+@testitem "unified stimulus seam" setup = [Stimuli] begin
 
     @testset "FunctionalCurrent: f(t) and f(i, t), Serial ≡ Fused" begin
         N = 30; dt = 0.1; tspan = (0.0, 100.0)
@@ -215,13 +314,12 @@ const SARCH = Dewdrop.CPU()
         @test Array(gpu.spike_count) == cpu.spike_count   # device megakernel path ≡ CPU fused, no scalar indexing
         GPUArrays.allowscalar(true)
     end
-
-end # testset
+end
 
 # The seam's membership is the `stim_point` trait, not the `AbstractStimulus` subtype: `WhiteNoise` and
 # `PoissonDrive` are defined before the abstract type and take part through the trait alone. Init hooks
 # keyed on the abstract type missed them, so passing either through `stimuli =` was a MethodError.
-@testset "WhiteNoise / PoissonDrive compose through `stimuli =`" begin
+@testitem "WhiteNoise / PoissonDrive compose through `stimuli =`" tags = [:fast] setup = [Stimuli] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     mk(; kw...) = DewdropNetwork(m, 32; input = 15.0, tspan = (0.0, 200.0), kw...)
     run(p) = sum(solve(p, FixedStep(0.1); progress = false).spike_count)
@@ -238,30 +336,25 @@ end # testset
     @test_throws ArgumentError mk(stimuli = m)
 end
 
-# A custom stimulus that reads the parameters of its neuron. Merged and swept models hand it their wrapper otherwise.
-struct LeakPull{P} <: Dewdrop.AbstractStimulus end
-Dewdrop.stim_point(::Type{LeakPull{P}}) where {P} = Val(P)
-Dewdrop.stim_current(::LeakPull, x) = 0.5 * (x.m.EL - x.v)
-Dewdrop.stim_kick(::LeakPull, x) = 0.01 * (x.m.EL - x.v)
-Dewdrop.stim_conductance(::LeakPull, x) = (0.5, 0.5 * x.m.EL)
-
-@testset "a :$P stimulus sees the model of its own neuron" for P in (:current, :kick, :conductance)
-    N = 5; EL = collect(range(-68.0, -60.0; length = N)); alg = FixedStep(0.1)
-    model(; τ = 20.0, EL = -65.0) = LIF(; τ, EL, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
-    mk(m) = DewdropNetwork(m, N; input = 40.0, tspan = (0.0, 100.0), stimuli = LeakPull{P}())
-    run(m; kw...) = solve(mk(m), alg; v0 = -65.0, record = (; V = Trace(:V)), progress = false, kw...)
-    V = run(Heterogeneous(model(); EL)).record.V.data
-    @test all(i -> V[i, :] == run(model(; EL = EL[i])).record.V.data[i, :], 1:N)
-    τs = [10.0, 20.0]
-    own = [run(model(; τ)).spike_count for τ in τs]
-    @test own[1] != own[2]
-    for mode in (:fused, :multirun, :block)
-        bs = solve(batch([mk(model(; τ)) for τ in τs]), alg; mode, v0 = -65.0, progress = false)
-        @test bs[1] == own[1] && bs[2] == own[2]
+@testitem "a stimulus of any kind sees the model of its own neuron" setup = [Stimuli] begin
+    @testset "a :$P stimulus sees the model of its own neuron" for P in (:current, :kick, :conductance)
+        N = 5; EL = collect(range(-68.0, -60.0; length = N)); alg = FixedStep(0.1)
+        model(; τ = 20.0, EL = -65.0) = LIF(; τ, EL, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
+        mk(m) = DewdropNetwork(m, N; input = 40.0, tspan = (0.0, 100.0), stimuli = LeakPull{P}())
+        run(m; kw...) = solve(mk(m), alg; v0 = -65.0, record = (; V = Trace(:V)), progress = false, kw...)
+        V = run(Heterogeneous(model(); EL)).record.V.data
+        @test all(i -> V[i, :] == run(model(; EL = EL[i])).record.V.data[i, :], 1:N)
+        τs = [10.0, 20.0]
+        own = [run(model(; τ)).spike_count for τ in τs]
+        @test own[1] != own[2]
+        for mode in (:fused, :multirun, :block)
+            bs = solve(batch([mk(model(; τ)) for τ in τs]), alg; mode, v0 = -65.0, progress = false)
+            @test bs[1] == own[1] && bs[2] == own[2]
+        end
     end
 end
 
-@testset "TimedArray `as` is validated" begin
+@testitem "TimedArray `as` is validated" tags = [:fast] setup = [Stimuli] begin
     d = fill(30.0, 2001)
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     driven = sum(
@@ -276,7 +369,7 @@ end
     @test_throws ArgumentError TimedArray(d; as = :noise)
 end
 
-@testset "Turbo refuses a :noise stimulus by point, not by field" begin
+@testitem "Turbo refuses a :noise stimulus by point, not by field" tags = [:fast] setup = [Stimuli] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     wn = WhiteNoise(3.0; seed = UInt64(7))
     # `_turbo_step!` has no `_apply_noises!`, so BOTH routes must be refused, not just the `noise =` field
@@ -291,91 +384,93 @@ end
 # Under a constant current `I` and conductance `g`, the LIF membrane is linear with constant coefficients: `V`
 # relaxes to `V∞ = (EL + R·(I + g·Erev)) / (1 + R·g)` with time constant `τ / (1 + R·g)`. The oracle here is that
 # solution, on the two scalar backends and on each column of a batched run.
-@testset "ConstantCurrent and FunctionalConductance: closed-form V(t)" begin
-    N, τ, EL, R, dt = 4, 20.0, -65.0, 2.0, 0.1
-    ts = dt .* (1:1000)                                       # a trace column holds V at the end of its step
-    m = LIF(; τ, EL, Vθ = 1.0e6, Vr = EL, R, tref = 2.0)      # never spikes
-    net(input, stimuli) = DewdropNetwork(m, N; input, stimuli, tspan = (0.0, 100.0))
-    function relax(V0, t; I, g = 0.0, Erev = 0.0)
-        V∞ = (EL + R * (I + g * Erev)) / (1 + R * g)
-        return V∞ + (V0 - V∞) * exp(-t * (1 + R * g) / τ)
-    end
-    function follows(prob, exact)
-        rec = (V = Trace(:V),)
-        scalar = [solve(prob, FixedStep(dt); record = rec, backend).record.V.data for backend in (Serial(), Fused())]
-        batched = solve(prob, FixedStep(dt); record = rec, batch = 2).record.V.data
-        return all(V -> maximum(abs, V .- exact) < 1.0e-9, (scalar..., batched[:, 1, :], batched[:, 2, :]))
-    end
-
-    @testset "ConstantCurrent: shared, per neuron, added to `input =`" begin
-        I = [1.0, 3.0, -2.0, 5.0]
-        @test follows(net(0.0, ConstantCurrent(2.5)), [relax(EL, t; I = 2.5) for i in 1:N, t in ts])
-        @test follows(net(0.0, ConstantCurrent(I)), [relax(EL, t; I = I[i]) for i in 1:N, t in ts])
-        @test follows(net(0.5, ConstantCurrent(I)), [relax(EL, t; I = 0.5 + I[i]) for i in 1:N, t in ts])
-        perbatch = [I 2 .* I]                                 # N × B: one column per member
-        V = solve(net(0.5, ConstantCurrent(perbatch)), FixedStep(dt); record = (V = Trace(:V),), batch = 2).record.V.data
-        @test maximum(abs, V .- [relax(EL, t; I = 0.5 + perbatch[i, b]) for i in 1:N, b in 1:2, t in ts]) < 1.0e-9
-    end
-
-    @testset "FunctionalConductance: f(i, t) opening mid-run on top of a current" begin
-        I, Erev, t0 = 1.5, 0.0, 20.0
-        g(i) = 0.05 * i
-        function exact(i, t)
-            t < t0 + dt / 2 && return relax(EL, t; I)
-            return relax(relax(EL, t0; I), t - t0; I, g = g(i), Erev)
+@testitem "ConstantCurrent and FunctionalConductance: closed-form V(t)" setup = [Stimuli] begin
+    let
+        N, τ, EL, R, dt = 4, 20.0, -65.0, 2.0, 0.1
+        ts = dt .* (1:1000)                                       # a trace column holds V at the end of its step
+        m = LIF(; τ, EL, Vθ = 1.0e6, Vr = EL, R, tref = 2.0)      # never spikes
+        net(input, stimuli) = DewdropNetwork(m, N; input, stimuli, tspan = (0.0, 100.0))
+        function relax(V0, t; I, g = 0.0, Erev = 0.0)
+            V∞ = (EL + R * (I + g * Erev)) / (1 + R * g)
+            return V∞ + (V0 - V∞) * exp(-t * (1 + R * g) / τ)
         end
-        opening = FunctionalConductance((i, t) -> t > t0 - dt / 2 ? g(i) : 0.0; Erev)
-        @test follows(net(I, opening), [exact(i, t) for i in 1:N, t in ts])
-    end
+        function follows(prob, exact)
+            rec = (V = Trace(:V),)
+            scalar = [solve(prob, FixedStep(dt); record = rec, backend).record.V.data for backend in (Serial(), Fused())]
+            batched = solve(prob, FixedStep(dt); record = rec, batch = 2).record.V.data
+            return all(V -> maximum(abs, V .- exact) < 1.0e-9, (scalar..., batched[:, 1, :], batched[:, 2, :]))
+        end
 
-    @testset "FunctionalConductance: f(t), two reversal potentials sum" begin
-        pair = (FunctionalConductance(t -> 0.1; Erev = 0.0), FunctionalConductance(t -> 0.3; Erev = -80.0))
-        exact = [relax(EL, t; I = 1.5, g = 0.4, Erev = -60.0) for i in 1:N, t in ts]   # (0.1·0 - 0.3·80) / 0.4 = -60
-        @test follows(net(1.5, pair), exact)
-    end
+        @testset "ConstantCurrent: shared, per neuron, added to `input =`" begin
+            I = [1.0, 3.0, -2.0, 5.0]
+            @test follows(net(0.0, ConstantCurrent(2.5)), [relax(EL, t; I = 2.5) for i in 1:N, t in ts])
+            @test follows(net(0.0, ConstantCurrent(I)), [relax(EL, t; I = I[i]) for i in 1:N, t in ts])
+            @test follows(net(0.5, ConstantCurrent(I)), [relax(EL, t; I = 0.5 + I[i]) for i in 1:N, t in ts])
+            perbatch = [I 2 .* I]                                 # N × B: one column per member
+            V = solve(net(0.5, ConstantCurrent(perbatch)), FixedStep(dt); record = (V = Trace(:V),), batch = 2).record.V.data
+            @test maximum(abs, V .- [relax(EL, t; I = 0.5 + perbatch[i, b]) for i in 1:N, b in 1:2, t in ts]) < 1.0e-9
+        end
 
-    @testset "a row or a column of N currents is a per-neuron current" begin
-        current = [10.0, 14.0, 18.0]
-        spikes(; input = 0.0, batch = nothing, kw...) = solve(DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 8.0, Vr = 0.0, R = 1.0, tref = 2.0), 3; input, tspan = (0.0, 100.0), kw...), FixedStep(0.1); batch).spike_count
-        ref = spikes(input = current)
-        @test allunique(ref)
-        for c in (current', reshape(current, 1, 3), reshape(current, 3, 1))
-            @test spikes(input = c) == spikes(stimuli = ConstantCurrent(c)) == ref
-            @test spikes(; batch = 2, stimuli = ConstantCurrent(c)) == [ref ref]
+        @testset "FunctionalConductance: f(i, t) opening mid-run on top of a current" begin
+            I, Erev, t0 = 1.5, 0.0, 20.0
+            g(i) = 0.05 * i
+            function exact(i, t)
+                t < t0 + dt / 2 && return relax(EL, t; I)
+                return relax(relax(EL, t0; I), t - t0; I, g = g(i), Erev)
+            end
+            opening = FunctionalConductance((i, t) -> t > t0 - dt / 2 ? g(i) : 0.0; Erev)
+            @test follows(net(I, opening), [exact(i, t) for i in 1:N, t in ts])
         end
-    end
 
-    # unchecked, the `@inbounds` read runs past the end of the vector and returns whatever is there
-    @testset "a per-neuron current of the wrong length is refused" begin
-        for prob in (net(ones(N - 1), nothing), net(0.0, ConstantCurrent(ones(N - 1)))), batch in (nothing, 2)
-            @test_throws ArgumentError solve(prob, FixedStep(dt); batch)
+        @testset "FunctionalConductance: f(t), two reversal potentials sum" begin
+            pair = (FunctionalConductance(t -> 0.1; Erev = 0.0), FunctionalConductance(t -> 0.3; Erev = -80.0))
+            exact = [relax(EL, t; I = 1.5, g = 0.4, Erev = -60.0) for i in 1:N, t in ts]   # (0.1·0 - 0.3·80) / 0.4 = -60
+            @test follows(net(1.5, pair), exact)
         end
-        for sz in ((N - 1, 2), (N, 3))                        # a matrix must be N × B
-            @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(sz))), FixedStep(dt); batch = 2)
-        end
-        @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))
-        for sz in ((N, 2), (N, 0)), prob in (net(ones(sz), nothing), net(0.0, ConstantCurrent(ones(sz))))
-            @test_throws "pass `batch = $(sz[2])`" solve(prob, FixedStep(dt))         # a column per member
-        end
-        @test solve(net(ones(N, 1), nothing), FixedStep(dt)).nsteps == solve(net(1.0, nothing), FixedStep(dt)).nsteps
-        odd = DewdropNetwork(m, N; input = 0.0, noise = ConstantCurrent(ones(N, 1)), tspan = (0.0, 100.0))
-        @test_throws ArgumentError solve(odd, FixedStep(dt); batch = 2)               # `noise` takes any stimulus
-        @test_throws ArgumentError solve(batch([odd, odd]), FixedStep(dt))
-    end
 
-    @testset "`drive` takes a PoissonDrive alone" begin
-        prob = DewdropNetwork(m, N; input = 0.0, drive = ConstantCurrent(1.0), tspan = (0.0, 100.0))
-        for kw in ((;), (; batch = 2))
-            @test_throws "give a ConstantCurrent through `stimuli =`" solve(prob, FixedStep(dt); kw...)
+        @testset "a row or a column of N currents is a per-neuron current" begin
+            current = [10.0, 14.0, 18.0]
+            spikes(; input = 0.0, batch = nothing, kw...) = solve(DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 8.0, Vr = 0.0, R = 1.0, tref = 2.0), 3; input, tspan = (0.0, 100.0), kw...), FixedStep(0.1); batch).spike_count
+            ref = spikes(input = current)
+            @test allunique(ref)
+            for c in (current', reshape(current, 1, 3), reshape(current, 3, 1))
+                @test spikes(input = c) == spikes(stimuli = ConstantCurrent(c)) == ref
+                @test spikes(; batch = 2, stimuli = ConstantCurrent(c)) == [ref ref]
+            end
         end
-        for mode in (:shared, :multirun, :block)
-            @test_throws "give a ConstantCurrent through `stimuli =`" solve(batch([prob, prob]), FixedStep(dt); mode)
+
+        # unchecked, the `@inbounds` read runs past the end of the vector and returns whatever is there
+        @testset "a per-neuron current of the wrong length is refused" begin
+            for prob in (net(ones(N - 1), nothing), net(0.0, ConstantCurrent(ones(N - 1)))), batch in (nothing, 2)
+                @test_throws ArgumentError solve(prob, FixedStep(dt); batch)
+            end
+            for sz in ((N - 1, 2), (N, 3))                        # a matrix must be N × B
+                @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(sz))), FixedStep(dt); batch = 2)
+            end
+            @test_throws ArgumentError solve(net(0.0, ConstantCurrent(ones(N - 1, 1))), FixedStep(dt))
+            for sz in ((N, 2), (N, 0)), prob in (net(ones(sz), nothing), net(0.0, ConstantCurrent(ones(sz))))
+                @test_throws "pass `batch = $(sz[2])`" solve(prob, FixedStep(dt))         # a column per member
+            end
+            @test solve(net(ones(N, 1), nothing), FixedStep(dt)).nsteps == solve(net(1.0, nothing), FixedStep(dt)).nsteps
+            odd = DewdropNetwork(m, N; input = 0.0, noise = ConstantCurrent(ones(N, 1)), tspan = (0.0, 100.0))
+            @test_throws ArgumentError solve(odd, FixedStep(dt); batch = 2)               # `noise` takes any stimulus
+            @test_throws ArgumentError solve(batch([odd, odd]), FixedStep(dt))
+        end
+
+        @testset "`drive` takes a PoissonDrive alone" begin
+            prob = DewdropNetwork(m, N; input = 0.0, drive = ConstantCurrent(1.0), tspan = (0.0, 100.0))
+            for kw in ((;), (; batch = 2))
+                @test_throws "give a ConstantCurrent through `stimuli =`" solve(prob, FixedStep(dt); kw...)
+            end
+            for mode in (:shared, :multirun, :block)
+                @test_throws "give a ConstantCurrent through `stimuli =`" solve(batch([prob, prob]), FixedStep(dt); mode)
+            end
         end
     end
 end
 
 # Tabulated inputs hold one value per step and are read without a bounds check.
-@testset "a step past the end needs data in the input tables" begin
+@testitem "a step past the end needs data in the input tables" setup = [Stimuli] begin
     ext = Dewdrop.SparseCSR(SARCH, [(1, 1, 1.0, 1)]; npre = 1, npost = 3)
     inputs(L) = (
         (; stimuli = TimedArray(ones(L))), (; stimuli = TimedArray(ones(3, L); as = :kick)),
@@ -391,7 +486,7 @@ end
 end
 
 # The time of step `n` is `tspan[1] + n*dt`, whichever backend takes the step.
-@testset "a stimulus sees the time from the start of the run" begin
+@testitem "a stimulus sees the time from the start of the run" setup = [Stimuli] begin
     function input_at(stimuli, tspan; kw...)
         prob = DewdropNetwork(_slif(), 1; input = 0.0, tspan, stimuli)
         return vec(solve(prob, FixedStep(0.1); record = (i = Trace(:itot),), kw...).record.i.data)
@@ -417,58 +512,60 @@ end
 end
 
 # A shape that jumps at the start of a step has jumped in that step, however the two times are rounded.
-@testset "an input shape jumps at the step that starts at its time ($T)" for T in (Float64, Float32)
-    quiet = LIF(; τ = T(1), EL = T(0), Vθ = T(1.0e6), Vr = T(0), R = T(1), tref = T(0))
-    function on(stimuli, t0, dt, nsteps; var = :itot, kw...)                          # times are rational numbers
-        prob = DewdropNetwork(quiet, 1; input = T(0), tspan = (T(t0), T(t0 + nsteps * dt)), stimuli)
-        trace = solve(prob, FixedStep(T(dt)); record = (; x = Trace(var)), progress = false, kw...).record.x.data
-        return reshape(trace, :, nsteps)[1, :] .> 0
-    end
-    amplitude, n = T(1), 0:99
-    wrong = Tuple{Symbol, Float64, Float64, Int}[]
-    for t0 in (-1000, -100, -1 // 2, 0, 13 // 50, 69 // 100, 13 // 10, 100),
-            dt in (1 // 100, 1 // 50, 1 // 20, 1 // 10, 1 // 8, 1 // 5, 1 // 4, 1 // 2, 1), k in (1, 2, 3, 7, 9, 10, 33, 50, 77)
+@testitem "an input shape jumps at the step that starts at its time" setup = [Stimuli] begin
+    @testset "an input shape jumps at the step that starts at its time ($T)" for T in (Float64, Float32)
+        quiet = LIF(; τ = T(1), EL = T(0), Vθ = T(1.0e6), Vr = T(0), R = T(1), tref = T(0))
+        function on(stimuli, t0, dt, nsteps; var = :itot, kw...)                          # times are rational numbers
+            prob = DewdropNetwork(quiet, 1; input = T(0), tspan = (T(t0), T(t0 + nsteps * dt)), stimuli)
+            trace = solve(prob, FixedStep(T(dt)); record = (; x = Trace(var)), progress = false, kw...).record.x.data
+            return reshape(trace, :, nsteps)[1, :] .> 0
+        end
+        amplitude, n = T(1), 0:99
+        wrong = Tuple{Symbol, Float64, Float64, Int}[]
+        for t0 in (-1000, -100, -1 // 2, 0, 13 // 50, 69 // 100, 13 // 10, 100),
+                dt in (1 // 100, 1 // 50, 1 // 20, 1 // 10, 1 // 8, 1 // 5, 1 // 4, 1 // 2, 1), k in (1, 2, 3, 7, 9, 10, 33, 50, 77)
 
-        at = T(t0 + k * dt)
-        for (name, shape, expected) in (
-                (:step_input, step_input(; amplitude, t0 = at), n .≥ k),
-                (:ramp, ramp(; to = amplitude, t0 = at, t1 = at), n .≥ k),
-                (:pulses, pulses(; amplitude, t0 = at, period = T(10 * dt), width = T(3 * dt)), (n .≥ k) .& (mod.(n .- k, 10) .< 3)),
-            )
-            on(shape, t0, dt, 100) == expected || push!(wrong, (name, t0, dt, k))
+            at = T(t0 + k * dt)
+            for (name, shape, expected) in (
+                    (:step_input, step_input(; amplitude, t0 = at), n .≥ k),
+                    (:ramp, ramp(; to = amplitude, t0 = at, t1 = at), n .≥ k),
+                    (:pulses, pulses(; amplitude, t0 = at, period = T(10 * dt), width = T(3 * dt)), (n .≥ k) .& (mod.(n .- k, 10) .< 3)),
+                )
+                on(shape, t0, dt, 100) == expected || push!(wrong, (name, t0, dt, k))
+            end
         end
-    end
-    @test isempty(wrong)
-    pulse(period, width; t0 = 0) = pulses(; amplitude, t0 = T(t0), period = T(period), width = T(width))
-    far = T === Float32 ? 2^20 : 2^49                                                 # where `T` resolves a single step
-    for t0 in (far, -far - 1)
-        for shape in (step_input(; amplitude, t0 = T(t0 + 1 // 4)), ramp(; to = amplitude, t0 = T(t0 + 1 // 4), t1 = T(t0 + 1 // 4)))
-            @test on(shape, t0, 1 // 8, 4) == [false, false, true, true]
+        @test isempty(wrong)
+        pulse(period, width; t0 = 0) = pulses(; amplitude, t0 = T(t0), period = T(period), width = T(width))
+        far = T === Float32 ? 2^20 : 2^49                                                 # where `T` resolves a single step
+        for t0 in (far, -far - 1)
+            for shape in (step_input(; amplitude, t0 = T(t0 + 1 // 4)), ramp(; to = amplitude, t0 = T(t0 + 1 // 4), t1 = T(t0 + 1 // 4)))
+                @test on(shape, t0, 1 // 8, 4) == [false, false, true, true]
+            end
+            @test on(pulse(1 // 4, 1 // 8; t0), t0, 1 // 8, 4) == [true, false, true, false]
         end
-        @test on(pulse(1 // 4, 1 // 8; t0), t0, 1 // 8, 4) == [true, false, true, false]
-    end
-    late = T === Float32 ? 100_000 : 100_000 * 2^29                                   # `T` tells a quarter of a step from its rounding
-    for shape in (step_input(; amplitude, t0 = T(late + 1 // 32)), ramp(; to = amplitude, t0 = T(late + 1 // 32), t1 = T(late + 1 // 32)))
-        @test on(shape, late, 1 // 8, 4) == [false, true, true, true]
-    end
-    @test on(pulse(1 // 4, 1 // 16; t0 = late + 1 // 32), late, 1 // 8, 4) == falses(4)
-    @test findfirst(on(step_input(; amplitude, t0 = T(100_000 + 1 // 32)), 0, 1 // 8, 800_010)) == 800_002
-    @test on(pulse(2 // 5, 1.0e-5), 128, 1 // 10, 1000) == (mod.(0:999, 4) .== 0)     # shorter than the rounding of the time
-    for width in (1 // 1000, 2.0^-14, 1.0e-6)                                         # pulses far shorter than a step
-        @test on(pulse(1 // 4, width), 0, 1 // 8, 6) == [true, false, true, false, true, false]
-        @test on(pulse(1 // 4, 1 // 4 - T(width)), 0, 1 // 8, 6) == trues(6)
-        @test on(pulse(1 // 4, width; t0 = 1 // 16), 0, 1 // 8, 6) == falses(6)
-    end
-    @test sum(on(pulse(1 // 4, 0.05), 0, 1 // 8, 2^20)) == 2^19                       # over a long run
-    @test !any(on(pulse(1, 0; t0 = 1.59), 69 // 100, 1 // 10, 25)) && sum(on(pulse(1, 1; t0 = 1.59), 69 // 100, 1 // 10, 25)) == 16
-    for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
-        @test on(step_input(; amplitude, t0 = T(far + 1 // 4)), far, 1 // 8, 4; var = :V, kw...) == [false, false, true, true]
-        @test findfirst(on(step_input(; amplitude, t0 = T(1.59)), 69 // 100, 1 // 10, 25; var = :V, kw...)) == 10
-        @test findfirst(on(step_input(; amplitude, t0 = T(1.6)), 69 // 100, 1 // 10, 25; var = :V, kw...)) == 11      # not before its time
+        late = T === Float32 ? 100_000 : 100_000 * 2^29                                   # `T` tells a quarter of a step from its rounding
+        for shape in (step_input(; amplitude, t0 = T(late + 1 // 32)), ramp(; to = amplitude, t0 = T(late + 1 // 32), t1 = T(late + 1 // 32)))
+            @test on(shape, late, 1 // 8, 4) == [false, true, true, true]
+        end
+        @test on(pulse(1 // 4, 1 // 16; t0 = late + 1 // 32), late, 1 // 8, 4) == falses(4)
+        @test findfirst(on(step_input(; amplitude, t0 = T(100_000 + 1 // 32)), 0, 1 // 8, 800_010)) == 800_002
+        @test on(pulse(2 // 5, 1.0e-5), 128, 1 // 10, 1000) == (mod.(0:999, 4) .== 0)     # shorter than the rounding of the time
+        for width in (1 // 1000, 2.0^-14, 1.0e-6)                                         # pulses far shorter than a step
+            @test on(pulse(1 // 4, width), 0, 1 // 8, 6) == [true, false, true, false, true, false]
+            @test on(pulse(1 // 4, 1 // 4 - T(width)), 0, 1 // 8, 6) == trues(6)
+            @test on(pulse(1 // 4, width; t0 = 1 // 16), 0, 1 // 8, 6) == falses(6)
+        end
+        @test sum(on(pulse(1 // 4, 0.05), 0, 1 // 8, 2^20)) == 2^19                       # over a long run
+        @test !any(on(pulse(1, 0; t0 = 1.59), 69 // 100, 1 // 10, 25)) && sum(on(pulse(1, 1; t0 = 1.59), 69 // 100, 1 // 10, 25)) == 16
+        for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+            @test on(step_input(; amplitude, t0 = T(far + 1 // 4)), far, 1 // 8, 4; var = :V, kw...) == [false, false, true, true]
+            @test findfirst(on(step_input(; amplitude, t0 = T(1.59)), 69 // 100, 1 // 10, 25; var = :V, kw...)) == 10
+            @test findfirst(on(step_input(; amplitude, t0 = T(1.6)), 69 // 100, 1 // 10, 25; var = :V, kw...)) == 11      # not before its time
+        end
     end
 end
 
-@testset "convertfloat keeps the application point of a TimedArray" begin
+@testitem "convertfloat keeps the application point of a TimedArray" setup = [Stimuli] begin
     for as in (:current, :kick), data in (ones(100), ones(4, 100))
         ta = Dewdrop.convertfloat(Float32, TimedArray(data; as))
         @test ta isa TimedArray{as}
@@ -485,7 +582,7 @@ end
     @test eltype(converted.state.state.V) === Float32 && converted.spike_count == sol.spike_count
 end
 
-@testset "integer parameters of a stimulus become floats" begin
+@testitem "integer parameters of a stimulus become floats" tags = [:fast] setup = [Stimuli] begin
     @test PoissonDrive(; rate = 2, weight = 1) === PoissonDrive(; rate = 2.0, weight = 1.0)
     @test PoissonDrive(; rate = 2, weight = 0.5f0) isa PoissonDrive{Float32}
     @test WhiteNoise(3) === WhiteNoise(3.0)
@@ -501,72 +598,45 @@ end
     end
 end
 
-# A stand-in for a device: arrays placed on it are `JLArray`s.
-struct StimDevice <: Dewdrop.AbstractArchitecture end
-Dewdrop.array_type(::StimDevice) = JLArray
+@testitem "an input as a function of the neuron, the time, and the member" setup = [Stimuli] begin
+    let
+        N, B, alg = 5, 3, FixedStep(0.1)
+        net(s; arch = SARCH) = DewdropNetwork(_slif(), N; input = 0.0, tspan = (0.0, 60.0), stimuli = s, arch)
+        V(s; kw...) = solve(net(s), alg; record = (; V = Trace(:V)), progress = false, kw...).record.V.data
+        f(i, t, b) = (i + t / 30) * b
+        table = [f(i, 0, b) for i in 1:N, b in 1:B]
+        @testset "$name" for (name, input) in (
+                "current" => FunctionalCurrent,
+                "kick" => f -> FunctionalKick(f), "conductance" => f -> FunctionalConductance(f; Erev = 30.0),
+                "Poisson rate" => f -> InhomogeneousPoisson(f; weight = 0.2, seed = 3),
+            )
+            each = V(input(f); batch = B, streams = zeros(Int, B))
+            own = [V(input((i, t) -> f(i, t, b))) for b in 1:B]
+            @test allunique(own) && all(b -> each[:, b, :] == own[b], 1:B)
+            for backend in (Serial(), Fused())
+                @test V(input(f); backend) == V(input((i, t) -> f(i, t, 1)); backend)        # a single run is member 1
+            end
+            @test V(input(both); batch = 2)[:, 1, :] == V(input((i, t) -> 1.0 * i))          # `f(i, t)` goes first, as before
 
-both(i, t) = 1.0 * i                                   # a function with a method for either call
-both(i, t, b) = error("called with the member")
-
-@testset "an input as a function of the neuron, the time, and the member" begin
-    N, B, alg = 5, 3, FixedStep(0.1)
-    net(s; arch = SARCH) = DewdropNetwork(_slif(), N; input = 0.0, tspan = (0.0, 60.0), stimuli = s, arch)
-    V(s; kw...) = solve(net(s), alg; record = (; V = Trace(:V)), progress = false, kw...).record.V.data
-    f(i, t, b) = (i + t / 30) * b
-    table = [f(i, 0, b) for i in 1:N, b in 1:B]
-    @testset "$name" for (name, input) in (
-            "current" => FunctionalCurrent,
-            "kick" => f -> FunctionalKick(f), "conductance" => f -> FunctionalConductance(f; Erev = 30.0),
-            "Poisson rate" => f -> InhomogeneousPoisson(f; weight = 0.2, seed = 3),
-        )
-        each = V(input(f); batch = B, streams = zeros(Int, B))
-        own = [V(input((i, t) -> f(i, t, b))) for b in 1:B]
-        @test allunique(own) && all(b -> each[:, b, :] == own[b], 1:B)
-        for backend in (Serial(), Fused())
-            @test V(input(f); backend) == V(input((i, t) -> f(i, t, 1)); backend)        # a single run is member 1
+            # a function may hold arrays, which move to the device with the network
+            held = input((i, t, b) -> table[i, b])
+            ig = init(net(held; arch = StimDevice()), alg; batch = B)
+            @test ig.state.state.V isa JLArray
+            GPUArrays.allowscalar(false)
+            solve!(ig)
+            GPUArrays.allowscalar(true)
+            @test Array(ig.state.state.V) == solve(net(held), alg; batch = B, progress = false).state.state.V
         end
-        @test V(input(both); batch = 2)[:, 1, :] == V(input((i, t) -> 1.0 * i))          # `f(i, t)` goes first, as before
-
-        # a function may hold arrays, which move to the device with the network
-        held = input((i, t, b) -> table[i, b])
-        ig = init(net(held; arch = StimDevice()), alg; batch = B)
-        @test ig.state.state.V isa JLArray
-        GPUArrays.allowscalar(false)
-        solve!(ig)
-        GPUArrays.allowscalar(true)
-        @test Array(ig.state.state.V) == solve(net(held), alg; batch = B, progress = false).state.state.V
+        # on the CPU a function keeps its arrays: a caller may change them between steps
+        gain = [1.0]
+        ig = init(net(FunctionalCurrent((i, t) -> gain[1])), alg)
+        step!(ig); before = copy(ig.state.state.V)
+        gain[1] = 5.0; step!(ig)
+        @test ig.state.state.V[1] - before[1] > 3 * before[1]
     end
-    # on the CPU a function keeps its arrays: a caller may change them between steps
-    gain = [1.0]
-    ig = init(net(FunctionalCurrent((i, t) -> gain[1])), alg)
-    step!(ig); before = copy(ig.state.state.V)
-    gain[1] = 5.0; step!(ig)
-    @test ig.state.state.V[1] - before[1] > 3 * before[1]
 end
 
-# The call that a function takes is settled once, from the methods it has when the stimulus is made.
-narrow(i, t::Float32) = 2.0f0                          # serves networks in Float32 alone
-narrow(i, t, b) = 3.0f0
-narrowmember(i, t::Float32, b) = 5.0f0 * b
-struct Growing end
-(::Growing)(i, t::Float32) = 4.0f0
-const GROWING = (FunctionalCurrent(Growing()), FunctionalKick(Growing()))
-(::Growing)(t) = 9.0f0                                 # comes too late to change them
-mixedform(t) = 9.0f0
-mixedform(i, t::Float32) = 2.0f0 * i
-struct Gain{T}                                         # its form depends on its float type
-    a::T
-end
-(g::Gain)(t::Float32) = g.a + t
-(g::Gain{Float32})(i, t::Float32) = i * g.a + t
-struct Stored{A}                                       # its form depends on where its array is
-    values::A
-end
-Adapt.@adapt_structure Stored
-(f::Stored{<:Array})(i, t) = f.values[1]
-(f::Stored)(t) = f.values[1]
-
-@testset "the call form of an input function" begin
+@testitem "the call form of an input function" setup = [Stimuli] begin
     m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
     net(s; arch = SARCH) = DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0f0, 1.0f0), stimuli = s, arch)
     itot(s; kw...) = solve(net(s), FixedStep(0.5f0); record = (; I = Trace(:itot)), progress = false, kw...).record.I.data
@@ -590,7 +660,7 @@ Adapt.@adapt_structure Stored
     @test itot(FunctionalCurrent(abs ∘ ((i, t, b) -> -1.0f0 * b)); batch = 2)[1, :, 1] == [1, 2]
 end
 
-@testset "an array with a page per member is refused" begin
+@testitem "an array with a page per member is refused" tags = [:fast] setup = [Stimuli] begin
     net(s) = DewdropNetwork(_slif(), 4; input = 0.0, tspan = (0.0, 1.0), stimuli = s)
     pages = fill(0.1, 4, 10, 2)
     for s in (TimedArray(pages), TimedArray(pages; as = :kick), InhomogeneousPoisson(pages; weight = 1.0)), kw in ((;), (; batch = 2))
@@ -598,60 +668,42 @@ end
     end
 end
 
-@testset "a rate table may be a view of an array on a device ($(nameof(typeof(rates))))" for rates in (
-        [1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0]', transpose([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0]),
-        PermutedDimsArray([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0], (2, 1)),
-        view([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0; 9.0f9 9.0f9]', :, 1:4),
-        PermutedDimsArray([1.0f0 2.0f0 1.0f0 0.0f0; 1.0f0 1.0f0 0.0f0 700.0f0], (1, 2)),
-        PermutedDimsArray(transpose([1.0f0 2.0f0 1.0f0 0.0f0; 1.0f0 1.0f0 0.0f0 700.0f0]), (2, 1)),
-    )
-    m = LIF(; τ = 1.0f0, EL = 0.0f0, Vθ = 10.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
-    start(rate, arch) = init(DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0, 2.0), arch, stimuli = InhomogeneousPoisson(rate; weight = 0.5f0)), FixedStep(1.0))
-    for integ in (start(rates, StimDevice()), adapt(JLArray, start(rates, SARCH)))
-        foreach(_ -> step!(integ), 1:3)                                # the third column is one step past the run
-        @test Array(integ.state.state.V) == foldl((g, _) -> (step!(g); g), 1:3; init = start(Matrix(rates), SARCH)).state.state.V
-        @test_throws "is too large" step!(integ)
+@testitem "a rate table may be a view of an array on a device" setup = [Stimuli] begin
+    @testset "a rate table may be a view of an array on a device ($(nameof(typeof(rates))))" for rates in (
+            [1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0]', transpose([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0]),
+            PermutedDimsArray([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0], (2, 1)),
+            view([1.0f0 1.0f0; 2.0f0 1.0f0; 1.0f0 0.0f0; 0.0f0 700.0f0; 9.0f9 9.0f9]', :, 1:4),
+            PermutedDimsArray([1.0f0 2.0f0 1.0f0 0.0f0; 1.0f0 1.0f0 0.0f0 700.0f0], (1, 2)),
+            PermutedDimsArray(transpose([1.0f0 2.0f0 1.0f0 0.0f0; 1.0f0 1.0f0 0.0f0 700.0f0]), (2, 1)),
+        )
+        m = LIF(; τ = 1.0f0, EL = 0.0f0, Vθ = 10.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
+        start(rate, arch) = init(DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0, 2.0), arch, stimuli = InhomogeneousPoisson(rate; weight = 0.5f0)), FixedStep(1.0))
+        for integ in (start(rates, StimDevice()), adapt(JLArray, start(rates, SARCH)))
+            foreach(_ -> step!(integ), 1:3)                                # the third column is one step past the run
+            @test Array(integ.state.state.V) == foldl((g, _) -> (step!(g); g), 1:3; init = start(Matrix(rates), SARCH)).state.state.V
+            @test_throws "is too large" step!(integ)
+        end
     end
 end
 
-# A stimulus of one's own may return numbers of any type, and a conductance its two values in any container.
-struct _Given{P, V} <: AbstractStimulus
-    value::V
-end
-_Given(point, value) = _Given{point, typeof(value)}(value)
-Dewdrop.stim_point(::Type{<:_Given{P}}) where {P} = Val(P)
-Dewdrop.stim_conductance(s::_Given, x) = s.value
-Dewdrop.stim_noise(s::_Given, x) = s.value
-struct _TwoValues                                      # has no `length`
-    g::Float64
-    i::Float64
-end
-Base.iterate(s::_TwoValues, k = 1) = k == 1 ? (s.g, 2) : k == 2 ? (s.i, 3) : nothing
-struct _Whole <: Dewdrop.AbstractNeuronModel           # its voltage advances to a whole number
-    EL::Float64
-end
-Dewdrop.float_type(::_Whole) = Float64
-Dewdrop.statevars(::Type{_Whole}) = (:V, :refrac)
-Dewdrop.membrane_step(::_Whole, V, gtot, itot, dt) = round(Int, V + dt * itot)
-Dewdrop.threshold(::_Whole, V) = V ≥ 1.2
-Dewdrop.threshold_voltage(::_Whole) = 1.2
-Dewdrop.reset_value(::_Whole) = 0.0
-Dewdrop.refractory(::_Whole) = 0.0
-
-@testset "a conductance is any two values ($(nameof(typeof(value))))" for value in (1 => 2.0, 1:2, [1.0, 2.0], _TwoValues(1.0, 2.0))
-    function run(value; kw...)
-        net = DewdropNetwork(_slif(), 4; input = 0.0, tspan = (0.0, 1.0), stimuli = _Given(:conductance, value))
-        integ = init(net, FixedStep(0.1); kw...)
-        foreach(_ -> step!(integ), 1:3)
-        return integ.state.state.V[1], @allocated step!(integ)
+@testitem "a conductance is any two values" setup = [Stimuli] begin
+    let
+        @testset "a conductance is any two values ($(nameof(typeof(value))))" for value in (1 => 2.0, 1:2, [1.0, 2.0], _TwoValues(1.0, 2.0))
+            function run(value; kw...)
+                net = DewdropNetwork(_slif(), 4; input = 0.0, tspan = (0.0, 1.0), stimuli = _Given(:conductance, value))
+                integ = init(net, FixedStep(0.1); kw...)
+                foreach(_ -> step!(integ), 1:3)
+                return integ.state.state.V[1], @allocated step!(integ)
+            end
+            for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+                @test first(run(value; kw...)) == first(run((1.0, 2.0); kw...))
+            end
+            @test last(run(value; backend = Fused())) == 0
+        end
     end
-    for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
-        @test first(run(value; kw...)) == first(run((1.0, 2.0); kw...))
-    end
-    @test last(run(value; backend = Fused())) == 0
 end
 
-@testset "noise keeps its fraction beside a voltage that is a whole number" begin
+@testitem "noise keeps its fraction beside a voltage that is a whole number" setup = [Stimuli] begin
     net = DewdropNetwork(_Whole(0.0), 1; input = 8.0, tspan = (0.0, 0.125), stimuli = _Given(:noise, 0.25))
     for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
         @test vec(solve(net, FixedStep(0.125); progress = false, kw...).spike_count) == [1]
@@ -659,7 +711,7 @@ end
     @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0)).spike_count) ≈ 1 / (1 + exp(-0.5))
 end
 
-@testset "a Float16 network takes values beyond the range of Float16" begin
+@testitem "a Float16 network takes values beyond the range of Float16" setup = [Stimuli] begin
     function V(T, parts)
         lif = LIF(; map(T, (; τ = 1 / 64, EL = 0, Vθ = 2000, Vr = 0, R = 1 / 1024, tref = 0))...)
         net = DewdropNetwork(lif, 1; input = 0.0, tspan = (0.0, 1 / 1024), parts...)

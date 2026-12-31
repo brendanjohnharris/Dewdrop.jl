@@ -1,14 +1,13 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
-
 # A CONNECTED network: presynaptic spikes drive postsynaptic neurons through the
 # synapse. Validated on a 2-neuron chain: neuron 1 is driven supra-threshold; neuron 2 has
 # NO external input and fires only via synaptic transmission from neuron 1, after the
 # conduction delay. This exercises the full chain scatter → ring buffer → deliver → synaptic
 # current → integrate.
-@testset "connected network: synaptic transmission" begin
+@testitem "connected network: synaptic transmission" tags = [:fast] begin
+    using Adapt
+
+    using JLArrays
+
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     dt, tend = 0.1, 300.0
     Iext = [0.5, 0.0]                                  # neuron 1 driven; neuron 2 silent alone

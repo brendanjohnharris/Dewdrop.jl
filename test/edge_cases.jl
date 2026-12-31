@@ -1,11 +1,8 @@
-using Dewdrop
-using Test
-
 # Robustness guards: an empty projection must be a no-op
 # rather than crash; the clock-driven engine cannot deliver a same-step (delay 0) synapse; and
 # the Poisson drive must reject a per-step mean λ = rate*dt past the sampler's underflow cliff
 # (the units trap that 1000×-overdrove the canonical Brunel AI drive).
-@testset "edge cases + correctness guards" begin
+@testitem "edge cases + correctness guards" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
 
     @testset "empty projection is a no-op (no crash)" begin
@@ -43,7 +40,7 @@ end
 # Each solve path reads a different subset of the keywords. Accepting one on the wrong path and doing
 # nothing with it is a silent misconfiguration: `solve(...; input = x)` without `batch` ignored `x`
 # entirely, and `batch = B` with `backend = ...` ran the megakernel regardless.
-@testset "keywords that do not apply to a path are refused" begin
+@testitem "keywords that do not apply to a path are refused" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     p = DewdropNetwork(m, 8; input = 5.0, tspan = (0.0, 20.0))
     @test_throws ArgumentError init(p, FixedStep(0.1); input = 40.0)              # batched-only data
@@ -57,7 +54,7 @@ end
     @test init(p, FixedStep(0.1); batch = 2, input = repeat([1.0 2.0], 8)) isa Dewdrop.BatchedIntegrator
 end
 
-@testset "fixed_prob checks its probability" begin
+@testitem "fixed_prob checks its probability" tags = [:fast] begin
     @test_throws ArgumentError fixed_prob(Dewdrop.CPU(), 8, 8, 1.5; weight = 1.0, delay = 1.0, seed = UInt64(1))
     @test_throws ArgumentError fixed_prob(Dewdrop.CPU(), 8, 8, -0.1; weight = 1.0, delay = 1.0, seed = UInt64(1))
     @test Dewdrop.nedges(fixed_prob(Dewdrop.CPU(), 8, 8, 1.0; weight = 1.0, delay = 1.0, seed = UInt64(1))) == 64
@@ -66,7 +63,7 @@ end
 
 # The scatters index the state and the delay ring by the connectome without bounds checks, so its size and
 # its indices have to fit the network before the first step. Only `init` is called: a run could crash.
-@testset "a connectome has to fit the network" begin
+@testitem "a connectome has to fit the network" begin
     N = 50
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     conn(npre, npost) = fixed_prob(Dewdrop.CPU(), npre, npost, 0.2; weight = 1.0, delay = steps(1), seed = UInt64(1))

@@ -1,30 +1,30 @@
-using Dewdrop
-using Test
-using Statistics
-using CairoMakie
-using Fathom
+@testitem "Vogels-Abbott COBA network (asynchronous-irregular)" begin
+    using Statistics
 
-set_theme!(fathom())
+    using CairoMakie
 
-# The Vogels & Abbott (2005) conductance-based (COBA) balanced network, the canonical
-# COBA SNN benchmark. 4000 LIF neurons (3200 E / 800 I), 2% connectivity, conductance-based
-# E (Erev=0, τ=5ms) and I (Erev=−80, τ=10ms) synapses with the original 6 nS / 67 nS quanta
-# (here as g/g_L ratios with R=1), held in the asynchronous-irregular state by a weak
-# background drive. The COBA dynamics give the hallmark irregular firing (CV-ISI ≈ 1).
+    using Fathom
 
-function mean_cv_isi(times, ids, N)
-    cvs = Float64[]
-    for i in 1:N
-        ts = sort(times[ids .== i])
-        length(ts) < 4 && continue
-        isi = diff(ts)
-        m = mean(isi)
-        m > 0 && push!(cvs, std(isi) / m)
+    set_theme!(fathom())
+
+    # The Vogels & Abbott (2005) conductance-based (COBA) balanced network, the canonical
+    # COBA SNN benchmark. 4000 LIF neurons (3200 E / 800 I), 2% connectivity, conductance-based
+    # E (Erev=0, τ=5ms) and I (Erev=−80, τ=10ms) synapses with the original 6 nS / 67 nS quanta
+    # (here as g/g_L ratios with R=1), held in the asynchronous-irregular state by a weak
+    # background drive. The COBA dynamics give the hallmark irregular firing (CV-ISI ≈ 1).
+
+    function mean_cv_isi(times, ids, N)
+        cvs = Float64[]
+        for i in 1:N
+            ts = sort(times[ids .== i])
+            length(ts) < 4 && continue
+            isi = diff(ts)
+            m = mean(isi)
+            m > 0 && push!(cvs, std(isi) / m)
+        end
+        return isempty(cvs) ? NaN : mean(cvs)
     end
-    return isempty(cvs) ? NaN : mean(cvs)
-end
 
-@testset "Vogels-Abbott COBA network (asynchronous-irregular)" begin
     arch = Dewdrop.CPU()
     N, NE, NI, ε = 4000, 3200, 800, 0.02
     m = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 5.0)

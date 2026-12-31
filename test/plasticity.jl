@@ -1,62 +1,65 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
+@testsnippet Plasticity begin
+    using Adapt
 
-# Event-driven pair-based STDP. A plastic projection carries its OWN mutable per-edge
-# weights (CSR-parallel, leaving the shared SparseCSR immutable) plus pre/post eligibility traces.
-# The weight update rides the existing edge-parallel scatter (per-edge, no atomics on the weight);
-# trace decay folds into :integrate and the bump into :propagate, so no new schedule phase is
-# needed and the decay→update→bump order falls out of the phase order. Plasticity uses ACTUAL
-# spike times (the conduction delay is transmission-only).
+    using JLArrays
 
-# Minimal STDP setup: a single edge pre→post, spikes driven by hand at controlled steps, running
-# only the trace decay (:integrate's _decay_all!) and the plastic :propagate (scatter + bump). This
-# isolates the weight rule, so Δw vs Δt is analytically exact.
-function stdp_pair_dw(rule, Δt_steps; w0 = 5.0, d = 1, dt = 1.0, pre = 1, post = 2)
-    m = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e6, Vr = -65.0, R = 1.0, tref = 0.0)  # never self-fires
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(pre, post, w0, d)]; npre = 2, npost = 2)
-    proj = Dewdrop.Projection(DeltaSynapse(), conn; plasticity = rule)
-    integ = init(DewdropNetwork(m, 2; input = 0.0, tspan = (0.0, 100.0), projection = proj), FixedStep(dt))
-    s0 = 40
-    n_pre, n_post = s0, s0 + Δt_steps
-    w_before = Array(integ.syns[1].weight)[1]
-    for n in 0:(s0 + abs(Δt_steps) + 5)
-        Dewdrop._decay_all!(integ.syns)               # decay traces (base too, harmless)
-        integ.spiked .= false
-        n == n_pre && (integ.spiked[pre] = true)
-        n == n_post && (integ.spiked[post] = true)
-        Dewdrop.run_phase!(Val(:propagate), integ)    # plastic scatter (weight update) + trace bump
-        integ.n += 1
+    # Event-driven pair-based STDP. A plastic projection carries its OWN mutable per-edge
+    # weights (CSR-parallel, leaving the shared SparseCSR immutable) plus pre/post eligibility traces.
+    # The weight update rides the existing edge-parallel scatter (per-edge, no atomics on the weight);
+    # trace decay folds into :integrate and the bump into :propagate, so no new schedule phase is
+    # needed and the decay→update→bump order falls out of the phase order. Plasticity uses ACTUAL
+    # spike times (the conduction delay is transmission-only).
+
+    # Minimal STDP setup: a single edge pre→post, spikes driven by hand at controlled steps, running
+    # only the trace decay (:integrate's _decay_all!) and the plastic :propagate (scatter + bump). This
+    # isolates the weight rule, so Δw vs Δt is analytically exact.
+    function stdp_pair_dw(rule, Δt_steps; w0 = 5.0, d = 1, dt = 1.0, pre = 1, post = 2)
+        m = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e6, Vr = -65.0, R = 1.0, tref = 0.0)  # never self-fires
+        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(pre, post, w0, d)]; npre = 2, npost = 2)
+        proj = Dewdrop.Projection(DeltaSynapse(), conn; plasticity = rule)
+        integ = init(DewdropNetwork(m, 2; input = 0.0, tspan = (0.0, 100.0), projection = proj), FixedStep(dt))
+        s0 = 40
+        n_pre, n_post = s0, s0 + Δt_steps
+        w_before = Array(integ.syns[1].weight)[1]
+        for n in 0:(s0 + abs(Δt_steps) + 5)
+            Dewdrop._decay_all!(integ.syns)               # decay traces (base too, harmless)
+            integ.spiked .= false
+            n == n_pre && (integ.spiked[pre] = true)
+            n == n_post && (integ.spiked[post] = true)
+            Dewdrop.run_phase!(Val(:propagate), integ)    # plastic scatter (weight update) + trace bump
+            integ.n += 1
+        end
+        return Array(integ.syns[1].weight)[1] - w_before, integ
     end
-    return Array(integ.syns[1].weight)[1] - w_before, integ
 end
 
-@testset "STDP: analytic exponential window (Δw vs Δt)" begin
-    rule = Dewdrop.STDP(; Aplus = 0.1, Aminus = 0.12, τplus = 20.0, τminus = 25.0, wmin = 0.0, wmax = 100.0)
-    dt = 1.0
-    for Δ in (1, 3, 5, 10, 20, 40)
-        dw, _ = stdp_pair_dw(rule, Δ; dt = dt)
-        @test dw ≈ rule.Aplus * exp(-Δ * dt / rule.τplus) rtol = 1.0e-5     # pre→post potentiates
+@testitem "STDP: analytic exponential window (Δw vs Δt)" tags = [:fast] setup = [Plasticity] begin
+    let
+        rule = Dewdrop.STDP(; Aplus = 0.1, Aminus = 0.12, τplus = 20.0, τminus = 25.0, wmin = 0.0, wmax = 100.0)
+        dt = 1.0
+        for Δ in (1, 3, 5, 10, 20, 40)
+            dw, _ = stdp_pair_dw(rule, Δ; dt = dt)
+            @test dw ≈ rule.Aplus * exp(-Δ * dt / rule.τplus) rtol = 1.0e-5     # pre→post potentiates
+        end
+        for Δ in (-1, -3, -5, -10, -20)
+            dw, _ = stdp_pair_dw(rule, Δ; dt = dt)
+            @test dw ≈ -rule.Aminus * exp(Δ * dt / rule.τminus) rtol = 1.0e-5    # post→pre depresses
+        end
+        # exact coincidence Δt = 0: both endpoints spike the same step -> potentiation reads the
+        # not-yet-bumped pre trace (0) and depression the not-yet-bumped post trace (0) -> no change
+        dw0, _ = stdp_pair_dw(rule, 0; dt = dt)
+        @test dw0 ≈ 0.0 atol = 1.0e-12
     end
-    for Δ in (-1, -3, -5, -10, -20)
-        dw, _ = stdp_pair_dw(rule, Δ; dt = dt)
-        @test dw ≈ -rule.Aminus * exp(Δ * dt / rule.τminus) rtol = 1.0e-5    # post→pre depresses
-    end
-    # exact coincidence Δt = 0: both endpoints spike the same step -> potentiation reads the
-    # not-yet-bumped pre trace (0) and depression the not-yet-bumped post trace (0) -> no change
-    dw0, _ = stdp_pair_dw(rule, 0; dt = dt)
-    @test dw0 ≈ 0.0 atol = 1.0e-12
 end
 
-@testset "STDP: delays are transmission-only (Δw independent of delay)" begin
+@testitem "STDP: delays are transmission-only (Δw independent of delay)" tags = [:fast] setup = [Plasticity] begin
     rule = Dewdrop.STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 100.0)
     dw1, _ = stdp_pair_dw(rule, 10; d = 1)
     dw5, _ = stdp_pair_dw(rule, 10; d = 7)
     @test dw1 ≈ dw5 rtol = 1.0e-12       # plasticity uses actual spike times, not delivery time
 end
 
-@testset "STDP: convergence + clamp to [wmin, wmax]" begin
+@testitem "STDP: convergence + clamp to [wmin, wmax]" tags = [:fast] setup = [Plasticity] begin
     # repeated potentiating pairs drive w up to wmax; repeated depressing pairs down to wmin
     pot = Dewdrop.STDP(; Aplus = 0.5, Aminus = 0.5, τplus = 20.0, τminus = 20.0, wmin = 1.0, wmax = 6.0)
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e6, Vr = -65.0, R = 1.0, tref = 0.0)
@@ -81,7 +84,7 @@ end
     @test Array(integ.syns[1].weight)[1] ≤ 6.0
 end
 
-@testset "STDP: mutable weight is separate; shared CSR immutable" begin
+@testitem "STDP: mutable weight is separate; shared CSR immutable" tags = [:fast] setup = [Plasticity] begin
     rule = Dewdrop.STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 100.0)
     conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 5.0, 1)]; npre = 2, npost = 2)
     dw, integ = stdp_pair_dw(rule, 10)
@@ -91,54 +94,58 @@ end
     @test Array(integ.syns[1].weight)[1] != 5.0
 end
 
-@testset "STDP: CPU broadcast ≡ JLArray fused (learned weights + spikes)" begin
-    # a small recurrent net that actually fires, with plastic synapses; the fused megakernel decays
-    # the traces in-kernel and the plastic scatter updates the weights; both must match the CPU
-    # broadcast path bit-for-bit (exactly-representable weights -> order-independent atomic deposit).
-    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
-    rule = Dewdrop.STDP(; Aplus = 0.5, Aminus = 0.25, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 64.0)
-    edges = [(i, mod(i, 8) + 1, 4.0, 1) for i in 1:8]      # ring of 8, exact weights
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), edges; npre = 8, npost = 8)
-    proj = Dewdrop.Projection(DeltaSynapse(), conn; plasticity = rule)
-    prob = DewdropNetwork(m, 8; input = 30.0, tspan = (0.0, 300.0), projection = proj)   # supra-threshold
-    cpu = init(prob, FixedStep(0.1))
-    gpu = adapt(JLArray, init(prob, FixedStep(0.1)))
-    for _ in 1:3000
-        step!(cpu); step!(gpu)
-    end
-    @test sum(cpu.spike_count) > 0
-    @test Array(gpu.spike_count) == cpu.spike_count
-    @test Array(gpu.syns[1].weight) ≈ Array(cpu.syns[1].weight)
-    @test Array(cpu.syns[1].weight) != conn.weight        # weights actually moved
+@testitem "STDP: CPU broadcast ≡ JLArray fused (learned weights + spikes)" tags = [:fast] setup = [Plasticity] begin
+    let
+        # a small recurrent net that actually fires, with plastic synapses; the fused megakernel decays
+        # the traces in-kernel and the plastic scatter updates the weights; both must match the CPU
+        # broadcast path bit-for-bit (exactly-representable weights -> order-independent atomic deposit).
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+        rule = Dewdrop.STDP(; Aplus = 0.5, Aminus = 0.25, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 64.0)
+        edges = [(i, mod(i, 8) + 1, 4.0, 1) for i in 1:8]      # ring of 8, exact weights
+        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), edges; npre = 8, npost = 8)
+        proj = Dewdrop.Projection(DeltaSynapse(), conn; plasticity = rule)
+        prob = DewdropNetwork(m, 8; input = 30.0, tspan = (0.0, 300.0), projection = proj)   # supra-threshold
+        cpu = init(prob, FixedStep(0.1))
+        gpu = adapt(JLArray, init(prob, FixedStep(0.1)))
+        for _ in 1:3000
+            step!(cpu); step!(gpu)
+        end
+        @test sum(cpu.spike_count) > 0
+        @test Array(gpu.spike_count) == cpu.spike_count
+        @test Array(gpu.syns[1].weight) ≈ Array(cpu.syns[1].weight)
+        @test Array(cpu.syns[1].weight) != conn.weight        # weights actually moved
 
-    # allocation-free plastic step
-    warm = init(prob, FixedStep(0.1)); step!(warm)
-    @test @allocated(step!(warm)) == 0
+        # allocation-free plastic step
+        warm = init(prob, FixedStep(0.1)); step!(warm)
+        @test @allocated(step!(warm)) == 0
+    end
 end
 
 # Learned weights can exceed the initial ones by orders of magnitude, while the range of the delay ring is fixed at `init`.
-@testset "STDP: the delay ring holds the largest weights ($T, rule in $R, wmin = $lo, wmax = $hi)" for (T, R) in
-        ((Float32, Float32), (Float64, Float64), (Float64, Float16)),
-        (lo, hi) in ((0.0, 5.0), (-5.0, 2.0), (-Inf, Inf), (0.0, Inf), (0.0, 1.0e30))
+@testitem "STDP: the delay ring holds the largest weights" setup = [Plasticity] begin
+    @testset "STDP: the delay ring holds the largest weights ($T, rule in $R, wmin = $lo, wmax = $hi)" for (T, R) in
+            ((Float32, Float32), (Float64, Float64), (Float64, Float16)),
+            (lo, hi) in ((0.0, 5.0), (-5.0, 2.0), (-Inf, Inf), (0.0, Inf), (0.0, 1.0e30))
 
-    N, d = 30, 5
-    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
-    rule = STDP(; Aplus = R(0.1), Aminus = R(0.12), τplus = R(20), τminus = R(20), wmin = R(lo), wmax = R(hi))
-    for w₀ in (0.0, 1.0e-4, 1.0e-3, 1.0)
-        conn = Dewdrop.fixed_prob(Dewdrop.CPU(), N, N, 1.0; weight = T(w₀), delay = steps(d), seed = UInt64(1), allow_self = false)
-        prob = DewdropNetwork(m, N; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
-        syn = init(prob, FixedStep(T(0.1))).syns[1]
-        for bound in (syn.rule.wmin, syn.rule.wmax)
-            abs(bound) > 5 && @test min(2.0^19 * rule.Aminus, floatmax(R)) ≤ abs(bound) < Inf       # what the ring can hold
-            syn.weight .= bound                                                      # on every synapse, and all neurons spike at once
-            Dewdrop.plastic_scatter!(syn, trues(N), 0)
-            @test Dewdrop.collect_due!(syn.base.buf, d) ≈ fill((N - 1) * T(bound), N)
+        N, d = 30, 5
+        m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
+        rule = STDP(; Aplus = R(0.1), Aminus = R(0.12), τplus = R(20), τminus = R(20), wmin = R(lo), wmax = R(hi))
+        for w₀ in (0.0, 1.0e-4, 1.0e-3, 1.0)
+            conn = Dewdrop.fixed_prob(Dewdrop.CPU(), N, N, 1.0; weight = T(w₀), delay = steps(d), seed = UInt64(1), allow_self = false)
+            prob = DewdropNetwork(m, N; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
+            syn = init(prob, FixedStep(T(0.1))).syns[1]
+            for bound in (syn.rule.wmin, syn.rule.wmax)
+                abs(bound) > 5 && @test min(2.0^19 * rule.Aminus, floatmax(R)) ≤ abs(bound) < Inf       # what the ring can hold
+                syn.weight .= bound                                                      # on every synapse, and all neurons spike at once
+                Dewdrop.plastic_scatter!(syn, trues(N), 0)
+                @test Dewdrop.collect_due!(syn.base.buf, d) ≈ fill((N - 1) * T(bound), N)
+            end
+            (isfinite(hi) && hi < 1.0e30) && @test (syn.rule.wmin, syn.rule.wmax) === (R(lo), R(hi))
         end
-        (isfinite(hi) && hi < 1.0e30) && @test (syn.rule.wmin, syn.rule.wmax) === (R(lo), R(hi))
     end
 end
 
-@testset "STDP: the limit of the delay ring stays above the starting weights" begin
+@testitem "STDP: the limit of the delay ring stays above the starting weights" tags = [:fast] setup = [Plasticity] begin
     # one neuron with 2000 synapses, all but one silent, and no plasticity that would make room for more
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(i, 1, i == 2 ? 1.0 : 0.0, 1) for i in 1:2000]; npre = 2000, npost = 2000)
@@ -153,7 +160,7 @@ end
     end
 end
 
-@testset "STDP: a rule may hold whole numbers" begin
+@testitem "STDP: a rule may hold whole numbers" setup = [Plasticity] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 20, 20, 0.5; weight = 3.0, delay = steps(2), seed = UInt64(1))
     function learnt(plasticity)
@@ -164,88 +171,94 @@ end
     @test learnt(STDP(1, 1, 20, 20, 0, 5)) == learnt(STDP(1.0, 1.0, 20.0, 20.0, 0.0, 5.0))
 end
 
-@testset "STDP: a weak synapse arrives beside many strong ones ($T, wmax = $wmax)" for T in (Float32, Float64), wmax in (Inf, 2.0)
-    # 1025 synapses onto one neuron, all of weight 1 but the first, which alone transmits
-    K = 1025
-    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
-    rule = STDP(; Aplus = T(0.01), Aminus = T(0.01), τplus = T(20), τminus = T(20), wmin = T(-wmax), wmax = T(wmax))
-    for (w, rtol) in ((1.0e-3, 1.0e-6), (1.0e-6, 1.0e-3), (1.0e-8, 0.05))
-        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(j, K + 1, T(j == 1 ? w : 1), 1) for j in 1:K]; npre = K + 1, npost = K + 1)
-        prob = DewdropNetwork(m, K + 1; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
-        syn = init(prob, FixedStep(T(0.1))).syns[1]
-        Dewdrop.plastic_scatter!(syn, (1:(K + 1)) .== 1, 0)
-        @test Dewdrop.collect_due!(syn.base.buf, 1)[K + 1] ≈ w rtol = rtol
+@testitem "STDP: a weak synapse arrives beside many strong ones" tags = [:fast] setup = [Plasticity] begin
+    @testset "STDP: a weak synapse arrives beside many strong ones ($T, wmax = $wmax)" for T in (Float32, Float64), wmax in (Inf, 2.0)
+        # 1025 synapses onto one neuron, all of weight 1 but the first, which alone transmits
+        K = 1025
+        m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
+        rule = STDP(; Aplus = T(0.01), Aminus = T(0.01), τplus = T(20), τminus = T(20), wmin = T(-wmax), wmax = T(wmax))
+        for (w, rtol) in ((1.0e-3, 1.0e-6), (1.0e-6, 1.0e-3), (1.0e-8, 0.05))
+            conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(j, K + 1, T(j == 1 ? w : 1), 1) for j in 1:K]; npre = K + 1, npost = K + 1)
+            prob = DewdropNetwork(m, K + 1; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
+            syn = init(prob, FixedStep(T(0.1))).syns[1]
+            Dewdrop.plastic_scatter!(syn, (1:(K + 1)) .== 1, 0)
+            @test Dewdrop.collect_due!(syn.base.buf, 1)[K + 1] ≈ w rtol = rtol
+        end
     end
 end
 
-@testset "STDP: synapses grown from $w₀ act like strong ones" for w₀ in (1.0, 1.0e-3, 1.0e-4)
-    # 30 identical neurons spike in synchrony and strengthen every synapse to `wmax`
-    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
-    function start(weight, plasticity; backend = Serial())
-        conn = Dewdrop.fixed_prob(Dewdrop.CPU(), 30, 30, 1.0; weight, delay = steps(5), seed = UInt64(1), allow_self = false)
-        projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity)
-        return init(DewdropNetwork(m, 30; input = 30.0, tspan = (0.0, 400.0), projection), FixedStep(0.1); backend)
-    end
-    function extremes!(integ, Isyn)                         # the lowest current of the run and the highest at its end
-        lowest = highest = 0.0
-        for n in 1:4000
-            step!(integ)
-            lowest = min(lowest, minimum(Isyn))
-            n > 3500 && (highest = max(highest, maximum(Isyn)))
+@testitem "STDP: synapses grown from small weights act like strong ones" setup = [Plasticity] begin
+    @testset "STDP: synapses grown from $w₀ act like strong ones" for w₀ in (1.0, 1.0e-3, 1.0e-4)
+        # 30 identical neurons spike in synchrony and strengthen every synapse to `wmax`
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+        function start(weight, plasticity; backend = Serial())
+            conn = Dewdrop.fixed_prob(Dewdrop.CPU(), 30, 30, 1.0; weight, delay = steps(5), seed = UInt64(1), allow_self = false)
+            projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity)
+            return init(DewdropNetwork(m, 30; input = 30.0, tspan = (0.0, 400.0), projection), FixedStep(0.1); backend)
         end
-        return lowest, highest
-    end
+        function extremes!(integ, Isyn)                         # the lowest current of the run and the highest at its end
+            lowest = highest = 0.0
+            for n in 1:4000
+                step!(integ)
+                lowest = min(lowest, minimum(Isyn))
+                n > 3500 && (highest = max(highest, maximum(Isyn)))
+            end
+            return lowest, highest
+        end
 
-    strong = start(5.0, nothing)
-    expected = extremes!(strong, strong.syns[1].acc.Isyn)
-    rule = STDP(; Aplus = 1.0, Aminus = 0.0, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 5.0)
-    for integ in (start(w₀, rule), start(w₀, rule; backend = Fused()), adapt(JLArray, start(w₀, rule)))
-        @test all(extremes!(integ, integ.syns[1].base.acc.Isyn) .≈ expected)
-        @test all(==(5.0), Array(integ.syns[1].weight))
+        strong = start(5.0, nothing)
+        expected = extremes!(strong, strong.syns[1].acc.Isyn)
+        rule = STDP(; Aplus = 1.0, Aminus = 0.0, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 5.0)
+        for integ in (start(w₀, rule), start(w₀, rule; backend = Fused()), adapt(JLArray, start(w₀, rule)))
+            @test all(extremes!(integ, integ.syns[1].base.acc.Isyn) .≈ expected)
+            @test all(==(5.0), Array(integ.syns[1].weight))
+        end
     end
 end
 
 # Short-term depression. A presynaptic spike transmits `w·x` and then depletes `x ← (1 - U)·x`, which recovers as
 # `ẋ = (1 - x)/τD`. Neuron 1 fires every `tref + dt` (its input crosses threshold in one step), and neuron 2 has no
 # input, so `V₂` is a sum of decaying kicks whose sizes follow from that recursion alone.
-@testset "STD: closed-form depression of a regular spike train" begin
-    U, τD, τ, w, d, dt, nsteps = 0.4, 50.0, 20.0, 2.0, 3, 1.0, 400
-    m = LIF(; τ, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 9.0)
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, w, d)]; npre = 2, npost = 2)
-    prob = DewdropNetwork(
-        m, 2; input = [1.0e6, 0.0], tspan = (0.0, nsteps * dt),
-        projection = Projection(DeltaSynapse(), conn; plasticity = STD(; U, τD))
-    )
-    rec = (spikes = Spikes(), V = Trace(:V))
+@testitem "STD: closed-form depression of a regular spike train" setup = [Plasticity] begin
+    let
+        U, τD, τ, w, d, dt, nsteps = 0.4, 50.0, 20.0, 2.0, 3, 1.0, 400
+        m = LIF(; τ, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 9.0)
+        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, w, d)]; npre = 2, npost = 2)
+        prob = DewdropNetwork(
+            m, 2; input = [1.0e6, 0.0], tspan = (0.0, nsteps * dt),
+            projection = Projection(DeltaSynapse(), conn; plasticity = STD(; U, τD))
+        )
+        rec = (spikes = Spikes(), V = Trace(:V))
 
-    Δ = 10                                                                    # steps between spikes
-    fired = 1:Δ:nsteps
-    x = accumulate((x, _) -> 1 - (1 - (1 - U) * x) * exp(-Δ * dt / τD), fired[2:end]; init = 1.0)
-    pushfirst!(x, 1.0)                                                        # the resource each spike finds
-    V₂ = [sum(w * x[j] * exp(-(k - (s + d) + 1) * dt / τ) for (j, s) in pairs(fired) if s + d ≤ k; init = 0.0) for k in 1:nsteps]
+        Δ = 10                                                                    # steps between spikes
+        fired = 1:Δ:nsteps
+        x = accumulate((x, _) -> 1 - (1 - (1 - U) * x) * exp(-Δ * dt / τD), fired[2:end]; init = 1.0)
+        pushfirst!(x, 1.0)                                                        # the resource each spike finds
+        V₂ = [sum(w * x[j] * exp(-(k - (s + d) + 1) * dt / τ) for (j, s) in pairs(fired) if s + d ≤ k; init = 0.0) for k in 1:nsteps]
 
-    for backend in (Serial(), Fused())
-        sol = solve(prob, FixedStep(dt); record = rec, backend)
-        @test findall(sol.record.spikes.data[1, :]) == fired
-        @test maximum(abs, sol.record.V.data[2, :] .- V₂) < 1.0e-9
-        # periodic steady state: x* = (1 - e)/(1 - (1 - U)·e) with e = exp(-Δ/τD)
-        e = exp(-Δ * dt / τD)
-        peak = w * (1 - e) / (1 - (1 - U) * e) * exp(-dt / τ) / (1 - exp(-Δ * dt / τ))
-        @test maximum(sol.record.V.data[2, (end - Δ + 1):end]) ≈ peak rtol = 1.0e-6
+        for backend in (Serial(), Fused())
+            sol = solve(prob, FixedStep(dt); record = rec, backend)
+            @test findall(sol.record.spikes.data[1, :]) == fired
+            @test maximum(abs, sol.record.V.data[2, :] .- V₂) < 1.0e-9
+            # periodic steady state: x* = (1 - e)/(1 - (1 - U)·e) with e = exp(-Δ/τD)
+            e = exp(-Δ * dt / τD)
+            peak = w * (1 - e) / (1 - (1 - U) * e) * exp(-dt / τ) / (1 - exp(-Δ * dt / τ))
+            @test maximum(sol.record.V.data[2, (end - Δ + 1):end]) ≈ peak rtol = 1.0e-6
+        end
+
+        # batched: the resource is per member (neuron 1 of the second member never fires)
+        b = solve(prob, FixedStep(dt); record = rec, batch = 2, input = [1.0e6 0.0; 0.0 0.0])
+        @test maximum(abs, b.record.V.data[2, 1, :] .- V₂) < 1.0e-9
+        @test all(iszero, b.record.V.data[:, 2, :])
+
+        # device scatter; the weights are never written, only the resource
+        gpu = adapt(JLArray, init(prob, FixedStep(dt); record = rec))
+        @test maximum(abs, solve!(gpu).record.V.data[2, :] .- V₂) < 1.0e-9
+        @test Array(gpu.syns[1].weight) == [w]
     end
-
-    # batched: the resource is per member (neuron 1 of the second member never fires)
-    b = solve(prob, FixedStep(dt); record = rec, batch = 2, input = [1.0e6 0.0; 0.0 0.0])
-    @test maximum(abs, b.record.V.data[2, 1, :] .- V₂) < 1.0e-9
-    @test all(iszero, b.record.V.data[:, 2, :])
-
-    # device scatter; the weights are never written, only the resource
-    gpu = adapt(JLArray, init(prob, FixedStep(dt); record = rec))
-    @test maximum(abs, solve!(gpu).record.V.data[2, :] .- V₂) < 1.0e-9
-    @test Array(gpu.syns[1].weight) == [w]
 end
 
-@testset "STD: refuses what it cannot run" begin
+@testitem "STD: refuses what it cannot run" tags = [:fast] setup = [Plasticity] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     net(npre) = DewdropNetwork(
         m, 2; input = 0.0, tspan = (0.0, 1.0),
@@ -256,7 +269,7 @@ end
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted, batch = 2)
 end
 
-@testset "integer parameters of a plasticity rule become floats" begin
+@testitem "integer parameters of a plasticity rule become floats" tags = [:fast] setup = [Plasticity] begin
     p = (; Aplus = 1, Aminus = 2, τplus = 20, τminus = 30)
     @test STDP(; p...) === STDP(; map(Float64, p)...)
     @test STDP(; p..., wmin = 0, wmax = 5) === STDP(; p..., wmin = 0.0, wmax = 5.0)
@@ -269,7 +282,7 @@ end
     @test STD() isa STD{Float64}
 end
 
-@testset "STDP: a network without neurons runs" begin
+@testitem "STDP: a network without neurons runs" tags = [:fast] setup = [Plasticity] begin
     rule = STDP(; Aplus = 0.01, Aminus = 0.01, τplus = 20.0, τminus = 20.0)
     none = SparseCSR(Dewdrop.CPU(), Tuple{Int, Int, Float64, Int}[]; npre = 0, npost = 0)
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)

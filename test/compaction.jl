@@ -1,27 +1,30 @@
-using Dewdrop
-using Test
-using JLArrays
-using GPUArrays
-using Adapt: adapt
+@testsnippet Compaction begin
+    using JLArrays
 
-# Compacted scatter (src/Compaction.jl): the opt-in device fast path that processes only ACTIVE
-# synapses (compactify spiking neurons → 2-level launch over active×maxdeg). It must deposit the
-# SAME set of contributions as the edge-parallel scatter. With exactly-representable weights the
-# ring accumulation is order-independent, so compacted == edge == the serial CPU reference
-# BIT-FOR-BIT. No GPU needed: JLArrays routes the device step through the compacted path, and
-# allowscalar(false) proves the `na` host read uses a bulk copy (not a scalar index).
+    using GPUArrays
 
-const ARCH = Dewdrop.CPU()
-_lif() = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+    using Adapt: adapt
 
-# run a problem under JLArrays with a given scatter mode (→ JLBackend → the device step)
-function _jl_run(prob, alg; scatter, kw...)
-    ig = adapt(JLArray, Dewdrop.init(prob, alg; scatter = scatter, kw...))
-    Dewdrop.solve!(ig)
-    return Dewdrop.DewdropSolution(ig)
+    # Compacted scatter (src/Compaction.jl): the opt-in device fast path that processes only ACTIVE
+    # synapses (compactify spiking neurons → 2-level launch over active×maxdeg). It must deposit the
+    # SAME set of contributions as the edge-parallel scatter. With exactly-representable weights the
+    # ring accumulation is order-independent, so compacted == edge == the serial CPU reference
+    # BIT-FOR-BIT. No GPU needed: JLArrays routes the device step through the compacted path, and
+    # allowscalar(false) proves the `na` host read uses a bulk copy (not a scalar index).
+
+    const ARCH = Dewdrop.CPU()
+
+    _lif() = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+
+    # run a problem under JLArrays with a given scatter mode (→ JLBackend → the device step)
+    function _jl_run(prob, alg; scatter, kw...)
+        ig = adapt(JLArray, Dewdrop.init(prob, alg; scatter = scatter, kw...))
+        Dewdrop.solve!(ig)
+        return Dewdrop.DewdropSolution(ig)
+    end
 end
 
-@testset "compacted scatter" begin
+@testitem "compacted scatter" setup = [Compaction] begin
     GPUArrays.allowscalar(false)
 
     @testset "compacted ≡ edge ≡ CPU reference (delta E/I + drive, exact weights)" begin
@@ -153,7 +156,7 @@ end
     end
 end
 
-@testset "a batch without members steps with either scatter" begin
+@testitem "a batch without members steps with either scatter" tags = [:fast] setup = [Compaction] begin
     conn = fixed_prob(ARCH, 4, 4, 0.5; weight = 1.0, delay = steps(1), seed = 1)
     net = DewdropNetwork(_lif(), 4; input = 30.0, tspan = (0.0, 5.0), projection = Projection(DeltaSynapse(), conn))
     for scatter in (:edge, :compacted)

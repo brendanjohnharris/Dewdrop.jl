@@ -1,18 +1,17 @@
-using Dewdrop
-using Test
+@testsnippet Networkspec begin
+    # Deferred network spec (src/NetworkSpec.jl): an immutable, run-parameter-free description that
+    # materialises into a `DewdropNetwork` only at solve time, when `dt`/`tspan` are known. Two reps under
+    # `AbstractNetworkSpec`: `freeze(builder)` (structured) and `defer(constructor; kw...)` (thunk).
+    # Behaviour: `materialize(spec, FixedStep(dt); tspan)` is a pure (spec, run-params) → DewdropNetwork, and
+    # `solve(spec, …)` is bit-identical to solving the materialised network.
 
-# Deferred network spec (src/NetworkSpec.jl): an immutable, run-parameter-free description that
-# materialises into a `DewdropNetwork` only at solve time, when `dt`/`tspan` are known. Two reps under
-# `AbstractNetworkSpec`: `freeze(builder)` (structured) and `defer(constructor; kw...)` (thunk).
-# Behaviour: `materialize(spec, FixedStep(dt); tspan)` is a pure (spec, run-params) → DewdropNetwork, and
-# `solve(spec, …)` is bit-identical to solving the materialised network.
+    _lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
 
-_lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    # a deferred build function: takes the captured kwargs PLUS the injected `tspan`/`dt` (it may ignore dt)
+    _mknet(; n, I, tspan, dt) = DewdropNetwork(_lif(), n; input = I, tspan = tspan)
+end
 
-# a deferred build function: takes the captured kwargs PLUS the injected `tspan`/`dt` (it may ignore dt)
-_mknet(; n, I, tspan, dt) = DewdropNetwork(_lif(), n; input = I, tspan = tspan)
-
-@testset "network spec (deferred materialisation)" begin
+@testitem "network spec (deferred materialisation)" setup = [Networkspec] begin
     @testset "freeze(builder): materialise ≡ build; solve ≡ built solve (bit-identical)" begin
         mk() = (
             nb = network(; tspan = (0.0, 50.0));
@@ -89,7 +88,7 @@ _mknet(; n, I, tspan, dt) = DewdropNetwork(_lif(), n; input = I, tspan = tspan)
     end
 end
 
-@testset "delay in physical time (ms), resolved at the solve dt" begin
+@testitem "delay in physical time (ms), resolved at the solve dt" tags = [:fast] setup = [Networkspec] begin
     mk(d) = (
         nb = network(; tspan = (0.0, 20.0)); population!(nb, :E, _lif(), 4; input = 0.3);
         project!(nb, :E => :E, DeltaSynapse(); p = 1.0, weight = 0.0, delay = d, seed = UInt64(1), allow_self = true);
@@ -111,7 +110,7 @@ end
     end
 end
 
-@testset "post-build connectivity adjust hook" begin
+@testitem "post-build connectivity adjust hook" tags = [:fast] setup = [Networkspec] begin
     nb = network(; tspan = (0.0, 20.0))
     population!(nb, :E, _lif(), 5; input = 0.3)
     population!(nb, :I, _lif(), 5; input = 0.3)
@@ -155,7 +154,7 @@ end
 end
 
 # `adjust` works in place, so on a prebuilt connectome it used to rescale the caller's arrays at every build.
-@testset "adjust leaves a prebuilt connectome alone" begin
+@testitem "adjust leaves a prebuilt connectome alone" tags = [:fast] setup = [Networkspec] begin
     conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 3, 1.0, 1), (2, 4, 1.0, 1)]; npre = 4, npost = 4)
     function wired(; kw...)
         nb = network(; tspan = (0.0, 50.0))
@@ -175,7 +174,7 @@ end
     @test build(wired()).projections[1].conn.weight === conn.weight   # without a hook there is nothing to copy
 end
 
-@testset "a frozen network keeps the arrays it was given" begin
+@testitem "a frozen network keeps the arrays it was given" tags = [:fast] setup = [Networkspec] begin
     lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
     input, Vθ, drive = [25.0, 30.0], [-50.0, -52.0], [0.0, 5.0]
     conn = SparseCSR(CPU(), [(1, 2, 1.0, 1)]; npre = 2, npost = 2)

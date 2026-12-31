@@ -1,9 +1,12 @@
-using Dewdrop
-using Test
-using Statistics
-using Adapt
-using JLArrays
-using GPUArrays
+@testsnippet Recording begin
+    using Statistics
+
+    using Adapt
+
+    using JLArrays
+
+    using GPUArrays
+end
 
 # The monitor (recording) framework. `record = (name = spec, ...)` materialises a
 # NamedTuple of monitors that stage into arch-resident window buffers flushed to host stores;
@@ -11,7 +14,7 @@ using GPUArrays
 # Spikes (raster), Aggregate (a scalar reduction per step), Probe (an arbitrary function), each
 # optionally over a unit subset and/or strided. The `:record` slot runs after `:reset`, so
 # traces are the post-reset state.
-@testset "monitor (recording) framework" begin
+@testitem "monitor (recording) framework" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     dt, tend = 0.1, 100.0
     prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, tend))      # supra-rheobase
@@ -211,7 +214,7 @@ end
 # The reducer becomes a type parameter and the two paths disagree on an unsupported one: the CPU
 # `_finalize` has no method (a MethodError mid-solve) while the GPU kernel tests only `R === :mean`,
 # so anything else silently computes a SUM. Refuse it where it is written instead.
-@testset "Aggregate validates its reducer" begin
+@testitem "Aggregate validates its reducer" tags = [:fast] setup = [Recording] begin
     @test Aggregate(Trace(:V), :sum).reducer === :sum
     @test Aggregate(Trace(:V), sum).reducer === :sum
     @test Aggregate(Trace(:V), :mean).reducer === :mean
@@ -221,7 +224,7 @@ end
 
 # The device aggregate is a real parallel reduction into a scratch slot, then a one-element fold into
 # the open column. Sizes below and above one workgroup exercise both regimes, binned and not.
-@testset "device aggregate reduction matches the CPU reduction" begin
+@testitem "device aggregate reduction matches the CPU reduction" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     rec() = (
         rate = Aggregate(Spikes(), sum), mv = Aggregate(Trace(:V), :mean),
@@ -240,7 +243,7 @@ end
 
 # The fused step keeps the accumulators in registers, so their array stores exist only for the
 # monitors that read them back. Eliding those stores must not change what a recording sees.
-@testset ":itot/:gtot are materialised exactly when recorded" begin
+@testitem ":itot/:gtot are materialised exactly when recorded" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 64; input = 0.5, tspan = (0.0, 20.0))
     for bk in (Serial(), Fused(), Dewdrop.Auto())
@@ -264,14 +267,14 @@ end
 
 # `Aggregate` reduces over the units of a per-unit source. `Probe` carries `every`/`bin` too, so the
 # stride check alone admitted it and it died later on `inner.of`, a field `Probe` does not have.
-@testset "Aggregate rejects a non-per-unit inner spec" begin
+@testitem "Aggregate rejects a non-per-unit inner spec" tags = [:fast] setup = [Recording] begin
     @test_throws ArgumentError Aggregate(Probe(integ -> integ.itot; n = 1), :mean)
     @test Aggregate(Trace(:V), :mean) isa Aggregate          # the supported inners still construct
     @test Aggregate(Spikes(), :sum) isa Aggregate
 end
 
 # A monitor reads the state at the indices `of`, in a batch without a bounds check.
-@testset "a monitor selects neurons of the network" begin
+@testitem "a monitor selects neurons of the network" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 100.0))
     start(spec; kw...) = init(prob, FixedStep(0.1); record = (r = spec,), kw...)
@@ -290,7 +293,7 @@ end
 end
 
 # The stores are sized for the run at `init`. A step past its end is refused if one of them has no column for it.
-@testset "a step past the end needs room in the monitors" begin
+@testitem "a step past the end needs room in the monitors" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob(tend) = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, tend))
     function take(k; kw...)                                  # `k` steps of a run of 10
@@ -318,7 +321,7 @@ end
     @test_throws "cannot take step 11" step!(probe)
 end
 
-@testset "a trace of a projection is checked at init" begin
+@testitem "a trace of a projection is checked at init" tags = [:fast] setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 4, 4, 0.5; weight = 1.0, delay = steps(1), seed = 1)
     net = DewdropNetwork(m, 4; input = 0.0, tspan = (0.0, 1.0), projection = Projection(DeltaSynapse(), conn))

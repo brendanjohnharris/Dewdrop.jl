@@ -1,29 +1,35 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
+@testsnippet Show begin
+    using Adapt
 
-# Hierarchical `show` (src/Show.jl): every Dewdrop object renders cleanly in the REPL, reflecting
-# the structure it actually has: a leaf model as a flat parameter sheet, a composite model or a
-# whole network/solution as an indented tree. All assertions use `:color => false` for deterministic,
-# escape-code-free strings, and lean on robust substrings (not exact column positions).
+    using JLArrays
 
-rich(x) = sprint((io, y) -> show(io, MIME"text/plain"(), y), x; context = :color => false)
-flat(x) = sprint(show, x; context = :color => false)          # the compact 2-arg form
+    # Hierarchical `show` (src/Show.jl): every Dewdrop object renders cleanly in the REPL, reflecting
+    # the structure it actually has: a leaf model as a flat parameter sheet, a composite model or a
+    # whole network/solution as an indented tree. All assertions use `:color => false` for deterministic,
+    # escape-code-free strings, and lean on robust substrings (not exact column positions).
 
-# a @neuron-defined model must be declared at top level (structs can't be defined inside a testset)
-@neuron _ShowLIF begin
-    @parameters τ = 20.0 EL = -60.0 Vθ = -50.0 Vr = -60.0 R = 1.0 tref = 5.0
-    @state V refrac
-    @asymptote EL + R * I
-    @resistance R
-    @timeconstant τ
-    @threshold V ≥ Vθ
-    @reset Vr
-    @refractory tref
+    rich(x) = sprint((io, y) -> show(io, MIME"text/plain"(), y), x; context = :color => false)
+
+    flat(x) = sprint(show, x; context = :color => false)          # the compact 2-arg form
+
+    # a @neuron-defined model must be declared at top level (structs can't be defined inside a testset)
+    @neuron _ShowLIF begin
+        @parameters τ = 20.0 EL = -60.0 Vθ = -50.0 Vr = -60.0 R = 1.0 tref = 5.0
+        @state V refrac
+        @asymptote EL + R * I
+        @resistance R
+        @timeconstant τ
+        @threshold V ≥ Vθ
+        @reset Vr
+        @refractory tref
+    end
+
+    _lif5() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+
+    _lifS() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
 end
 
-@testset "show (models, synapses, composites)" begin
+@testitem "show (models, synapses, composites)" setup = [Show] begin
     @testset "leaf neuron model: aligned params + units + state footer" begin
         m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
         s = rich(m)
@@ -125,9 +131,7 @@ end
     end
 end
 
-_lif5() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-
-@testset "show (network, builder, solution)" begin
+@testitem "show (network, builder, solution)" setup = [Show] begin
     @testset "DewdropNetwork: populations + projections tree, recovered labels" begin
         conn = fixed_prob(
             Dewdrop.CPU(), 5, 5, 1.0; weight = 0.5, delay = steps(1), seed = UInt64(1),
@@ -207,9 +211,7 @@ _lif5() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref 
     end
 end
 
-_lifS() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-
-@testset "show (batching + delay types)" begin
+@testitem "show (batching + delay types)" setup = [Show] begin
     @testset "steps(n) round-trips" begin
         @test flat(steps(5)) == "steps(5)"
     end
@@ -238,7 +240,7 @@ _lifS() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref 
 end
 
 # An empty named subpopulation has no rate; the banner should say 0 Hz rather than print a NaN.
-@testset "an empty subpopulation reports 0 Hz" begin
+@testitem "an empty subpopulation reports 0 Hz" tags = [:fast] setup = [Show] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 8; input = 0.5, tspan = (0.0, 50.0), subpops = (E = 1:8, I = 9:8))
     sol = solve(prob, FixedStep(0.1))

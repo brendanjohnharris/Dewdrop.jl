@@ -1,12 +1,31 @@
-using Dewdrop
-using Test
-using Statistics
+@testsnippet InitialConditions begin
+    using Statistics
+
+    # A quadratic integrate-and-fire neuron has no leak reversal, hence no field `EL`.
+    struct ResetRestingIF{T} <: Dewdrop.AbstractNeuronModel
+        τ::T
+        Vθ::T
+        Vr::T
+    end
+
+    Dewdrop.statevars(::Type{<:ResetRestingIF}) = (:V, :refrac)
+
+    Dewdrop.float_type(::ResetRestingIF{T}) where {T} = T
+
+    Dewdrop.membrane_step(m::ResetRestingIF, V, gtot, itot, dt) = V + dt * (V^2 + itot) / m.τ
+
+    Dewdrop.threshold(m::ResetRestingIF, V) = V ≥ m.Vθ
+
+    Dewdrop.reset_value(m::ResetRestingIF) = m.Vr
+
+    Dewdrop.refractory(::ResetRestingIF{T}) where {T} = zero(T)
+end
 
 # Randomized / explicit initial membrane potential (`v0` kwarg to `init`/`solve`).
 # `nothing` keeps the synchronous EL default; a `(lo, hi)` tuple draws per-neuron uniform
 # initial conditions from the counter-based RNG (deterministic, reproducible) which breaks
 # the initial synchrony that otherwise traps strongly-driven balanced networks.
-@testset "randomized initial conditions (v0)" begin
+@testitem "randomized initial conditions (v0)" tags = [:fast] setup = [InitialConditions] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     prob = DewdropNetwork(m, 200; input = 0.0, tspan = (0.0, 1.0))
 
@@ -36,20 +55,7 @@ using Statistics
     @test sol.nsteps == 10
 end
 
-# A quadratic integrate-and-fire neuron has no leak reversal, hence no field `EL`.
-struct ResetRestingIF{T} <: Dewdrop.AbstractNeuronModel
-    τ::T
-    Vθ::T
-    Vr::T
-end
-Dewdrop.statevars(::Type{<:ResetRestingIF}) = (:V, :refrac)
-Dewdrop.float_type(::ResetRestingIF{T}) where {T} = T
-Dewdrop.membrane_step(m::ResetRestingIF, V, gtot, itot, dt) = V + dt * (V^2 + itot) / m.τ
-Dewdrop.threshold(m::ResetRestingIF, V) = V ≥ m.Vθ
-Dewdrop.reset_value(m::ResetRestingIF) = m.Vr
-Dewdrop.refractory(::ResetRestingIF{T}) where {T} = zero(T)
-
-@testset "default V of a model without a field `EL`: its reset voltage" begin
+@testitem "default V of a model without a field `EL`: its reset voltage" setup = [InitialConditions] begin
     q = ResetRestingIF(10.0, 5.0, -1.0)
     net(model, N = 2; kw...) = DewdropNetwork(model, N; input = 1.0, tspan = (0.0, 50.0), kw...)
     V(args...; kw...) = init(net(args...), FixedStep(0.1); kw...).state.state.V

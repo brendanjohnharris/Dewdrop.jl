@@ -1,12 +1,11 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
-
 # External Poisson drive: each step every neuron receives n ~ Poisson(rate·dt)
 # external spikes, each a voltage kick of `weight` (the Brunel external input). Drawn from
 # the counter-based RNG keyed by (seed, step, neuron) → reproducible, GPU-safe.
-@testset "Poisson external drive" begin
+@testitem "Poisson external drive" tags = [:fast] begin
+    using Adapt
+
+    using JLArrays
+
     # Brunel-style dimensionless units (mV from rest, ms)
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     dt, tend = 0.1, 1000.0

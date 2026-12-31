@@ -1,13 +1,10 @@
-using Dewdrop
-using Test
-
 # Named-subpopulation addressing: a subpop is a contiguous range into the one flat
 # concatenated SoA, recorded in a registry on the problem and carried onto the solution. The
 # reference API is symbol-indexed: `sol[:E]`, `firing_rate(sol, :E)`, `raster(sol; of = :E)`. This
 # is pure addressing metadata over the flat engine (zero hot-loop cost); the simulation is
 # byte-identical to the same network with no registry.
 
-@testset "subpop registry + symbol reference API" begin
+@testitem "subpop registry + symbol reference API" begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     N = 100
     prob = DewdropNetwork(m, N; subpops = (E = 1:50, I = 51:100), input = 30.0, tspan = (0.0, 200.0))
@@ -41,7 +38,7 @@ using Test
     end
 end
 
-@testset "neuron positions carried onto the solution" begin
+@testitem "neuron positions carried onto the solution" begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     pos = grid_positions(4, 4)                       # 16 positions
     prob = DewdropNetwork(m, 16; input = 30.0, tspan = (0.0, 50.0), positions = pos)
@@ -63,7 +60,7 @@ end
     @test length(sol2[:E].positions) == 8
 end
 
-@testset "recording restricted to a subpop (of = :E)" begin
+@testitem "recording restricted to a subpop (of = :E)" begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     N = 100
     prob = DewdropNetwork(m, N; subpops = (E = 1:50, I = 51:100), input = 30.0, tspan = (0.0, 60.0))
@@ -80,7 +77,7 @@ end
     @test_throws Exception solve(prob, FixedStep(0.1); record = (bad = Trace(:V; of = :nope),))
 end
 
-@testset "raster by subpop (rebased ids)" begin
+@testitem "raster by subpop (rebased ids)" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     N = 100
     prob = DewdropNetwork(m, N; subpops = (E = 1:50, I = 51:100), input = 30.0, tspan = (0.0, 100.0))

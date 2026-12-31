@@ -1,29 +1,31 @@
-using Dewdrop
-using Test
-using JLArrays
-using GPUArrays
-using Adapt: adapt
+@testsnippet Fused begin
+    using JLArrays
 
-# The fused device megakernel (src/Fused.jl). On a GPU backend the canonical
-# schedule's dense per-neuron phases (deliver + drive + accumulate + membrane + decay +
-# threshold + reset + count) collapse into ONE KernelAbstractions launch, the CPU path keeps
-# its broadcast phases. This suite pins the fused path to be NUMERICALLY IDENTICAL to the
-# broadcast path WITHOUT a GPU: JLArrays' `JLBackend <: KernelAbstractions.GPU`, so adapting an
-# integrator to `JLArray` routes `step!` through the fused kernel, and `allowscalar(false)`
-# proves it never falls back to host scalar indexing. (The real-CUDA equivalence + throughput
-# win are in test/cuda.jl, guarded by a functional GPU.)
+    using GPUArrays
 
-# Run a problem on the CPU (broadcast) and under JLArrays (fused) and return both solutions.
-function _cpu_vs_fused(prob, alg; kw...)
-    cpu = solve(prob, alg; kw...)
-    ig = adapt(JLArray, Dewdrop.init(prob, alg; kw...))   # JLArray ⇒ JLBackend ⇒ fused step!
-    # a non-CPU backend ⇒ `step!` routes through `_fused_step!` (not the broadcast phases)
-    @test typeof(Dewdrop.get_backend(ig.state.state.V)) !== typeof(Dewdrop.get_backend(zeros(1)))
-    Dewdrop.solve!(ig)
-    return cpu, Dewdrop.DewdropSolution(ig)
+    using Adapt: adapt
+
+    # The fused device megakernel (src/Fused.jl). On a GPU backend the canonical
+    # schedule's dense per-neuron phases (deliver + drive + accumulate + membrane + decay +
+    # threshold + reset + count) collapse into ONE KernelAbstractions launch, the CPU path keeps
+    # its broadcast phases. This suite pins the fused path to be NUMERICALLY IDENTICAL to the
+    # broadcast path WITHOUT a GPU: JLArrays' `JLBackend <: KernelAbstractions.GPU`, so adapting an
+    # integrator to `JLArray` routes `step!` through the fused kernel, and `allowscalar(false)`
+    # proves it never falls back to host scalar indexing. (The real-CUDA equivalence + throughput
+    # win are in test/cuda.jl, guarded by a functional GPU.)
+
+    # Run a problem on the CPU (broadcast) and under JLArrays (fused) and return both solutions.
+    function _cpu_vs_fused(prob, alg; kw...)
+        cpu = solve(prob, alg; kw...)
+        ig = adapt(JLArray, Dewdrop.init(prob, alg; kw...))   # JLArray ⇒ JLBackend ⇒ fused step!
+        # a non-CPU backend ⇒ `step!` routes through `_fused_step!` (not the broadcast phases)
+        @test typeof(Dewdrop.get_backend(ig.state.state.V)) !== typeof(Dewdrop.get_backend(zeros(1)))
+        Dewdrop.solve!(ig)
+        return cpu, Dewdrop.DewdropSolution(ig)
+    end
 end
 
-@testset "fused device megakernel ≡ broadcast (JLArrays, no GPU)" begin
+@testitem "fused device megakernel ≡ broadcast (JLArrays, no GPU)" setup = [Fused] begin
     GPUArrays.allowscalar(false)                          # the fused path must never scalar-index
     rec() = (spikes = Spikes(), V = Trace(:V), rate = Aggregate(Spikes(), sum))
 
@@ -89,7 +91,7 @@ end
 # instead of the broadcast phases: the large-N optimisation the advisor suggests. The Array scatter
 # is unchanged and the dense kernel uses the same CPU libm, so it is BIT-IDENTICAL to the default
 # broadcast path even multi-threaded (exact weights ⇒ order-independent atomic scatter).
-@testset "native CPU step = :fused ≡ broadcast" begin
+@testitem "native CPU step = :fused ≡ broadcast" setup = [Fused] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     ce = fixed_prob(Dewdrop.CPU(), 160, 160, 0.1; weight = 0.5, delay = steps(5), seed = UInt64(1), sources = 1:120, allow_self = false)
     ci = fixed_prob(Dewdrop.CPU(), 160, 160, 0.1; weight = -1.0, delay = steps(5), seed = UInt64(2), sources = 121:160, allow_self = false)

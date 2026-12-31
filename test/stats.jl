@@ -1,16 +1,15 @@
-using Dewdrop
-using Test
+@testsnippet Stats begin
+    # Statistical observables. The spectral measures transform through FFTW, so what is anchored here is
+    # Dewdrop's own part: the frequency axis and the way each measure is assembled, the latter against a
+    # direct O(N²) DFT. The measures themselves are checked on hand-constructed rasters with known values,
+    # plus the sol-level wrappers on a small recorded network. (Exact agreement with the reference
+    # stats.py/numpy is the separate cross-validation in test/simulator_comparisons/stats_validation/.)
 
-# Statistical observables. The spectral measures transform through FFTW, so what is anchored here is
-# Dewdrop's own part: the frequency axis and the way each measure is assembled, the latter against a
-# direct O(N²) DFT. The measures themselves are checked on hand-constructed rasters with known values,
-# plus the sol-level wrappers on a small recorded network. (Exact agreement with the reference
-# stats.py/numpy is the separate cross-validation in test/simulator_comparisons/stats_validation/.)
+    # the O(N²) definition, as an independent reference for the assembled spectrum
+    _dft_ref(x) = [sum(x[j + 1] * cis(-2π * k * j / length(x)) for j in 0:(length(x) - 1)) for k in 0:(length(x) - 1)]
+end
 
-# the O(N²) definition, as an independent reference for the assembled spectrum
-_dft_ref(x) = [sum(x[j + 1] * cis(-2π * k * j / length(x)) for j in 0:(length(x) - 1)) for k in 0:(length(x) - 1)]
-
-@testset "frequency axis and the assembled spectrum" begin
+@testitem "frequency axis and the assembled spectrum" tags = [:fast] setup = [Stats] begin
     # `_fftfreq` follows numpy: the second argument is a sample spacing, not a sampling rate
     @test Dewdrop._fftfreq(8, 1.0) ≈ [0, 1, 2, 3, -4, -3, -2, -1] ./ 8
     @test Dewdrop._fftfreq(5, 0.5) ≈ [0, 1, 2, -2, -1] ./ (5 * 0.5)
@@ -27,7 +26,7 @@ _dft_ref(x) = [sum(x[j + 1] * cis(-2π * k * j / length(x)) for j in 0:(length(x
     end
 end
 
-@testset "coarsegrain (time binning)" begin
+@testitem "coarsegrain (time binning)" tags = [:fast] setup = [Stats] begin
     S = Bool[
         1 0 1 1 0 1
         0 0 1 0 1 1
@@ -37,7 +36,7 @@ end
     @test size(Dewdrop.coarsegrain(S, 4; dims = 2), 2) == 1             # remainder discarded
 end
 
-@testset "susceptibility (population synchrony variance)" begin
+@testitem "susceptibility (population synchrony variance)" tags = [:fast] setup = [Stats] begin
     # fully synchronous, half on / half off → χ = ⟨ρ²⟩ − ⟨ρ⟩² = 0.5 − 0.25 = 0.25
     Ssync = Bool[1 0 1 0; 1 0 1 0; 1 0 1 0; 1 0 1 0]
     @test susceptibility(Ssync) ≈ 0.25
@@ -46,7 +45,7 @@ end
     @test susceptibility(Sasync) ≈ 0.0 atol = 1.0e-12
 end
 
-@testset "mua / temporal_average / grand_distribution / cv_isi" begin
+@testitem "mua / temporal_average / grand_distribution / cv_isi" setup = [Stats] begin
     S = Bool[1 0 1; 1 1 0; 0 1 1]
     @test mua(S) == [2, 2, 2]                                   # population count per time step
     M = Float64[1 3; 2 6; 0 0]
@@ -61,7 +60,7 @@ end
     @test cv_isi([1.0, 2.0, 4.0, 7.0]) ≈ sqrt(2 / 3) / 2      # isis [1,2,3]: popstd/mean
 end
 
-@testset "power_spectrum peaks at the driving frequency" begin
+@testitem "power_spectrum peaks at the driving frequency" tags = [:fast] setup = [Stats] begin
     dt = 1.0
     T = 256
     f0 = 0.1                                                    # cycles per unit time
@@ -73,7 +72,7 @@ end
     @test freqs[kpk] ≈ f0 atol = 1 / T                         # spectral peak at f0
 end
 
-@testset "efficiency (spatial coding)" begin
+@testitem "efficiency (spatial coding)" tags = [:fast] setup = [Stats] begin
     # 4 neurons, 2 spatial bins of 2 neurons; uniform activity over both bins → maximal entropy
     S = Bool[1 1; 1 1; 1 1; 1 1]                                # all fire both steps
     bin_indices = reshape([[1, 2], [3, 4]], 2, 1)              # 2×1 spatial bins
@@ -82,7 +81,7 @@ end
     @test length(η) == 2
 end
 
-@testset "radial autocorrelation on a grid" begin
+@testitem "radial autocorrelation on a grid" setup = [Stats] begin
     pos = grid_positions(8, 8)                                  # 64 sites, evenly spaced
     # two frames of structured + random activity
     S = Bool[(i + t) % 3 == 0 for i in 1:64, t in 1:6]
@@ -95,7 +94,7 @@ end
     @test_throws Exception radial_autocorrelation(S, pos[1:60]; dr = 1.0)
 end
 
-@testset "sol-level wrappers (addressor + positions)" begin
+@testitem "sol-level wrappers (addressor + positions)" setup = [Stats] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     pos = grid_positions(8, 8)
     prob = DewdropNetwork(
@@ -117,7 +116,7 @@ end
 
 # `temporal_average(sol, var)` used to stop at the FIRST trace in the record regardless of `var`, so
 # asking for one variable silently returned another.
-@testset "temporal_average selects the requested variable" begin
+@testitem "temporal_average selects the requested variable" tags = [:fast] setup = [Stats] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     sol = solve(
         DewdropNetwork(m, 8; input = 15.0, tspan = (0.0, 50.0)), FixedStep(0.1);
@@ -132,7 +131,7 @@ end
 
 # `cv_isi(sol)` grouped spikes with `t[id .== n]` inside a loop over neurons, rescanning the whole
 # raster once per neuron. The grouped form must give exactly the same number.
-@testset "cv_isi groups spikes in one pass" begin
+@testitem "cv_isi groups spikes in one pass" tags = [:fast] setup = [Stats] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     het = Heterogeneous(m; R = collect(range(1.0, 2.0; length = 40)))   # a spread of rates
     sol = solve(
@@ -151,7 +150,7 @@ end
     @test cv_isi(sol) == reference
 end
 
-@testset "coarsegrain is unchanged by the traversal order" begin
+@testitem "coarsegrain is unchanged by the traversal order" tags = [:fast] setup = [Stats] begin
     S = reshape(collect(1.0:60.0), 5, 12)
     reference = let bs = 4, nb = 3, out = zeros(5, 3)      # the original neuron-outer form
         for b in 1:nb, i in 1:5
@@ -169,7 +168,7 @@ end
     @test size(Dewdrop.coarsegrain(S, 5)) == (5, 2)        # the trailing remainder is discarded
 end
 
-@testset "statistics take the sampling interval from the record" begin
+@testitem "statistics take the sampling interval from the record" setup = [Stats] begin
     lif = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e3, Vr = -65.0, R = 1.0, tref = 2.0)
     wave = FunctionalCurrent(t -> 5sinpi(2 * 0.01 * t))        # 10 Hz, with time in ms
     net = DewdropNetwork(lif, 2; input = 0.0, tspan = (0.0, 2000.0), stimuli = wave)

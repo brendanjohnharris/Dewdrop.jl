@@ -1,13 +1,12 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
-
 # Per-synapse heterogeneous conduction delays via a NEST-style ring buffer of
 # postsynaptic accumulators. A spike scattered at step `now` along a synapse of integer
 # delay `d` lands in ring slot (now+d) mod L for its target, and is delivered when the
 # clock reaches that step. Sized L = maxdelay + 1.
-@testset "delay ring buffer (heterogeneous per-synapse delays)" begin
+@testitem "delay ring buffer (heterogeneous per-synapse delays)" tags = [:fast] begin
+    using Adapt
+
+    using JLArrays
+
     arch = Dewdrop.CPU()
     N, maxd = 3, 5
     buf = Dewdrop.DelayBuffer(arch, Float64, N, maxd)
