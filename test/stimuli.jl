@@ -942,3 +942,15 @@ end
         @test V(Float64, parts) != 0 && isapprox(V(Float16, parts), V(Float64, parts); rtol = 0.01)
     end
 end
+
+@testitem "a `Float16` network takes noise and random initial voltages" tags = [:fast] begin
+    using Dewdrop: draw_normal, draw_uniform
+    m = LIF(Float16(10), Float16(0), Float16(5), Float16(0), Float16(1), Float16(0))
+    net = DewdropNetwork(m, 200; input = Float16(1), noise = WhiteNoise(0.5; seed = 1), tspan = (0, 20))
+    V(backend) = solve(net, FixedStep(0.1); backend, v0 = (0, 1)).state.state.V
+    @test eltype(V(Serial())) == Float16 && V(Serial()) == V(Fused()) && allunique(V(Serial())[1:10])
+    u = [draw_uniform(Float16, 1, 0, i) for i in 1:10_000]
+    x = [draw_normal(Float16, 1, 0, i) for i in 1:10_000]
+    @test extrema(u) == (0, 1 - eps(Float16)) && isapprox(sum(Float64, u) / 10_000, 0.5; atol = 0.02)
+    @test isapprox(sum(abs2 ∘ Float64, x) / 10_000, 1; atol = 0.06) && maximum(abs, x) > 3.5
+end

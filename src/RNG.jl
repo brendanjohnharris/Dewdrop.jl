@@ -61,6 +61,8 @@ end
     reinterpret(Float64, (u >> 12) | 0x3ff0000000000000) - 1.0
 @inline _uniform(::Type{Float32}, u::UInt64) =
     reinterpret(Float32, ((u >> 41) % UInt32) | 0x3f800000) - 1.0f0
+@inline _uniform(::Type{Float16}, u::UInt64) =
+    reinterpret(Float16, ((u >> 54) % UInt16) | 0x3c00) - one(Float16)
 
 """
     poisson_count(λ, u) -> Int
@@ -142,6 +144,10 @@ bits exactly.
     u1 = ifelse(iszero(u1), eps(T), u1)                # guard log(0): _uniform ∈ [0, 1) can be exactly 0
     return sqrt(T(-2) * log(u1)) * cos(T(2π) * u2)
 end
+
+# The 1024 uniform values of `Float16` would cut the tails.
+@inline draw_normal(::Type{Float16}, seed::Integer, step::Integer, entity::Integer, batch::Integer) =
+    Float16(draw_normal(Float32, seed, step, entity, batch))
 
 # * Domain separation.
 # Each builder keys its draws on a `(step, entity)` pair taken from whatever indices it has to hand:

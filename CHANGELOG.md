@@ -57,6 +57,7 @@ All notable changes to Dewdrop.jl are documented here.
   activity (#20). `Differentiable` refuses `scatter = :compacted`, which it ignored.
 - The logistic derivative stays finite at voltages far from threshold in `Float32` (#18).
 - Gradients pass through delayed connections in Enzyme reverse mode, including from silent neurons.
+- `Float16` networks take `WhiteNoise` and random initial voltages.
 - With ForwardDiff, training accepts `WhiteNoise`, random initial voltages and spike rasters.
 - `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
   number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.
