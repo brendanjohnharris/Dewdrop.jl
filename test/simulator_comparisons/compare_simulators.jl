@@ -93,14 +93,14 @@ end
 
 # (2) plot scaling: wall time + memory vs N, log-log, CPU & GPU
 const SIMCOLOR = Dict(
-    "dewdrop" => Fathom.baikal, "brian" => Fathom.bermejo,
-    "brainpy" => Fathom.qinghai, "nest" => Fathom.seohae, "genn" => Fathom.ianthina,
+    "dewdrop" => Fathom.ianthina, "brian" => Fathom.bermejo,
+    "brainpy" => Fathom.qinghai, "nest" => Fathom.seohae, "genn" => Fathom.baikal,
     "snn" => Fathom.mesopelagic
 )
-_color(sim) = get(SIMCOLOR, sim, Fathom.ianthina)
+_color(sim) = get(SIMCOLOR, sim, Fathom.baikal)
 
 # dewdrop's backends share its colour, so distinguish them by linestyle. On the CPU axis the BEST
-# (fastest) backend, Turbo, is the solid blue line; Fused is dashed and Serial dotted. The GPU axis has a
+# (fastest) backend, Turbo, is the solid purple line; Fused is dashed and Serial dotted. The GPU axis has a
 # single dewdrop line (the Fused megakernel), drawn solid as the primary GPU path. Other sims stay solid.
 const DEWSTYLE_CPU = Dict("turbo" => :solid, "fused" => :dash, "serial" => :dot)
 function _linestyle(sim, backend, device)
