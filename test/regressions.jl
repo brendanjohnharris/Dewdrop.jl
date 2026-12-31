@@ -318,7 +318,7 @@ end
             n = 26 * ceil(Int, sqrt(Threads.nthreads()))
             all_to_all = fixed_prob(Dewdrop.CPU(), n, n, 1.0; weight = 0.001, delay = steps(1), seed = UInt64(5))
             @testset "members that fill the threads start none of their own ($name)" for (name, make) in (            # as each would alone
-                    "for its neurons" => kw -> DewdropNetwork(_radex(), 256 * Threads.nthreads(); input = 400.0, kw...),
+                    "for its neurons" => kw -> DewdropNetwork(_radex(), 500 * (10 + Threads.nthreads()); input = 400.0, kw...),
                     "for its synapses" => kw -> DewdropNetwork(_rlif(; tref = 0.0), n; input = 1.0e6, projection = Projection(_rcuba(), all_to_all), kw...),
                 )
                 cost(tspan) = (nets = fill(make((; tspan)), Threads.nthreads()); bytes(() -> solve(batch(nets), alg; mode = :multirun, threads = true, progress = false)))

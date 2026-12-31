@@ -42,11 +42,11 @@ struct Fused <: SimBackend end
 """
     Turbo()
 
-A SIMD-vectorised fused loop (via LoopVectorization). The fastest CPU backend: it vectorises
-the membrane `exp`. CPU-only; requires `using LoopVectorization`
-and a model that provides a Turbo specialization (see the model-support table in the docs). **Not
-bit-identical**: SIMD `exp` differs from scalar `libm` at the ULP level, so results are
-spike-identical but not bit-reproducible (hence opt-in, never an `Auto` default).
+A loop over the neurons written for each model with LoopVectorization. On one thread it can be faster than
+[`Fused`](@ref) for `AdEx`, and for `LIF` with a conductance synapse. CPU-only; requires `using LoopVectorization`
+and a model that provides a Turbo specialization (see the model-support table in the docs). Its `exp` rounds
+differently, so the last digits of a voltage can differ from those of the other backends, and [`Auto`](@ref) never
+selects it.
 """
 struct Turbo <: SimBackend end
 
@@ -90,11 +90,7 @@ export SimBackend, Serial, Fused, Turbo, Differentiable
 function _resolve_backend(::Auto, prob)
     prob.arch isa GPU && return Fused()                       # the GPU path is the megakernel
     _is_hetero(prob.model) && return Fused()                  # Heterogeneous/MultiModel need the fused per-neuron path
-    # Canonical CPU → the single-pass fused tight loop: bit-identical to Serial but ~2× the multi-pass
-    # broadcast, and work-aware; it gates its own threading on the work per step, so it runs
-    # single-threaded for small nets (no `@threads`-dispatch floor) and threads only once the work pays
-    # for it. So it is the right pick at every size; Serial stays available for non-canonical schedules
-    # (and explicitly, as the allocation-free reproducible baseline).
+    # `Fused` gives the bits of `Serial` in less time at every size, since it starts threads only where they pay.
     prob.schedule == default_schedule() && return Fused()
     return Serial()
 end

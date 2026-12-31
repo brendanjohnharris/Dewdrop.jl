@@ -4,6 +4,36 @@ CurrentModule = Dewdrop
 
 # Benchmarks
 
+## Time per neuron on the CPU
+
+Time in ns per neuron and step on one thread, for 4,000 neurons with a current of their own. The projection is one
+[`ConductanceSynapse`](@ref) with four targets per neuron, including its delay and scatter. Each time is the minimum
+of six runs of 340 steps, on an Intel Xeon 6730P. All four models run on `Fused`; `Turbo` has kernels for two.
+
+| Precision | Model | `Fused`, no synapse | `Turbo`, no synapse | `Fused`, conductance | `Turbo`, conductance |
+|---|---|---:|---:|---:|---:|
+| `Float32` | `LIF` | 0.58 | 0.56 | 3.6 | 2.1 |
+| `Float32` | `AdaptLIF` | 0.86 | | 3.7 | |
+| `Float32` | `AdEx` | 2.6 | 0.88 | 5.0 | 2.4 |
+| `Float32` | `FNSNeuron` | 2.2 | | 3.8 | |
+| `Float64` | `LIF` | 0.61 | 1.2 | 4.1 | 3.0 |
+| `Float64` | `AdaptLIF` | 0.87 | | 4.2 | |
+| `Float64` | `AdEx` | 3.3 | 1.8 | 6.1 | 3.7 |
+| `Float64` | `FNSNeuron` | 2.8 | | 4.3 | |
+
+`Fused` divides the neurons among threads, and `Turbo` does not. With four threads and 64,000 neurons:
+
+| Precision | Model | `Fused`, no synapse | `Turbo`, no synapse | `Fused`, conductance | `Turbo`, conductance |
+|---|---|---:|---:|---:|---:|
+| `Float32` | `LIF` | 0.36 | 0.61 | 2.2 | 2.9 |
+| `Float32` | `AdEx` | 0.79 | 0.96 | 2.5 | 3.3 |
+| `Float64` | `LIF` | 0.42 | 1.6 | 2.4 | 4.4 |
+| `Float64` | `AdEx` | 0.94 | 2.3 | 2.8 | 5.1 |
+
+## Comparison with other simulators
+
+These measurements are older than the vectorized loop of `Fused` above, which makes `AdEx` faster.
+
 Dewdrop is benchmarked against the established simulators (Brian2 and brian2cuda, BrainPy,
 NEST and NEST GPU, and GeNN) on the **same** network: a recurrent excitatory/inhibitory
 [`AdEx`](@ref) net with a fixed in-degree and current-based exponential synapses, the regime where
@@ -47,7 +77,7 @@ ordering is the point; absolute values depend on the machine.
 
 - **CPU, at scale.** Dewdrop's [`Fused`](@ref) backend is the fastest CPU simulator measured: at
   N=512k it is **3.4× faster than Brian2's compiled C++**, 3.4× faster than BrainPy, and 15.6× faster
-  than NEST, with no code-generation or compile step.
+  than NEST.
 - **CPU, small networks.** [`Fused`](@ref) (0.36 s) sits within a few percent of Brian2's hand-tuned
   C++ standalone (0.38 s) at N=16k: a pure-Julia engine at near-compiled-C++ throughput.
 - **GPU, small networks.** Dewdrop's GPU megakernel ties GeNN's generated CUDA (0.069 vs 0.067 s) and

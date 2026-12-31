@@ -123,6 +123,7 @@ macro neuron(name, block)
             $(_threshold_voltage(name, st))
             @inline $D.reset_value(m::$name) = $sr
             @inline $D.refractory(m::$name) = $sf
+            $D._cell_ns(::$name) = 0.5         # its loop vectorizes like that of `LIF`
             $name
         end
     )

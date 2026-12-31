@@ -121,47 +121,41 @@ function _advise_runtime(prob::DewdropNetwork, frac::Real, scatter::Symbol = :au
     return nothing
 end
 
-# CPU suggestion (static, free): at large N the dense per-neuron phases dominate the step. The default
-# `Auto` backend routes every canonical CPU network through the `Fused` step (the single-pass tight
-# loop: bit-identical, ~2× the per-phase `Serial` baseline; it gates its own threading on
-# work-per-thread, so small nets run single-threaded and large ones thread), so nothing is needed there.
-# The remaining lever is SIMD: `backend = Turbo()` (LoopVectorization) vectorises the membrane `exp` for
-# ~compiled-C++ throughput, at the cost of bit-identicality (spike-identical). Point users to it when
-# they could benefit (large N, multicore, canonical schedule).
+# At 4,000 neurons Turbo already helps AdEx on one thread. With more threads
+# Fused can catch up as the network grows, so size alone cannot pick a winner.
 function _advise_cpu(prob::DewdropNetwork)
-    if Threads.nthreads() > 1 && prob.n ≥ 10_000 && prob.schedule == default_schedule()
-        _emit(
-            :turbo_cpu,
-            "a large CPU network (N = $(prob.n)): the default `Auto` backend already runs the threaded " *
-                "`Fused` step here (a single fused pass, ~2× the per-phase `Serial` baseline, bit-identical). " *
-                "For close to compiled-C++ throughput, `using LoopVectorization` unlocks `backend = Turbo()`: " *
-                "a SIMD-vectorised step for models with a Turbo specialization (AdEx, LIF, …; see the " *
-                "backend docs). Turbo is spike-identical but not bit-identical (SIMD `exp`)."
-        )
-    end
+    prob.n ≥ 4000 && prob.schedule == default_schedule() || return nothing
+    prob.model isa Union{LIF, AdEx} && float_type(prob.model) <: Union{Float32, Float64} || return nothing
+    _has_noise_stim(prob) && return nothing
+    _emit(
+        :turbo_cpu,
+        "The default `Fused` step can vectorize the voltage update and use several threads. " *
+            "Try timing `backend = Turbo()` after `using LoopVectorization` for AdEx or for LIF " *
+            "with a conductance synapse, especially on one thread. Turbo rounds differently."
+    )
     return nothing
 end
 
-# Entry point: called by `solve` with the problem, its solution, and the run's requested `scatter`.
-function _run_advisor(prob::DewdropNetwork, sol, scatter::Symbol = :auto)
+function _run_advisor(prob::DewdropNetwork, integ, sol, scatter::Symbol)
     _ADVISE[] || return nothing
     if _is_gpu(prob)
         _advise_static(prob)                             # GPU precision/index advice (free)
         # GPU firing-rate advice: one device reduction per session
         _claim_runtime!() && _advise_runtime(prob, _firing_fraction(sol), scatter, size(sol.spike_count, 2))
-    else
-        _advise_cpu(prob)                                # CPU step-strategy advice (free)
+    elseif integ isa DewdropIntegrator && integ.backend isa Fused
+        _advise_cpu(prob)
     end
     return nothing
 end
 
 # `solve` over a Dewdrop problem replicates the CommonSolve default (`solve! ∘ init`) and then runs
-# the advisor on the (problem, solution). `advise = false` disables it for this call (and skips the
+# the advisor for the resolved backend. `advise = false` disables it for this call (and skips the
 # runtime device reduction); `kwargs` (record/v0/batch/…) flow to `init`.
 CommonSolve.solve(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _solve(prob, alg, true; kwargs...)
 
 function _solve(prob::DewdropNetwork, alg::FixedStep, threaded::Bool; advise::Bool = true, kwargs...)
-    sol = solve!(_init(prob, alg, threaded; kwargs...))
-    advise && _run_advisor(prob, sol, get(kwargs, :scatter, :auto))   # honour the run's actual scatter in the advice
+    integ = _init(prob, alg, threaded; kwargs...)
+    sol = solve!(integ)
+    advise && _run_advisor(prob, integ, sol, get(kwargs, :scatter, :auto))   # honour the run's actual scatter in the advice
     return sol
 end
