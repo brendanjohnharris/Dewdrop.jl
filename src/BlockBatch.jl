@@ -119,8 +119,10 @@ _apply_sweep(base, nt::NamedTuple) = throw(
 function _respec(net::DewdropNetwork; kw...)
     over = NamedTuple(kw)
     keep(f) = haskey(over, f) ? over[f] : getfield(net, f)
-    new = DewdropNetwork(
-        keep(:model), net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
+    model = keep(:model)
+    model === net.model || (model = _upload_model(keep(:arch), model))
+    new = _network(
+        model, net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
         schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
         positions = keep(:positions), projlabels = keep(:projlabels), stimuli = get(over, :stimuli, nothing),
     )

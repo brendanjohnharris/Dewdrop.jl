@@ -1,3 +1,71 @@
+@testsnippet Rebuilding begin
+    using Adapt, JLArrays
+    import Dewdrop as D
+
+    struct Device <: D.AbstractArchitecture end
+    D.array_type(::Device) = JLArray
+
+    abstract type Cell{T} <: D.AbstractNeuronModel end
+    D.float_type(::Cell{T}) where {T} = T
+    D.statevars(::Type{<:Cell}) = (:V, :refrac)
+    D.threshold(::Cell, V) = V ≥ 10
+    D.reset_value(m::Cell) = zero(m.τ)
+    D.refractory(m::Cell) = zero(m.τ)
+    D.membrane_step(m::Cell, V, g, i, dt) = D._coba_step(V, zero(V), gain(m), m.τ, g, i, dt)
+
+    const calls = Ref(0)
+    struct Scaled{T} <: Cell{T}
+        τ::T
+        gain::T
+        Scaled{T}(τ, percent) where {T} = (calls[] += 1; new{T}(τ, percent / 100))
+    end
+    Scaled(τ::T, percent) where {T} = Scaled{T}(τ, percent)
+    gain(m::Scaled) = m.gain
+
+    struct Derived{T} <: Cell{T}
+        τ::T
+        decay::T
+        Derived(τ::T) where {T} = new{T}(τ, exp(-T(0.1) / τ))
+    end
+    D.membrane_step(m::Derived, V, g, i, dt) = i + (V - i) * m.decay
+
+    struct Table{T, A} <: Cell{T}
+        τ::T
+        levels::A
+        Table(τ, levels) = (calls[] += 1; new{typeof(τ), typeof(levels)}(τ, levels ./= 100))
+    end
+    gain(m::Table) = @inbounds m.levels[1]
+
+    struct Inner{T} <: Cell{T}
+        τ::T
+        Inner{T}(τ) where {T} = new{T}(τ)
+    end
+    gain(m::Inner) = one(m.τ)
+
+    scaled(τ) = Scaled(τ, 80)
+    table(τ) = Table(τ, [oftype(τ, 80)])
+    inner(τ) = Inner{typeof(τ)}(τ)
+    net(m, arch = D.CPU(); input = 20) = DewdropNetwork(m, 2; input, tspan = (0, 200), arch)
+    alg = FixedStep(0.1)
+    run(x; kw...) = solve(x, alg; progress = false, kw...)
+    spikes(n) = Array(run(n).spike_count)
+    modes = (:auto, :fused, :multirun, :block)
+end
+
+@testitem "respec and input sweeps keep the uploaded model even with a user adaptation" tags = [:fast] setup = [Rebuilding] begin
+    Adapt.@adapt_structure Table
+    m = table(10.0)
+    for arch in (D.CPU(), Device())
+        n = net(m, arch)
+        before = Array(n.model.levels)
+        calls[] = 0
+        @test D._respec(n; tspan = (0, 2)).model === n.model
+        @test all(member -> member.model === n.model, batch(n; input = [1, 2]).members)
+        @test calls[] == 0
+        @test Array(n.model.levels) == before
+    end
+end
+
 @testitem "a precision change follows the field declarations and keeps independent parameters" tags = [:fast] begin
     using ForwardDiff, Adapt, JLArrays
     import Dewdrop as D

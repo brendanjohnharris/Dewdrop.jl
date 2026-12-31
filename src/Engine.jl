@@ -142,7 +142,12 @@ _as_projection(s::AbstractSynapseModel, arch, N) = is_source_synapse(s) ? Projec
 _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
 _normalize_subpops(nt::NamedTuple, N::Int) = merge((all = 1:N,), nt)
 _upload_projection(p, arch) = p        # its connectome is built on `arch`; a stimulus inside its synapse is not (SynapticInput)
-function DewdropNetwork(
+function DewdropNetwork(model::AbstractNeuronModel, N::Integer; arch::AbstractArchitecture = CPU(), kw...)
+    return _network(_upload_model(arch, model), N; arch, kw...)
+end
+
+# A model already on this architecture must not be uploaded again.
+function _network(
         model::AbstractNeuronModel, N::Integer; input, tspan,
         arch::AbstractArchitecture = CPU(), schedule::Schedule = default_schedule(),
         projection = nothing, projections = nothing, drive = nothing, noise = nothing,
@@ -153,7 +158,6 @@ function DewdropNetwork(
     )
     T = float_type(model)
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
-    model = _upload_model(arch, model)                 # and so do the arrays of a Heterogeneous model or group
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
