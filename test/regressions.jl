@@ -278,17 +278,22 @@ end
     # the uniform number of this draw lies between `exp(-2 * 0.1f0)` computed in `Float32` and in `Float64`
     seed, same = 95260821, 95260821 ⊻ Dewdrop.DOMAIN_DRIVE ⊻ Dewdrop.DOMAIN_INHOMPOISSON
     net(; kw...) = DewdropNetwork(LIF(1.0f0, 0.0f0, 0.5f0, 0.0f0, 1.0f0, 0.0f0), 1; input = 0.0f0, tspan = (0.0f0, 0.1f0), kw...)
-    counts(number) = map(
-        (
-            (; drive = PoissonDrive(; rate = number(2), weight = 1, seed)),
-            (; stimuli = InhomogeneousPoisson(number(2); weight = 1, seed = same)),
-            (; stimuli = InhomogeneousPoisson(fill(number(2), 1, 1); weight = 1, seed = same)),
-        )
-    ) do kw
-        only(solve(net(; kw...), FixedStep(0.1f0); progress = false).spike_count)
+    count(; inputs...) = only(solve(net(; inputs...), FixedStep(0.1f0); progress = false).spike_count)
+    expected = count(; drive = PoissonDrive(; rate = 2.0f0, weight = 1.0f0, seed))      # 0, or 1 where `exp` rounds down, without FMA
+    for number in (Float32, Float64, Int), kw in (
+                (; drive = PoissonDrive(; rate = number(2), weight = 1, seed)),
+                (; stimuli = InhomogeneousPoisson(number(2); weight = 1, seed = same)),
+                (; stimuli = InhomogeneousPoisson([number(2)]; weight = 1, seed = same)),
+                (; stimuli = InhomogeneousPoisson(fill(number(2), 1, 1); weight = 1, seed = same)),
+                (; stimuli = InhomogeneousPoisson(t -> number(2); weight = 1, seed = same)),
+            )
+        @test count(; kw...) == expected
     end
-    @test allequal(counts(Float32))
-    @test counts(Float32) == counts(Float64) == counts(Int)          # 0, or 1 where `exp` rounds down, without FMA
+    for stim in (PoissonDrive(; rate = 2.0, weight = 1, seed), InhomogeneousPoisson(2.0; weight = 1, seed = same))
+        @test count(; projection = SynapticInput(DeltaSynapse(), stim, 1:1)) == expected
+        pair = batch(fill(net(; stimuli = stim), 2))
+        @test solve(pair, FixedStep(0.1f0); mode = :block, streams = [0, 0], progress = false).spike_counts == [[expected], [expected]]
+    end
 end
 
 @testitem "a swept parameter of a synapse counts as in a run of its own" setup = [Regressions] begin

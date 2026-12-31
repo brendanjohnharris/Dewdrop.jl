@@ -2,6 +2,29 @@
     using Adapt
 
     using JLArrays
+
+    struct _WatchedSpikes <: AbstractVector{Bool}         # every neuron fires
+        readers::Vector{Task}
+    end
+
+    Base.size(s::_WatchedSpikes) = size(s.readers)
+
+    function Base.getindex(s::_WatchedSpikes, i::Int)
+        s.readers[i] = current_task()
+        return true
+    end
+
+    if Threads.nthreads() > 1
+        @testset "a large scatter shares the rows among tasks" begin
+            n = 32 * ceil(Int, sqrt(Threads.nthreads()))
+            conn = fixed_prob(Dewdrop.CPU(), n, n, 1.0; weight = 1.0, delay = steps(1), seed = 1)
+            buf = Dewdrop.DelayBuffer(Dewdrop.CPU(), Float64, n, 1)
+            spikes = _WatchedSpikes(Vector{Task}(undef, n))
+            Dewdrop.scatter!(buf, conn, spikes, 0)
+            @test first(spikes.readers) !== last(spikes.readers)    # tasks can share a thread
+            @test Dewdrop.collect_due!(buf, 1) == fill(n, n)
+        end
+    end
 end
 
 # The event-driven sparse scatter as a KernelAbstractions kernel: one thread per

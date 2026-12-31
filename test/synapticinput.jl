@@ -126,6 +126,17 @@ end
     @test (diff(pair.a.data; dims = 2) .> 0) == (diff(pair.b.data; dims = 2) .> 0)
 end
 
+@testitem "a synaptic input decays its conductance in Float32" setup = [Synapticinput] begin
+    syn = ConductanceSynapse(; τ = 0.03, Erev = 0.0)
+    projection = SynapticInput(syn, FunctionalKick(t -> 1.0f0), 1:1)
+    net = DewdropNetwork(_inlif(Float32), 1; input = 0.0f0, tspan = (0, 1), projection)
+    record = (; g = Trace(:g; projection = 1))
+    for batch in (nothing, 2)
+        g = solve(net, FixedStep(1.0f0); batch, record, progress = false).record.g.data
+        @test vec(g) ≈ fill(exp(-1.0f0 / 0.03f0), something(batch, 1)) rtol = 4eps(Float32)
+    end
+end
+
 @testitem "a parameter of the synapse per member" tags = [:fast] setup = [Synapticinput] begin
     net(τ) = _innet(ConductanceSynapse(; τ, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3))
     each = _involts(net(5.0); batch = 2, streams = [0, 0], syn_overrides = Dict(1 => (; τ = [5.0, 9.0])))

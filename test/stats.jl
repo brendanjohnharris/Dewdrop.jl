@@ -114,6 +114,19 @@ end
     @test g_r[1] ≈ 1.0 atol = 1.0e-8
 end
 
+@testitem "only a spike monitor is selected by default" setup = [Stats] begin
+    m = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 1.0))
+    for (spec, statistic) in (
+            (Probe(g -> [1.0]; n = 1), mua),
+            (Aggregate(Spikes(), :sum), mua),
+            (Trace(:V), power_spectrum),
+        )
+        sol = solve(net, FixedStep(1.0); record = (x = spec,))
+        @test_throws "no spikes recorded" statistic(sol)
+    end
+end
+
 # `temporal_average(sol, var)` used to stop at the FIRST trace in the record regardless of `var`, so
 # asking for one variable silently returned another.
 @testitem "temporal_average selects the requested variable" tags = [:fast] setup = [Stats] begin
