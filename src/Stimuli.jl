@@ -101,7 +101,8 @@ if hasfield(Method, :recursion_relation)                    # internal to Julia:
 end
 
 # * Phase by phase, stimuli at the same point add from left to right.
-# A nondefault schedule uses these phases even on a device.
+# A nondefault schedule uses these phases even on a device. `(s,)` broadcasts as `Ref(s)` does, which allocates for an
+# argument in Julia 1.12.
 @inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 @inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 @inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
@@ -113,7 +114,7 @@ end
     return _foreach_tuple!(_add_current!, Base.tail(stimuli), itot, V, m, n, t, dt)
 end
 @inline function _add_current!(s, itot, V, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:current) && (itot .+= _cur_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt))
+    stim_point(typeof(s)) === Val(:current) && (itot .+= _cur_bc.((s,), (m,), V, eachindex(V), n, t, dt))
     return nothing
 end
 
@@ -139,7 +140,7 @@ end
 
 @inline _apply_kicks!(stimuli, V, m, n, t, dt) = _foreach_tuple!(_add_kick!, stimuli, V, m, n, t, dt)
 @inline function _add_kick!(s, V, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:kick) && (V .+= _kick_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt))
+    stim_point(typeof(s)) === Val(:kick) && (V .+= _kick_bc.((s,), (m,), V, eachindex(V), n, t, dt))
     return nothing
 end
 
@@ -148,7 +149,7 @@ end
 @inline _apply_noises!(stimuli, V, refrac, z, m, n, t, dt) = _foreach_tuple!(_add_noise!, stimuli, V, refrac, z, m, n, t, dt)
 @inline function _add_noise!(s, V, refrac, z, m, n, t, dt)
     stim_point(typeof(s)) === Val(:noise) &&
-        (V .= ifelse.(refrac .> z, V, V .+ _noise_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt)))
+        (V .= ifelse.(refrac .> z, V, V .+ _noise_bc.((s,), (m,), V, eachindex(V), n, t, dt)))
     return nothing
 end
 
