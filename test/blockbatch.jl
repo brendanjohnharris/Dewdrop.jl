@@ -1029,12 +1029,12 @@ struct _Decaying <: _Jumper
     target::Float64
     kinetics::_Kinetics
 end
-_level(m::_Decaying) = exp(-inv(only(m.kinetics.τ)))          # 0.81873077 for 5.0f0, and 0.81873075 for 5.0
+_level(m::_Decaying) = inv(only(m.kinetics.τ))                # 0.33333334 for 3.0f0, and 0.33333333 for 3.0
 
 @testset "equal numbers of two types are two values" begin
     alg = FixedStep(1.0)
-    for τs in ((5.0f0, 5.0), ([5.0f0], [5.0]))
-        nets = [DewdropNetwork(_Decaying(0.81873076, _Kinetics(τ)), 1; input = 0.0, tspan = (0.0, 1.0)) for τ in τs]
+    for τs in ((3.0f0, 3.0), ([3.0f0], [3.0]))
+        nets = [DewdropNetwork(_Decaying(0.333333335, _Kinetics(τ)), 1; input = 0.0, tspan = (0.0, 1.0)) for τ in τs]
         for mode in (:auto, :fused, :multirun, :block)
             @test solve(batch(nets), alg; mode, progress = false).spike_counts == [[0], [1]]
         end
