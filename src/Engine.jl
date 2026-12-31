@@ -525,23 +525,24 @@ end
 # Reset the accumulators to the external-input base (itot ← input, gtot ← 0) then fold in every
 # projection's conductance/current. Shared by the broadcast `:integrate` phase and the Turbo step
 # (Fused.jl) so the two paths can't drift; writes through to `integ.itot`/`integ.gtot`.
-@inline function _accum_base!(integ, V)
+@inline function _accum_base!(integ, V, conductances! = _stim_gtot!)
     m = integ.model; n = integ.n; dt = integ.dt; t = _step_time(integ)
     _stim_itot!(integ.itot, integ.stimuli, V, m, n, t, dt)   # itot base: first :current assigns (reproduces `.= input`)
     fill!(integ.gtot, zero(eltype(integ.gtot)))
     _accum_all!(integ.syns, integ.gtot, integ.itot, V)
-    _stim_gtot!(integ.gtot, integ.itot, integ.stimuli, V, m, n, t, dt)   # prescribed :conductance g(t)
+    conductances!(integ.gtot, integ.itot, integ.stimuli, V, m, n, t, dt)   # prescribed :conductance g(t)
     return nothing
 end
 
-@inline function run_phase!(::Val{:integrate}, integ::DewdropIntegrator)
+@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _stim_gtot!, _step_V)
+@inline function _integrate!(integ, conductances!, step_V)
     st = integ.state.state
     V, refrac = st.V, st.refrac
     m = integ.model
     dt = integ.dt
     gtot, itot = integ.gtot, integ.itot
     # per-neuron conductance + input current from external input and every projection
-    _accum_base!(integ, V)                                 # itot ← input, gtot ← 0, + per-projection accumulate
+    _accum_base!(integ, V, conductances!)                  # itot ← input, gtot ← 0, + per-projection accumulate
     # Only now do the instantaneous V writes land, so the accumulate above saw the start-of-step V.
     _deliver_jump_all!(integ.syns, integ)                  # :jump synapses (delta) → V
     _apply_kicks!(integ.stimuli, V, m, integ.n, _step_time(integ), integ.dt)   # :kick stimuli → V
@@ -549,7 +550,7 @@ end
     z = zero(eltype(refrac))
     # subthreshold membrane step, dispatched on the model's state shape: V-only models (LIF, every
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
-    _integrate_membrane!(m, st, gtot, itot, dt, refrac, Vr, z)
+    _integrate_membrane!(Val(_has_w(typeof(m))), step_V, m, st, gtot, itot, dt, refrac, Vr, z)
     _apply_noises!(integ.stimuli, V, refrac, z, m, integ.n, _step_time(integ), dt)   # :noise stimuli (no-op if none)
     @. refrac = _refrac_tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
