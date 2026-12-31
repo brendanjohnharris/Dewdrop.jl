@@ -29,16 +29,9 @@ end
 # A named probe can supply a raster. Only its caller knows what the function returns.
 _spike_raster(sol::DewdropSolution; kw...) = first(_sampled_raster(sol; kw...))
 # The raster, and the time between its columns, which `every` makes longer than a step.
-function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, statistic = nothing)
-    res = _find_spikes(sol.record, name, (:spikes, :probe, :aggregate, :trace))
+function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
+    res = _find_spikes(sol.record, name, kinds)
     res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
-    if statistic === mua && res.kind === :aggregate
-        res.spike_reducer === :sum || throw(
-            ArgumentError("`record.$name` does not hold spike counts. For `mua`, record `Spikes()` or `Aggregate(Spikes(), sum)`.")
-        )
-    elseif statistic !== power_spectrum && res.kind in (:aggregate, :trace)
-        throw(ArgumentError("`record.$name` holds no spikes per neuron. Record `Spikes()` instead."))
-    end
     _require_unbinned(res, "this statistic")
     data = res.data                                   # (neuron × time), over the recorded set res.idx
     interval = res.every * sol.dt
@@ -130,7 +123,10 @@ Record with `bin = 1`. For a sum over a subpopulation, set `of` on the inner `Sp
 """
 mua(S::AbstractMatrix) = vec(sum(S; dims = 1))
 function mua(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    S, interval = _sampled_raster(sol; of, name, statistic = mua)
+    name === nothing || sol.record[name].kind !== :aggregate || sol.record[name].spike_reducer === :sum || throw(
+        ArgumentError("`record.$name` does not hold spike counts. For `mua`, record `Spikes()` or `Aggregate(Spikes(), sum)`.")
+    )
+    S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate))
     bin === nothing || (S = _bin_samples(S, interval, bin))
     return mua(S)
 end
@@ -251,7 +247,7 @@ function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt::Real = 1
     return psd, _fftfreq(seg, dt)
 end
 function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
-    S, interval = _sampled_raster(sol; of, name, statistic = power_spectrum)
+    S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate, :trace))
     return power_spectrum(S; n_segments = n_segments, dt = interval)
 end
 export power_spectrum
