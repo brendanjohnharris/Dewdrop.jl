@@ -128,9 +128,7 @@ function _make_synstate(arch, syn, conn, rule::AbstractPlasticityRule, ::Type{T}
 end
 
 # phase dispatch: transmission delegates to the base; learning is layered on
-@inline _deliver!(syn::PlasticState, integ) = _deliver!(syn.base, integ)
-@inline _deliver_jump!(syn::PlasticState, integ) = _deliver_jump!(syn.base, integ)
-@inline _accumulate!(syn::PlasticState, gtot, itot, V) = _accumulate!(syn.base, gtot, itot, V)
+@inline _transmission(s::PlasticState) = s.base
 # broadcast-path decay (:integrate): decay the base synaptic state and the eligibility traces
 @inline function _decay!(syn::PlasticState)
     _decay!(syn.base)

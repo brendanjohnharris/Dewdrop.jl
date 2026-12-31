@@ -1,10 +1,5 @@
-# * Unified stimulus seam. Every external input (constant current, Poisson voltage drive, OU membrane
-# noise, and the time-varying / functional / inhomogeneous families) is an `AbstractStimulus` applied
-# at one point in the per-neuron step: `:current`/`:conductance` fold into `itot`/`gtot` at accumulate,
-# `:kick` into `v` after the synaptic fold, `:noise` into `v` at the membrane step. A compile-time
-# `stim_point` trait plus point-filtered tuple unrolls generate the Serial / fused / GPU / batched paths
-# from one source, mirroring the synapse descriptor. The `input=` / `drive=` / `noise=` kwargs are the
-# public sugar, lowering to `ConstantCurrent` / `PoissonDrive` / `WhiteNoise`.
+# External inputs are stimuli. Each contributes at one point in the step. The tuple sums below
+# apply to single neurons, whole populations and batches.
 
 using LinearAlgebra: Adjoint, Transpose
 
@@ -17,9 +12,6 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 # Per-(neuron, step) context, isbits, rebuilt inside every kernel. The only scalar-vs-batched delta is
 # `b`/`stream` (scalar: b=1, stream=0, matching the 4-arg RNG; batched: b, streams[b]). `m` is the
 # neuron's own model (`:noise` needs `_tau`); `v` the membrane; `t = t0 + n * dt` the current time.
-# No kick below reads `v`. One that does gets the voltage at the start of the step from the fused and batched kernels,
-# but from Serial and Turbo the voltage after the jumps that came before it in the step. (The kick of a `SynapticInput`
-# gets the voltage at the start of the step on every path.)
 @inline stim_ctx(m, v, i, b, n, t, dt, stream) = (; m, v, i, b, n, t, dt, stream)
 
 # The current step's simulation time, from the step count (so no accumulated-float drift under Float32).
@@ -48,11 +40,10 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 end
 
 # * point-filtered tuple unrolls (compile-time, Base.tail)
-# Each point sums only its own kind; non-matching stimuli compile to a no-op (so a wrong-kind stimulus never
-# consumes an RNG counter at the wrong point). The strong-zero `false` is the additive identity: an all-absent
-# unroll vanishes byte-identically (`v + false === v`, type-preserving), reproducing `_drive_kick(::Nothing)`.
+# Each point sums only its own kind. An absent kick or noise preserves the type and sign of `v`
+# because `v + false === v`.
 
-# :kick → added to v at deliver
+# Kicks read the starting voltage and add to it after the synaptic jumps.
 @inline _stim_kick(::Tuple{}, x) = false
 @inline _stim_kick(rest::Tuple, x) = _kick1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
 @inline _kick1(::Val, s, r, x) = _stim_kick(r, x)
@@ -66,6 +57,7 @@ end
 
 # :current → the itot base. The first :current stimulus assigns (byte-preserving, incl. signed zero), the rest
 # add; with no :current stimulus the base is `z`, the gtot-typed zero.
+@inline _stim_itot(stimuli::Tuple, x) = _stim_itot(stimuli, zero(x.v), x)
 @inline _stim_itot(::Tuple{}, z, x) = z
 @inline _stim_itot(rest::Tuple, z, x) = _cur0(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), z, x)
 @inline _cur0(::Val, s, r, z, x) = _stim_itot(r, z, x)
@@ -75,9 +67,7 @@ end
 @inline _cur1(::Val, acc, s, r, x) = _curΣ(acc, r, x)
 @inline _cur1(::Val{:current}, acc, s, r, x) = _curΣ(acc + _current(s, x), r, x)
 
-# Fold a conductance (Δg or Δi) into an accumulator. The strong-zero `false` (an all-non-conductance unroll)
-# is the identity: returns the accumulator untouched, preserving a signed zero; unlike `x + false`, which
-# flips -0.0 → +0.0. Keeps the conductance append a byte-identical no-op when no :conductance stimulus exists.
+# An absent conductance leaves both accumulators unchanged, including the sign of zero.
 @inline _addcond(x, ::Bool) = x
 @inline _addcond(x, Δ) = x + Δ
 
@@ -100,56 +90,51 @@ if hasfield(Method, :recursion_relation)                    # internal to Julia:
     end
 end
 
-# * Phase by phase, stimuli at the same point add from left to right.
-# A nondefault schedule uses these phases even on a device. `(s,)` broadcasts as `Ref(s)` does, which allocates for an
-# argument in Julia 1.12.
-@inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-@inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-@inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
-
-# `init` puts the constant input first: it assigns, which keeps the sign of a zero, and the other currents add. A current
-# reads the voltage at the start of the step, as in the fused kernel.
-@inline function _stim_itot!(itot, stimuli::Tuple, V, m, n, t, dt)
-    itot .= _cur_bc.(Ref(first(stimuli)), Ref(m), V, eachindex(V), n, t, dt)
-    return _foreach_tuple!(_add_current!, Base.tail(stimuli), itot, V, m, n, t, dt)
+# A phase broadcasts the same sum that the fused kernel calls. A SynapticInput has a single stimulus.
+struct _StimStep{S, M, T}
+    stimuli::S
+    model::M
+    n::Int
+    t::T
+    dt::T
 end
-@inline function _add_current!(s, itot, V, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:current) && (itot .+= _cur_bc.((s,), (m,), V, eachindex(V), n, t, dt))
-    return nothing
+Adapt.@adapt_structure _StimStep
+Base.broadcastable(step::_StimStep) = (step,)   # a `Ref` of an argument allocates in Julia 1.12
+@inline _StimStep(integ, stimuli = integ.stimuli) = _StimStep(stimuli, integ.model, integ.n, _step_time(integ), integ.dt)
+@inline function _stim_at(f::F, step::_StimStep, v, i) where {F}
+    x = stim_ctx(_resolve(step.model, i), v, i, 1, step.n, step.t, step.dt, 0)
+    return f(step.stimuli, x)
 end
+@inline _has_stim(step, point) = any(s -> stim_point(typeof(s)) === point, step.stimuli)
 
-# On the CPU update both accumulators together to avoid a vector of pairs.
-@inline _stim_gtot!(gtot, itot, stimuli, V, m, n, t, dt) =
-    _foreach_tuple!(_add_conductance!, stimuli, gtot, itot, V, m, n, t, dt)
-@inline function _add_conductance!(s, gtot, itot, V, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:conductance) || return nothing
+# Read the pair once. Only a device needs an array of pairs.
+@inline function _stim_gtot!(gtot, itot, step, V)
+    _has_stim(step, Val(:conductance)) || return nothing
     if get_backend(V) isa _KA.CPU
         @inbounds for i in eachindex(V)
-            Δg, Δi = _cond_bc(s, m, V[i], i, n, t, dt)
-            gtot[i] += Δg
-            itot[i] += Δi
+            Δg, Δi = _stim_at(_stim_gtot, step, V[i], i)
+            gtot[i] = _addcond(gtot[i], Δg)
+            itot[i] = _addcond(itot[i], Δi)
         end
     else
-        gi = _cond_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt)
-        gtot .+= first.(gi)
-        itot .+= last.(gi)
+        gi = _stim_at.(_stim_gtot, step, V, eachindex(V))
+        gtot .= _addcond.(gtot, first.(gi))
+        itot .= _addcond.(itot, last.(gi))
     end
     return nothing
 end
-@inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
-@inline _apply_kicks!(stimuli, V, m, n, t, dt) = _foreach_tuple!(_add_kick!, stimuli, V, m, n, t, dt)
-@inline function _add_kick!(s, V, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:kick) && (V .+= _kick_bc.((s,), (m,), V, eachindex(V), n, t, dt))
+# Keeping this broadcast out of the caller speeds up the step with delta synapses.
+@noinline function _apply_kicks!(step, V, jumps)
+    jumps === false && !_has_stim(step, Val(:kick)) && return nothing
+    V .= (V .+ jumps) .+ _stim_at.(_stim_kick, step, V, eachindex(V))
     return nothing
 end
 
-# Only neurons that are not refractory take the noise, but every neuron draws it, so that the random numbers of a step
-# do not depend on the spikes.
-@inline _apply_noises!(stimuli, V, refrac, z, m, n, t, dt) = _foreach_tuple!(_add_noise!, stimuli, V, refrac, z, m, n, t, dt)
-@inline function _add_noise!(s, V, refrac, z, m, n, t, dt)
-    stim_point(typeof(s)) === Val(:noise) &&
-        (V .= ifelse.(refrac .> z, V, V .+ _noise_bc.((s,), (m,), V, eachindex(V), n, t, dt)))
+# Every neuron draws noise, even while refractory.
+@inline function _apply_noises!(step, V, refrac, z)
+    _has_stim(step, Val(:noise)) || return nothing
+    V .= ifelse.(refrac .> z, V, V .+ _stim_at.(_stim_noise, step, V, eachindex(V)))
     return nothing
 end
 

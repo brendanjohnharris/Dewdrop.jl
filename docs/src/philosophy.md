@@ -112,7 +112,7 @@ checks. [`Auto`](@ref), the default, selects `Fused` or `Serial`.
 | Comparison | Promise |
 |---|---|
 | A run and its repeat on the same device | Same bits |
-| `Serial` and `Fused`, with any number of threads | Same bits, apart from the [listed exceptions](guide/backends.md#Reproducibility) |
+| `Serial` and `Fused`, with any number of threads | Same bits, except for [fused multiply-add on some CPUs](guide/backends.md#Reproducibility) |
 | A batch member and its own solve, with the same inputs and random stream | Same spikes |
 | `Turbo` and `Serial` | Same number of spikes per neuron in the tests; voltages differ in the last digits |
 | CPU and GPU | Same wiring and random numbers, up to the rounding of `exp` and `log`; a long run can diverge, with a similar number of spikes |

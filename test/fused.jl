@@ -5,18 +5,9 @@
 
     using Adapt: adapt
 
-    # The fused device megakernel (src/Fused.jl). On a GPU backend the canonical
-    # schedule's dense per-neuron phases (deliver + drive + accumulate + membrane + decay +
-    # threshold + reset + count) collapse into ONE KernelAbstractions launch, the CPU path keeps
-    # its broadcast phases. This suite pins the fused path to be NUMERICALLY IDENTICAL to the
-    # broadcast path WITHOUT a GPU: JLArrays' `JLBackend <: KernelAbstractions.GPU`, so adapting an
-    # integrator to `JLArray` routes `step!` through the fused kernel, and `allowscalar(false)`
-    # proves it never falls back to host scalar indexing. (The real-CUDA equivalence + throughput
-    # win are in test/cuda.jl, guarded by a functional GPU.)
-
-    # Run a problem on the CPU (broadcast) and under JLArrays (fused) and return both solutions.
+    # Adapting to JLArray runs the device kernel with the same math library as Serial.
     function _cpu_vs_fused(prob, alg; kw...)
-        cpu = solve(prob, alg; kw...)
+        cpu = solve(prob, alg; backend = Serial(), kw...)
         ig = adapt(JLArray, Dewdrop.init(prob, alg; kw...))   # JLArray ⇒ JLBackend ⇒ fused step!
         # a non-CPU backend ⇒ `step!` routes through `_fused_step!` (not the broadcast phases)
         @test typeof(Dewdrop.get_backend(ig.state.state.V)) !== typeof(Dewdrop.get_backend(zeros(1)))
@@ -42,7 +33,7 @@ end
         @test Array(g.spike_count) == c.spike_count                  # bit-identical (delta + counter RNG)
         @test g.record.spikes.data == c.record.spikes.data
         @test g.record.rate.data == c.record.rate.data
-        @test g.record.V.data ≈ c.record.V.data
+        @test isequal(g.record.V.data, c.record.V.data)
     end
 
     @testset "COBA conductance synapses + randomized init" begin
@@ -83,14 +74,10 @@ end
         )
         c, g = _cpu_vs_fused(prob, FixedStep(0.1); record = (V = Trace(:V), spikes = Spikes()))
         @test Array(g.spike_count) == c.spike_count
-        @test g.record.V.data ≈ c.record.V.data
+        @test isequal(g.record.V.data, c.record.V.data)
     end
 end
 
-# `step = :fused` runs the fused megakernel on the NATIVE CPU (KA.CPU threads the per-neuron ndrange)
-# instead of the broadcast phases: the large-N optimisation the advisor suggests. The Array scatter
-# is unchanged and the dense kernel uses the same CPU libm, so it is BIT-IDENTICAL to the default
-# broadcast path even multi-threaded (exact weights ⇒ order-independent atomic scatter).
 @testitem "native CPU step = :fused ≡ broadcast" setup = [Fused] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     ce = fixed_prob(Dewdrop.CPU(), 160, 160, 0.1; weight = 0.5, delay = steps(5), seed = UInt64(1), sources = 1:120, allow_self = false)
@@ -100,7 +87,7 @@ end
         projections = (Projection(DeltaSynapse(), ce), Projection(DeltaSynapse(), ci)),
         drive = PoissonDrive(rate = 20.0, weight = 0.5, seed = UInt64(3))
     )
-    bcast = solve(prob, FixedStep(0.1); advise = false, record = (spikes = Spikes(), V = Trace(:V)))
+    bcast = solve(prob, FixedStep(0.1); backend = Serial(), advise = false, record = (spikes = Spikes(), V = Trace(:V)))
     fused = solve(prob, FixedStep(0.1); step = :fused, advise = false, record = (spikes = Spikes(), V = Trace(:V)))
     @test sum(bcast.spike_count) > 0
     @test fused.spike_count == bcast.spike_count            # bit-identical (exact weights + same libm)
@@ -115,7 +102,7 @@ end
     )
     padex = DewdropNetwork(ad, 200; input = 400.0, tspan = (0.0, 60.0))
     @test solve(padex, FixedStep(0.1); step = :fused, advise = false).spike_count ==
-        solve(padex, FixedStep(0.1); advise = false).spike_count
+        solve(padex, FixedStep(0.1); backend = Serial(), advise = false).spike_count
 
     @test_throws ArgumentError Dewdrop.init(prob, FixedStep(0.1); step = :bogus)
 end

@@ -270,10 +270,7 @@ end
 # model + a loaded extension, so `turbo_kernel(...)` is non-`nothing` here.
 function _turbo_step!(integ::DewdropIntegrator)
     run_phase!(Val(:deliver), integ)                       # ring → synaptic accumulators
-    st = integ.state.state
-    _accum_base!(integ, st.V)                              # itot ← input, gtot ← 0, + per-projection accumulate
-    _deliver_jump_all!(integ.syns, integ)                  # :jump synapses → V, after the accumulate
-    _apply_kicks!(integ.stimuli, st.V, integ.model, integ.n, _step_time(integ), integ.dt)
+    _accum_base!(integ, integ.state.state.V, _StimStep(integ))
     turbo_kernel(typeof(integ.model))(integ)               # the SIMD dense membrane/threshold/reset/count kernel
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     _propagate_step!(integ.compaction, integ)              # sparse scatter (scalar / threaded as usual)

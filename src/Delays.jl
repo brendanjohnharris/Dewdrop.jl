@@ -154,58 +154,23 @@ function collect_due!(buf::DelayBuffer, now::Integer)
     return due
 end
 
-"""
-    deliver_due!(target, buf, now)
+# A weight reaches every accumulator of a projection before the slot is cleared.
+@inline _add_arrivals!(a, weights) = (a .+= weights; nothing)
+@inline _add_arrival!(a, i, weight) = (@inbounds a[i] += weight; nothing)
 
-Add the increments due at step `now` into `target` in place, then clear that slot. The
-allocation-free form of [`collect_due!`](@ref) for the engine's deliver phase.
-"""
-function deliver_due!(target, buf::DelayBuffer, now::Integer)
-    s = _slotof(now, buf.L)
-    inv_scale = inv(buf.scale)
-    @inbounds col = @view buf.slots[:, s]
-    target .+= col .* inv_scale
-    col .= zero(eltype(buf.slots))
+function deliver_due!(acc::Tuple, buf::DelayBuffer, now::Integer)
+    col = view(buf.slots, :, _slotof(now, buf.L))
+    _foreach_tuple!(_add_arrivals!, acc, Base.broadcasted(_fp_value, col, buf.scale))
+    fill!(col, zero(eltype(col)))
     return nothing
 end
 
-# CPU fast path: add-and-clear in a single pass over the due column (the generic form reads the
-# column twice). Dispatched on plain `Array` storage; the device path keeps the broadcasts.
-function deliver_due!(target::AbstractVector, buf::DelayBuffer{<:Array}, now::Integer)
+# On the CPU, read and clear the column in one pass.
+function deliver_due!(acc::Tuple, buf::DelayBuffer{<:Array}, now::Integer)
     s = _slotof(now, buf.L)
     slots = buf.slots
-    inv_scale = inv(buf.scale)
-    @inbounds for i in eachindex(target)
-        target[i] += slots[i, s] * inv_scale
-        slots[i, s] = zero(eltype(slots))
-    end
-    return nothing
-end
-
-"""
-    deliver_due_dual!(a, b, buf, now)
-
-Add the increments due at step `now` into both `a` and `b` in place, then clear that slot; the
-deliver for a dual-state synapse (e.g. the dual-exponential's `g_rise`/`g_decay`, which receive the
-same kick). Reads the due column once.
-"""
-function deliver_due_dual!(a, b, buf::DelayBuffer, now::Integer)
-    s = _slotof(now, buf.L)
-    inv_scale = inv(buf.scale)
-    @inbounds col = @view buf.slots[:, s]
-    a .+= col .* inv_scale
-    b .+= col .* inv_scale
-    col .= zero(eltype(buf.slots))
-    return nothing
-end
-function deliver_due_dual!(a::AbstractVector, b::AbstractVector, buf::DelayBuffer{<:Array}, now::Integer)
-    s = _slotof(now, buf.L)
-    slots = buf.slots
-    inv_scale = inv(buf.scale)
-    @inbounds for i in eachindex(a)
-        d = slots[i, s] * inv_scale
-        a[i] += d
-        b[i] += d
+    @inbounds for i in eachindex(first(acc))
+        _foreach_tuple!(_add_arrival!, acc, i, _fp_value(slots[i, s], buf.scale))
         slots[i, s] = zero(eltype(slots))
     end
     return nothing

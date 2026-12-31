@@ -6,7 +6,7 @@
 # statistics + wiring, the synapse is the response. Streaming (O(N) state, no precomputed conductance
 # matrix), and (because it routes through `scatter!`) CPU and device alike.
 #
-# The state delegates `_deliver!`/`_accumulate!`/`_decay!`/`_syn_one` to the wrapped synapse's state
+# Delivery, accumulation and decay use the wrapped synapse's state
 # (`inner`); only `_synprestep!` is new (generate + scatter the Poisson events). The outer `conn` is an empty
 # CSR, so the per-state network scatter (`scatter!(syn.buf, syn.conn, …)`) is a no-op; the real wiring
 # lives in `extconn`, used only by the once-per-step generator.
@@ -58,12 +58,12 @@ end
 
 # State: the wrapped synapse's real state (`inner`) + the Poisson generator (extconn, firing mask, p_spike,
 # seed). `conn`/`buf` are exposed so the engine's per-state network scatter finds them: `conn` is empty
-# (a no-op), `buf` aliases `inner.buf` (the deposit target shared with the delegated `_deliver!`).
+# (a no-op), and `buf` aliases `inner.buf` for both deposits and delivery.
 struct PoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, T} <: AbstractSynapseState
     inner::IS
     extconn::EC
     conn::CC         # empty CSR → network scatter no-op (interface satisfaction)
-    buf::BUF         # === inner.buf: events land here via `_synprestep!`, are read by `_deliver!(inner, …)`
+    buf::BUF         # === inner.buf
     spiked::MV       # preallocated per-source firing mask (length n_ext)
     p_spike::T
     seed::UInt64
@@ -108,11 +108,6 @@ end
     return nothing
 end
 
-# Deliver / accumulate / decay / fused-`_syn_one`: delegate to the wrapped synapse's state. The buffer is
-# already populated by `_synprestep!` (the network scatter through the empty outer `conn` is a no-op).
-@inline _deliver!(s::PoissonSourceState, integ) = _deliver!(s.inner, integ)
-@inline _deliver_jump!(s::PoissonSourceState, integ) = _deliver_jump!(s.inner, integ)
-@inline _accumulate!(s::PoissonSourceState, gtot, itot, V) = _accumulate!(s.inner, gtot, itot, V)
 @inline _decay!(s::PoissonSourceState) = _decay!(s.inner)
 @inline _syn_one(s::PoissonSourceState, i, n, v0, vj, gtot, itot) = _syn_one(s.inner, i, n, v0, vj, gtot, itot)
 
@@ -162,7 +157,7 @@ struct SpikeSourceArrayState{IS <: AbstractSynapseState, EC, CC, BUF, MV, SP} <:
     inner::IS
     extconn::EC
     conn::CC         # empty outer CSR → the per-state network scatter is a no-op
-    buf::BUF         # === inner.buf: events land here via `_synprestep!`, read by `_deliver!(inner, …)`
+    buf::BUF         # === inner.buf
     spiked::MV       # per-source firing-mask scratch (length n_ext), filled from `spikes` each step
     spikes::SP       # device n_ext × nsteps replay pattern
 end
@@ -198,11 +193,10 @@ end
     _scatter_nosync!(s.buf, s.extconn, s.spiked, integ)
     return nothing
 end
-@inline _deliver!(s::SpikeSourceArrayState, integ) = _deliver!(s.inner, integ)
-@inline _deliver_jump!(s::SpikeSourceArrayState, integ) = _deliver_jump!(s.inner, integ)
-@inline _accumulate!(s::SpikeSourceArrayState, gtot, itot, V) = _accumulate!(s.inner, gtot, itot, V)
 @inline _decay!(s::SpikeSourceArrayState) = _decay!(s.inner)
 @inline _syn_one(s::SpikeSourceArrayState, i, n, v0, vj, gtot, itot) = _syn_one(s.inner, i, n, v0, vj, gtot, itot)
+
+@inline _transmission(s::Union{PoissonSourceState, SpikeSourceArrayState}) = s.inner
 
 # monitors: `Trace(:Isyn; projection = j)` of a drive reads the wrapped synapse (as for the plastic wrappers)
 @inline _syn_acc(

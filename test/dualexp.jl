@@ -71,7 +71,7 @@ end
     solF = solve(prob, FixedStep(dt); backend = Fused(), record = (g = Trace(:gtot),))
     solS = solve(prob, FixedStep(dt); backend = Serial(), record = (g = Trace(:gtot),))
     @test maximum(solF.record.g.data[2, :]) > 0     # :gtot materialised on the fused path (not zeros)
-    @test solF.record.g.data ≈ solS.record.g.data   # fused ≡ Serial accumulator
+    @test isequal(solF.record.g.data, solS.record.g.data)
 end
 
 @testitem "dual-exp COBA: CPU broadcast ≡ JLArray fused" tags = [:fast] setup = [Dualexp] begin
@@ -81,14 +81,14 @@ end
         m, 64; input = 18.0, tspan = (0.0, 200.0),
         projection = Projection(DualExpSynapse(; τr = 1.0, τd = 6.0, Erev = 0.0), conn)
     )
-    cpu = init(prob, FixedStep(dt))
+    cpu = init(prob, FixedStep(dt); backend = Serial())
     gpu = adapt(JLArray, init(prob, FixedStep(dt)))
     for _ in 1:2000
         step!(cpu); step!(gpu)
     end
     @test sum(cpu.spike_count) > 0
     @test Array(gpu.spike_count) == cpu.spike_count
-    @test Array(gpu.state.state.V) ≈ cpu.state.state.V
+    @test isequal(Array(gpu.state.state.V), cpu.state.state.V)
 end
 
 @testitem "dual-exp COBA: batched ≡ scalar reference" tags = [:fast] setup = [Dualexp] begin

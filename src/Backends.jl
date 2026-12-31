@@ -32,11 +32,10 @@ struct Serial <: SimBackend end
 """
     Fused()
 
-One fused pass per step: on the CPU a tight, threaded plain-Julia loop over neurons; on a GPU the
-KernelAbstractions megakernel. **Bit-identical** to `Serial` (same hooks, same order, same `libm`), except that
-several jumps on one neuron in one step (delta synapses or kicks), several noises, or several conductance stimuli
-add up in another order. Faster at scale (it collapses the ~10 dense phases into a single pass and threads it). The
-recommended performance backend; required for heterogeneous (`Heterogeneous`) and multi-type (`MultiModel`) models.
+One pass per step, in a threaded loop over neurons on the CPU or a single kernel on the GPU.
+On the CPU, `Fused` adds all inputs in the same order as [`Serial`](@ref) and gives the same bits in
+`Float32` and `Float64` at any thread count. The last bit can differ if Julia compiled the package without
+fused multiply-add and the CPU supports it. Required for [`Heterogeneous`](@ref) and [`MultiModel`](@ref) models.
 """
 struct Fused <: SimBackend end
 

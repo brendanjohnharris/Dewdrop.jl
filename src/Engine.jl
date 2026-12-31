@@ -182,7 +182,7 @@ export FixedStep
 Mutable, concretely-typed integrator cache (the CommonSolve `integrator`). Holds the SoA
 state and preallocated buffers; only the step counter `n` and time `t` mutate.
 """
-mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, MO, CO, BK, SP, PO, PG}
+mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, AR, MO, CO, BK, SP, PO, PG}
     const model::M
     const state::ST
     const stimuli::SM            # the unified AbstractStimulus tuple (input/drive/noise + new stimuli); Stimuli.jl
@@ -201,6 +201,7 @@ mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, MO, CO, BK, S
     const syns::SY               # a tuple of synapse states (one per projection; possibly empty)
     const gtot::GT               # per-neuron conductance accumulator (scratch, COBA)
     const itot::GT               # per-neuron input-current accumulator (scratch)
+    const arrivals::AR           # scratch of a phase: weights for several accumulators, or voltage jumps; or `nothing`
     const monitors::MO           # NamedTuple of monitors (possibly empty); see Monitors.jl
     const sync_every::Int        # periodic device-sync cadence for long runs (0 = never); see Fused.jl
     const compaction::CO         # CompactionScratch (scatter = :compacted) or `nothing`; see Compaction.jl
@@ -216,7 +217,7 @@ Adapt.adapt_structure(to, integ::DewdropIntegrator) = DewdropIntegrator(
     adapt(to, integ.model), adapt(to, integ.state), adapt(to, integ.stimuli), integ.dt,
     integ.n, integ.t, integ.t0, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
     adapt(to, integ.spike_count), adapt(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
-    adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
+    adapt(to, integ.arrivals), adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
     integ.backend, integ.threaded, integ.subpops, integ.positions, integ.progress,
 )
 
@@ -312,6 +313,7 @@ Base.@constprop :aggressive function _init(
     syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
+    arrivals = any(_needs_arrivals, syns) ? allocate(arch, T, N) : nothing
     nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
     foreach(m -> _check_source(m, syns), monitors)
@@ -324,7 +326,7 @@ Base.@constprop :aggressive function _init(
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
         0, tspan[1], tspan[1], _window_end(tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
-        gtot, itot, monitors, Int(sync_every), compaction, bk, threaded,
+        gtot, itot, arrivals, monitors, Int(sync_every), compaction, bk, threaded,
         prob.subpops, prob.positions, progress,
     )
 end
@@ -449,33 +451,43 @@ end
 # mode + accumulator arity. Broadcasts stay `@.` (GPU-safe); the membrane math lives only in `_syn_membrane`
 # (broadcast through `_syn_Δgtot` / `_syn_Δitot`), so serial ≡ fused by construction.
 
-# Delivery is split across the step so the accumulate reads the start-of-step V: an accumulator
-# synapse takes its ring value in `:deliver`, a voltage-jump synapse only in `:integrate`, after
-# `_accum_base!` has read V. Matches BrainPy and Brian2, and keeps Serial identical to Fused.
-@inline _deliver!(s::SynState, integ) = _syn_deliver!(_syn_couple(typeof(s.model)), s, integ)
-@inline _syn_deliver!(::Val{:jump}, s, integ) = nothing
-@inline _syn_deliver!(::Union{Val{:current}, Val{:conductance}}, s, integ) = (_deliver_acc!(values(s.acc), s.buf, integ.n); nothing)
-@inline _deliver_jump!(s::SynState, integ) = _syn_deliver_jump!(_syn_couple(typeof(s.model)), s, integ)
-@inline _syn_deliver_jump!(::Val{:jump}, s, integ) = (deliver_due!(integ.state.state.V, s.buf, integ.n); nothing)
-@inline _syn_deliver_jump!(::Union{Val{:current}, Val{:conductance}}, s, integ) = nothing
-@inline _deliver_acc!(a::Tuple{Any}, buf, n) = deliver_due!(a[1], buf, n)
-@inline _deliver_acc!(a::Tuple{Any, Any}, buf, n) = deliver_due_dual!(a[1], a[2], buf, n)
+# Both phases deliver to a tuple of arrays. Only the destination differs for a voltage jump.
+@inline _transmission(s::SynState) = s
+@inline _is_jump(s) = _syn_couple(typeof(_transmission(s).model)) === Val(:jump)
+_shared_arrivals(s) = false
+
+_needs_arrivals(s) = _is_jump(s) || _shared_arrivals(s)
+
+@inline _deliver!(s, integ) = _is_jump(s) ? nothing : _deliver_to!(s, values(_syn_acc(s)), integ)
+@inline _deliver_jump!(s, integ) = _is_jump(s) ? _deliver_to!(s, (integ.arrivals,), integ) : nothing
+@inline _deliver_to!(s, acc, integ) = deliver_due!(acc, _transmission(s).buf, integ.n)
+
+@inline function _jumps!(integ, V)
+    any(_is_jump, integ.syns) || return false
+    jumps = integ.arrivals
+    @. jumps = -zero(V)    # like false in the fused sum, preserves a first -0.0
+    _foreach_tuple!(_deliver_jump!, integ.syns, integ)
+    return jumps
+end
 
 # accumulate: broadcast the two halves of `_syn_membrane` into gtot / itot. `m` broadcasts as a scalar (via
 # `broadcastable`), `Ref(coeffs)` too; the accumulator arrays splat in. The conductance amplitude is
 # recomputed in each of the two broadcasts rather than cached, so neither depends on the other.
 @inline _syn_Δgtot(m, c, v, acc...) = _syn_membrane(m, acc, c, v)[1]
 @inline _syn_Δitot(m, c, v, acc...) = _syn_membrane(m, acc, c, v)[2]
-@inline _accumulate!(s::SynState, gtot, itot, V) = _syn_accumulate!(_syn_couple(typeof(s.model)), s, gtot, itot, V)
-@inline _syn_accumulate!(::Val{:jump}, s, gtot, itot, V) = nothing   # applied directly to V at deliver
-@inline function _syn_accumulate!(::Val{:current}, s, gtot, itot, V)
-    itot .+= _syn_Δitot.(s.model, Ref(s.coeffs), V, values(s.acc)...)
+@inline function _accumulate!(s, gtot, itot, V, acc = values(_syn_acc(s)))
+    syn = _transmission(s)
+    return _syn_accumulate!(_syn_couple(typeof(syn.model)), syn, gtot, itot, V, acc)
+end
+@inline _syn_accumulate!(::Val{:jump}, s, gtot, itot, V, acc) = nothing
+@inline function _syn_accumulate!(::Val{:current}, s, gtot, itot, V, acc)
+    itot .+= _syn_Δitot.(s.model, Ref(s.coeffs), V, acc...)
     return nothing
 end
-@inline function _syn_accumulate!(::Val{:conductance}, s, gtot, itot, V)
+@inline function _syn_accumulate!(::Val{:conductance}, s, gtot, itot, V, acc)
     c = Ref(s.coeffs)
-    gtot .+= _syn_Δgtot.(s.model, c, V, values(s.acc)...)
-    itot .+= _syn_Δitot.(s.model, c, V, values(s.acc)...)
+    gtot .+= _syn_Δgtot.(s.model, c, V, acc...)
+    itot .+= _syn_Δitot.(s.model, c, V, acc...)
     return nothing
 end
 
@@ -491,14 +503,6 @@ end
 @inline _decay_each!(a::Tuple{Any}, d) = (@. a[1] *= d[1]; nothing)
 @inline _decay_each!(a::Tuple{Any, Any}, d) = (@. a[1] *= d[1]; @. a[2] *= d[2]; nothing)
 
-# Compile-time tuple unrolls (dispatch on each element's concrete type → no runtime dispatch).
-@inline _deliver_all!(s::Tuple, integ) = _foreach_tuple!(_deliver!, s, integ)
-@inline _stage_jump!(::AbstractSynapseState, integ) = nothing      # a SynapticInput works its jumps out before any is added
-@inline function _deliver_jump_all!(s::Tuple, integ)
-    _foreach_tuple!(_stage_jump!, s, integ)
-    return _foreach_tuple!(_deliver_jump!, s, integ)
-end
-@inline _accum_all!(s::Tuple, gtot, itot, V) = _foreach_tuple!(_accumulate!, s, gtot, itot, V)
 @inline _decay_all!(s::Tuple) = _foreach_tuple!(_decay!, s)
 
 # Once-per-step global synapse hook, run at the very start of the step in every backend (before any
@@ -512,7 +516,7 @@ end
 
 @inline function run_phase!(::Val{:deliver}, integ::DewdropIntegrator)
     _synprestep_all!(integ.syns, integ)                    # streaming drives generate + scatter their own events
-    _deliver_all!(integ.syns, integ)                       # ring-buffer due → per-projection accumulators
+    _foreach_tuple!(_deliver!, integ.syns, integ)
     return nothing
 end
 
@@ -524,16 +528,17 @@ end
 # Per-neuron subthreshold membrane update, dispatched on the model: advance V over `dt` given
 # the accumulated conductance `gtot` and current `itot`. The engine calls this rather than
 # inlining any particular model's fields, so a model defined by hand or by `@neuron` plugs in
-# by providing its own method. LIF uses the COBA-capable exact propagator above.
-@inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
+# by providing its own method. LIF inlines the exponential as in the fused loop.
+@inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt, _inline_exp)
 
-# Serial, Turbo and training with real spikes add prescribed conductances after the projections.
-@inline function _accum_base!(integ, V)
-    m = integ.model; n = integ.n; dt = integ.dt; t = _step_time(integ)
-    _stim_itot!(integ.itot, integ.stimuli, V, m, n, t, dt)   # itot base: first :current assigns (reproduces `.= input`)
-    fill!(integ.gtot, zero(eltype(integ.gtot)))
-    _accum_all!(integ.syns, integ.gtot, integ.itot, V)
-    _stim_gtot!(integ.gtot, integ.itot, integ.stimuli, V, m, n, t, dt)   # prescribed :conductance g(t)
+# Synapses and kicks read the voltage at the start of the step.
+@inline function _accum_base!(integ, V, step)
+    gtot, itot = integ.gtot, integ.itot
+    itot .= _stim_at.(_stim_itot, step, V, eachindex(V))
+    fill!(gtot, zero(eltype(gtot)))
+    _foreach_tuple!(_accumulate!, integ.syns, gtot, itot, V)
+    _stim_gtot!(gtot, itot, step, V)
+    _apply_kicks!(step, V, _jumps!(integ, V))
     return nothing
 end
 
@@ -544,17 +549,14 @@ end
     m = integ.model
     dt = integ.dt
     gtot, itot = integ.gtot, integ.itot
-    # per-neuron conductance + input current from external input and every projection
-    _accum_base!(integ, V)
-    # Only now do the instantaneous V writes land, so the accumulate above saw the start-of-step V.
-    _deliver_jump_all!(integ.syns, integ)                  # :jump synapses (delta) → V
-    _apply_kicks!(integ.stimuli, V, m, integ.n, _step_time(integ), integ.dt)   # :kick stimuli → V
+    step = _StimStep(integ)
+    _accum_base!(integ, V, step)
     Vr = reset_value(m)
     z = zero(eltype(refrac))
     # subthreshold membrane step, dispatched on the model's state shape: V-only models (LIF, every
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
     _integrate_membrane!(Val(_has_w(typeof(m))), step_V, m, st, gtot, itot, dt, refrac, Vr, z)
-    _apply_noises!(integ.stimuli, V, refrac, z, m, integ.n, _step_time(integ), dt)   # :noise stimuli (no-op if none)
+    _apply_noises!(step, V, refrac, z)
     @. refrac = tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
