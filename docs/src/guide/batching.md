@@ -157,6 +157,9 @@ random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensem
 equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the same draws. Besides
 the forms above, `v0` may be one vector over the neurons of all members in a row.
 
+Members may have inputs of different number types. In a sweep, keep the types in a tuple, as in
+`input = (0.0f0, 16777217)`: Julia itself rounds the integer in the vector `[0.0f0, 16777217]`.
+
 The members must have the same drive, noise, stimuli, schedule, and time window (`tspan` sets it for all
 of them). A forced mode refuses members that it cannot hold, such as different connectomes in `:shared`.
 

@@ -124,9 +124,17 @@ end
 
 # block-diagonal assembly
 _expand_input(x::Number, n::Int) = fill(x, n)
-_expand_input(x::AbstractVector, n::Int) =
-    (length(x) == n || error("input length $(length(x)) ≠ N = $n"); collect(x))
-_expand_input(x::AbstractMatrix, n::Int) = _expand_input(vec(x), n)      # N × 1
+function _expand_input(x::AbstractVecOrMat, n::Int)
+    length(x) == n || error("input length $(length(x)) ≠ N = $n")
+    return vec(on_architecture(CPU(), x))
+end
+
+# A common type of all members, such as `Float32` for `Float32` and `Int`, could round some of them.
+function _join_inputs(cat, nets, ::Type{T}) where {T}
+    xs = [_expand_input(net.input, net.n) for net in nets]
+    allequal(eltype.(xs)) && return reduce(cat, xs)
+    return reduce(cat, [convert(Vector{T}, x) for x in xs])
+end
 
 # a member projection's edges shifted into its block (src/post offset by `off`); the delays pass through as
 # they are, so members that mix ms and steps must be resolved first (`_resolve_members`).
@@ -244,7 +252,7 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
     Ntot = sum(Ns)
     foreach(_check_member_sizes, nets)
     model = _combine_models([net.model for net in nets], Ns, arch; stacked = true)
-    input = reduce(vcat, [_expand_input(net.input, net.n) for net in nets])
+    input = _join_inputs(vcat, nets, float_type(model))
     # Stacked projections: members share one projection over their concatenated, offset edges when they agree in
     # everything the projection holds once. That is the synapse and the learning rule (otherwise members
     # differing in a constant would all run member 1's), and the weight type, scale and weight limits of the
@@ -477,12 +485,13 @@ function _member_v0(v0::AbstractVecOrMat, nets, streams, seed)
     return [Vector{float_type(net.model)}(c) for (net, c) in zip(nets, cols)]
 end
 
-# Mode 0, fused shared-CSR ensemble: one network broadcast over B `(N,B)` state columns; per-column input.
-function _solve_shared(nets, alg; input = nothing, kwargs...)
+# The two tensor modes share a connectome and carry one input column per member.
+function _solve_tensor(nets, alg, mode; input = nothing, kwargs...)
     B = length(nets)
-    inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
-    bsol = solve(nets[1], alg; batch = B, input = inputmat, kwargs...)
-    return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, :shared, bsol)
+    prob = mode === :shared ? first(nets) : _fused_network(nets)
+    inputmat = input === nothing ? _join_inputs(hcat, nets, float_type(prob.model)) : input
+    bsol = solve(prob, alg; batch = B, input = inputmat, kwargs...)
+    return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, mode, bsol)
 end
 
 # Mode A-lite (multi-run): B separate scalar solves, each with its own model and projections. Members that
@@ -517,8 +526,7 @@ end
 # Fused Mode A, per-member params in the (N,B) megakernel: one shared connectome, a `BatchedModel` with
 # per-member override arrays, one fused launch. Best of both (fused throughput + O(edges) memory); needs a
 # uniform model type across members.
-function _solve_fused(nets, alg; input = nothing, kwargs...)
-    B = length(nets)
+function _fused_network(nets)
     base = first(nets)
     M = typeof(base.model)
     all(net -> typeof(net.model) === M, nets) ||
@@ -527,16 +535,10 @@ function _solve_fused(nets, alg; input = nothing, kwargs...)
     fields = _swept_fields(nets)
     err = _fusion_error(nets, fields)
     isnothing(err) || throw(err)
-    inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
+    isempty(fields) && return base
     # The members already hold complete fields. A second call to a custom method could round them again.
-    prob = if isempty(fields)
-        base
-    else
-        params = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
-        _respec(base; model = BatchedModel(base.model, params, _stored))
-    end
-    bsol = solve(prob, alg; batch = B, input = inputmat, kwargs...)
-    return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, :fused, bsol)
+    params = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
+    return _respec(base; model = BatchedModel(base.model, params, _stored))
 end
 
 # Mode B, block-diagonal: stack the B members into one network, one scalar solve.
@@ -627,8 +629,7 @@ function CommonSolve.solve(
         # the tensor batch reads every other form of `v0` itself
         split = v0 isa AbstractVector && length(v0) != nets[1].n
         v = split ? reduce(hcat, _member_v0(v0, nets, str, v0_seed)) : v0
-        run = m === :shared ? _solve_shared : _solve_fused
-        return run(nets, alg; streams = str, v0 = v, v0_seed, kwargs...)
+        return _solve_tensor(nets, alg, m; streams = str, v0 = v, v0_seed, kwargs...)
     end
     m === :multirun && return _solve_multirun(nets, alg; streams = str, v0, v0_seed, threads, kwargs...)
     m === :block && return _solve_block(nets, alg; streams = str, v0, v0_seed, kwargs...)
