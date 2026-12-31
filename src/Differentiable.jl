@@ -30,16 +30,34 @@ function threshold_voltage end
 @inline threshold_voltage(m::AdaptLIF) = m.Vθ
 @inline threshold_voltage(m::AdEx) = m.Vpeak
 
-"""
-    surrogate_spike(model, V, β) -> s ∈ (0, 1)
+# Take the value of x and the derivatives of y. Plain numbers need only the first argument.
+@inline _with_gradient(x::AbstractFloat, y::AbstractFloat) = x
+@inline _with_gradient(::Nothing, ::Nothing) = nothing            # a model without adaptation
+@noinline _with_gradient(x, y) = throw(        # returning x would lose the gradient without a sign
+    ArgumentError("training has no derivative rule for $(typeof(y)). Load ForwardDiff or Enzyme, and run Pkg.resolve() if one is loaded already.")
+)
+@inline _primal(x) = x
 
-The fast-sigmoid surrogate `1 / (1 + exp(-β·(V - threshold_voltage(model))))`: a smooth, differentiable
-stand-in for the spike indicator, with steepness `β`. As `β → ∞` it approaches the true Heaviside.
-"""
-@inline surrogate_spike(m, V, β) = inv(one(V) + exp(-β * (V - threshold_voltage(m))))
+# Exponentiate only nonpositive arguments. Even a finite exp(-x) can overflow when
+# multiplied by the incoming derivative before the reciprocal is differentiated.
+@inline function _logistic(x)
+    if x < zero(x)
+        e = exp(x)
+        return e / (one(e) + e)
+    end
+    return inv(one(x) + exp(-x))
+end
 
-# soft spike-triggered adaptation bump; the real-valued-`s` mirror of `_spike_aux`: `w + s·Δ`
-# (with `s ∈ {0,1}` this equals the hard `ifelse(spiked, w + Δ, w)`).
+# The smooth run keeps its previous rounding where exp is finite. The derivative of
+# inv can underflow earlier than that, when it squares the reciprocal.
+@inline function surrogate_spike(m, v, β)
+    x = β * (v - threshold_voltage(m))
+    limit = log(floatmax(typeof(float(_primal(x)))))
+    _primal(x) ≤ -limit && return _logistic(x)
+    _primal(x) < -limit / 2 && return _with_gradient(inv(one(x) + exp(-_primal(x))), _logistic(x))
+    return inv(one(x) + exp(-x))
+end
+
 @inline _diff_spike_aux(m, ::Nothing, s) = nothing
 @inline _diff_spike_aux(m, w, s) = w + s * spike_increment(m)
 

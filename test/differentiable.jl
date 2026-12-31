@@ -241,3 +241,9 @@
         @test_throws Exception init(plastic, FixedStep(0.1); backend = Differentiable())  # plastic scatter is a separate path
     end
 end
+
+@testitem "training refuses a number type without a derivative rule" tags = [:fast] begin
+    struct Tracked <: Real end
+    @test_throws "no derivative rule" Dewdrop._with_gradient(1.0, Tracked())
+    @test Dewdrop._with_gradient(1.0, 2.0) === 1.0
+end
