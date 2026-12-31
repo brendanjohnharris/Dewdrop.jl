@@ -533,3 +533,16 @@ end
     @test ForwardDiff.derivative(τ -> count(τ, 0, Differentiable()), 10.0) ==
         ForwardDiff.derivative(τ -> count(τ, 0.0, Differentiable()), 10.0) != 0
 end
+
+@testitem "only a ring of counts takes deposits from several threads" begin
+    using ForwardDiff: Dual, value, partials
+    import Dewdrop as D
+    c = fixed_prob(CPU(), 400, 400, 0.5; weight = 0.1, delay = steps(1), seed = 1)      # enough deposits for threads
+    conn = D.SparseCSR(c.rowptr, c.post, Dual.(c.weight, 1.0), c.delay, c.src, c.maxdeg, c.npre, c.npost)
+    buf = D.DelayBuffer(CPU(), eltype(conn.weight), 400, 1)
+    D.scatter!(buf, conn, trues(400), 0)
+    @test !D._adds_in_parallel(buf) && D._adds_in_parallel(D.DelayBuffer(CPU(), Float64, 400, 1))
+    due = vec(sum(D.slotvalues(buf); dims = 2))
+    @test partials.(due, 1) == [Base.count(==(i), c.post) for i in 1:400]
+    @test value.(due) ≈ 0.1 .* partials.(due, 1)
+end
