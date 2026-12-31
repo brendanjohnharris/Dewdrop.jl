@@ -238,6 +238,19 @@
     end
 end
 
+@testitem "training has one integrator type for every supported scatter" tags = [:fast] begin
+    m = LIF(; τ = 20, EL = 0, Vθ = 20, Vr = 0, R = 1, tref = 0)
+    c = fixed_prob(CPU(), 8, 8, 0.3; weight = 0.25, delay = steps(1), seed = 1)
+    net = DewdropNetwork(m, 8; input = 22, tspan = (0, 10), projection = Projection(DeltaSynapse(), c))
+    alg = FixedStep(0.1)
+    for backend in (Differentiable(), Differentiable(; smooth = true))
+        for scatter in (:auto, :edge)
+            @test (@inferred init(net, alg; backend, scatter)).compaction === nothing
+        end
+        @test_throws "scatter = :compacted" init(net, alg; backend, scatter = :compacted)
+    end
+end
+
 @testitem "training gives the spikes and state of Serial at every step" begin
     using ForwardDiff
 

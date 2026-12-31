@@ -98,8 +98,9 @@ the device L2 (the measured crossover), keeping the GPU step on the lower envelo
 `:compacted` also takes over beyond 1e7 visits per step plus 1e6 per projection: with 5e5 edges in one
 projection, from 23 members. A projection in which one neuron reaches more than 10 times the mean number of
 targets does not count, since the compacted scatter is then the slower of the two at high firing rates (from about
-5% of the neurons in a step). On the CPU the scatter already walks only spiking rows, so `:auto` is always `:edge`
-there. Force a mode with `solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
+5% of the neurons in a step). On the CPU `:auto` always selects `:edge`. Use `scatter = :edge` or
+`scatter = :compacted` to force a mode. Plastic projections (STDP, STD) and `Differentiable` require
+`:edge`. During training even a silent neuron can contribute to the gradient.
 
 ## Guidance (the advisor)
 

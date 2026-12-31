@@ -51,6 +51,8 @@ All notable changes to Dewdrop.jl are documented here.
 - Members of a batch with inputs of different number types keep their values. Beside a `Float32`, an integer above
   2^24 was rounded, also in a `Float64` network (#15).
 
+- `init` has one return type for `Differentiable`, so Enzyme no longer needs `strictAliasing!(false)` or runtime
+  activity (#20). `Differentiable` refuses `scatter = :compacted`, which it ignored.
 - The logistic derivative stays finite at voltages far from threshold in `Float32` (#18).
 - Gradients pass through delayed connections in Enzyme reverse mode, including from silent neurons.
 - With ForwardDiff, training accepts `WhiteNoise`, random initial voltages and spike rasters.

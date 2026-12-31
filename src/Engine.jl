@@ -253,8 +253,9 @@ end
 Build the integrator cache for `prob` under fixed-step `alg` without running it: allocate state on the
 problem's architecture, resolve the scatter mode and backend, and wire the `record = (...)` monitors.
 Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`solve`](@ref) is
-`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. `advise` is accepted, so
-that `init` takes every keyword of `solve`, but has no effect: the advisor runs after a `solve`.
+`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. With [`Differentiable`](@ref),
+use `scatter = :auto` or `:edge` because silent neurons can contribute to the gradient. `advise` is
+accepted but has no effect here. The advisor runs after a `solve`.
 """
 CommonSolve.init(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _init(prob, alg, true; kwargs...)
 
@@ -317,7 +318,7 @@ Base.@constprop :aggressive function _init(
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
     foreach(m -> _check_source(m, syns), monitors)
-    compaction = _make_compaction(scatter, arch, N)
+    compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
     foreach(_check_single, stimuli)
@@ -336,10 +337,14 @@ _check_hetero_schedule(schedule) = schedule == default_schedule() ||
 # `:edge` → the edge-parallel scatter (no per-step sync); `:compacted` → the compacted device fast path
 # (src/Compaction.jl), allocating the per-step active-neuron scratch. `:auto` is resolved to one of these
 # in `init` (see `_resolve_scatter`) before this is reached.
-_make_compaction(scatter::Symbol, arch, N) =
-    scatter === :compacted ? CompactionScratch(arch, N) :
-    scatter === :edge ? nothing :
-    throw(ArgumentError("scatter must be :edge, :compacted or :auto (got :$scatter)"))
+function _make_compaction(scatter::Symbol, arch, N, backend)
+    scatter === :edge && return nothing
+    scatter === :compacted || throw(ArgumentError("scatter must be :edge, :compacted or :auto (got :$scatter)"))
+    backend isa Differentiable && throw(
+        ArgumentError("scatter = :compacted skips silent neurons whose derivatives Differentiable needs. Use scatter = :auto or :edge.")
+    )
+    return CompactionScratch(arch, N)
+end
 
 # Default GPU L2 cache size (bytes) when the device can't be queried (CUDA unloaded / older driver); the
 # CUDA extension overrides `_l2_cache_bytes(::GPU)` with the real device attribute.
