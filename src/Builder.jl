@@ -42,9 +42,13 @@ mutable struct NetworkBuilder{A <: AbstractArchitecture, T}
     const stimuli::Vector{Any}        # extra AbstractStimulus inputs added by `stimulate!` (whole-network)
 end
 
-# `map` narrows the `Vector{Any}` fields; the constructor with type parameters converts them back.
-convertfloat(::Type{T}, nb::NetworkBuilder{A}) where {T <: AbstractFloat, A} =
-    NetworkBuilder{A, T}(map(f -> convertfloat(T, getfield(nb, f)), fieldnames(NetworkBuilder))...)
+# Each builder grows its own lists, even when the elements need no conversion.
+function convertfloat(::Type{T}, nb::NetworkBuilder{A}) where {T <: AbstractFloat, A}
+    fields = map(_fields(nb)) do x
+        x isa Vector ? map(y -> convertfloat(T, y), x) : convertfloat(T, x)
+    end
+    return NetworkBuilder{A, T}(values(fields)...)
+end
 
 """
     network(; arch=CPU(), tspan) -> NetworkBuilder
