@@ -53,7 +53,7 @@ extra dependency, and it never perturbs the simulation (a `progress` run is bit-
 
 See **[Choosing a backend](guide/backends.md)** for when to use each, and **[Turbo & model
 specialization](guide/turbo.md)** for the SIMD backend and how to add a Turbo specialization to a
-model.
+model. **[Design philosophy](philosophy.md)** states the aims of the package, and the rules for changing it.
 
 ## Performance
 
