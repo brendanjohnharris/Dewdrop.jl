@@ -308,3 +308,25 @@ end
     weights(ig) = (solve!(ig); only(ig.syns).weight)
     @test weights(learn(r)) == weights(learn(direct)) != conn.weight
 end
+
+@testitem "checking the values of many neurons copies the arrays of a model once" begin
+    import Dewdrop as D
+    struct Tabulated{T} <: D.AbstractNeuronModel
+        τ::T
+        table::Vector{T}
+    end
+    struct Flipped{T} <: D.AbstractNeuronModel              # its constructor changes the array in place
+        τ::T
+        table::Vector{T}
+        Flipped(τ::T, table) where {T} = (table .*= -1; new{T}(τ, table))
+    end
+    D.float_type(::Union{Tabulated{T}, Flipped{T}}) where {T} = T
+    m, τ = Tabulated(10.0, rand(10_000)), rand(1000)
+    Heterogeneous(m; τ)
+    @test @allocated(Heterogeneous(m; τ)) < 20 * sizeof(m.table)
+    table = [1.0]
+    for n in 1:2
+        @test_throws "its constructor changes them" Heterogeneous(Flipped(1.0, table); τ = ones(n))
+        @test abs(only(table)) == 1
+    end
+end

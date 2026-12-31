@@ -89,11 +89,23 @@ end
 
 # A constructor may index or mutate an array. Try it on private host values, never on the model.
 _host_model(m) = isbits(m) ? m : _move_fields(m, adapt(Array, _fields(m)), "Adapt.adapt_structure")
+_private(host) = _stored(host, deepcopy(_fields(host)))
 function _roundtrips(m)
     return try
         host = _host_model(m)
-        copy = typeof(host)(values(deepcopy(_fields(host)))...)
-        typeof(copy) === typeof(host) && _same(copy, host)
+        own = _private(host)
+        _constructs(own) && _same(own, host)
+    catch e
+        e isa InterruptException && rethrow()
+        false
+    end
+end
+# Whether the constructor keeps the fields of `own`. An array that it changes in place still equals itself, so compare
+# `own` with the original afterwards.
+function _constructs(own)
+    return try
+        copy = typeof(own)(values(_fields(own))...)
+        typeof(copy) === typeof(own) && _same(copy, own)
     catch e
         e isa InterruptException && rethrow()
         false
@@ -133,12 +145,14 @@ function _check_updates(m, params, N, B, per_neuron = (;))
     _custom(m) && return nothing
     _roundtrips(m) || throw(_update_error(m))
     host = _host_model(m)
-    cols, cells = adapt(Array, (params, per_neuron))
+    given = adapt(Array, (params, per_neuron))
+    own, (cols, cells) = _private(host), deepcopy(given)         # one copy for all neurons and members
     rows = !isempty(cells) || any(a -> a isa AbstractMatrix, cols) ? N : 1
     for b in 1:B, i in 1:rows
-        base = isempty(cells) ? host : _resolved(_stored, host, cells, i, i)
+        base = isempty(cells) ? own : _resolved(_stored, own, cells, i, i)
         new = _resolved(_stored, base, cols, i, b)
-        _roundtrips(new) || throw(_update_error(m))
+        _constructs(new) || throw(_update_error(m))
     end
+    _same(own, host) && _same((cols, cells), given) || throw(_update_error(m))
     return nothing
 end
