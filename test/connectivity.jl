@@ -1,70 +1,75 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
+@testsnippet Connectivity begin
+    using Adapt
+
+    using JLArrays
+end
 
 # Connectivity is an interface (`for_each_post`) backed by CSR
 # arrays over *source* neurons, never a dense [post x pre] matrix. Per-synapse
 # weight and delay live in CSR-parallel arrays. This keeps event-driven scatter and
 # (later) procedural connectivity expressible, and is Adapt-movable to a device.
-@testset "connectivity interface (CSR)" begin
-    arch = Dewdrop.CPU()
-    # edges as (pre, post, weight, delay_steps); 3 -> nothing
-    #   1 -> (2, 0.5, 1), (3, 0.25, 2)
-    #   2 -> (3, 1.0, 1)
-    edges = [(1, 2, 0.5f0, 1), (1, 3, 0.25f0, 2), (2, 3, 1.0f0, 1)]
-    conn = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3)
+@testitem "connectivity interface (CSR)" tags = [:fast] setup = [Connectivity] begin
+    let
+        arch = Dewdrop.CPU()
+        # edges as (pre, post, weight, delay_steps); 3 -> nothing
+        #   1 -> (2, 0.5, 1), (3, 0.25, 2)
+        #   2 -> (3, 1.0, 1)
+        edges = [(1, 2, 0.5f0, 1), (1, 3, 0.25f0, 2), (2, 3, 1.0f0, 1)]
+        conn = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3)
 
-    @test conn isa Dewdrop.AbstractConnectivity
-    @test Dewdrop.npre(conn) == 3
-    @test Dewdrop.npost(conn) == 3
-    @test Dewdrop.nedges(conn) == 3
+        @test conn isa Dewdrop.AbstractConnectivity
+        @test Dewdrop.npre(conn) == 3
+        @test Dewdrop.npost(conn) == 3
+        @test Dewdrop.nedges(conn) == 3
 
-    # for_each_post iterates a presynaptic neuron's out-edges, in CSR order
-    got = Tuple{Int, Float32, Int}[]
-    Dewdrop.for_each_post(conn, 1) do post, w, d
-        push!(got, (post, w, d))
-    end
-    @test got == [(2, 0.5f0, 1), (3, 0.25f0, 2)]
-
-    # a source neuron with no out-edges iterates zero times
-    n3 = Ref(0)
-    Dewdrop.for_each_post(conn, 3) do post, w, d
-        n3[] += 1
-    end
-    @test n3[] == 0
-
-    # total weight delivered by pre 1 == 0.75
-    acc = Ref(0.0f0)
-    Dewdrop.for_each_post(conn, 1) do post, w, d
-        acc[] += w
-    end
-    @test acc[] == 0.75f0
-
-    # Adapt-movable: CSR-parallel arrays become device arrays
-    gconn = adapt(JLArray, conn)
-    @test gconn.post isa JLArray
-    @test gconn.weight isa JLArray{Float32}
-    @test gconn.delay isa JLArray
-    @test Dewdrop.npre(gconn) == 3
-end
-
-@testset "empty connectivity" begin
-    arch = Dewdrop.CPU()
-    conn = Dewdrop.SparseCSR(arch, Tuple{Int, Int, Float32, Int}[]; npre = 4, npost = 4)
-    @test Dewdrop.nedges(conn) == 0
-    @test eltype(conn.weight) == Float32        # default weight type when no edges
-    @test all(==(1), conn.rowptr)               # 1-based CSR, every row empty
-    seen = Ref(0)
-    for i in 1:4
-        Dewdrop.for_each_post(conn, i) do post, w, d
-            seen[] += 1
+        # for_each_post iterates a presynaptic neuron's out-edges, in CSR order
+        got = Tuple{Int, Float32, Int}[]
+        Dewdrop.for_each_post(conn, 1) do post, w, d
+            push!(got, (post, w, d))
         end
+        @test got == [(2, 0.5f0, 1), (3, 0.25f0, 2)]
+
+        # a source neuron with no out-edges iterates zero times
+        n3 = Ref(0)
+        Dewdrop.for_each_post(conn, 3) do post, w, d
+            n3[] += 1
+        end
+        @test n3[] == 0
+
+        # total weight delivered by pre 1 == 0.75
+        acc = Ref(0.0f0)
+        Dewdrop.for_each_post(conn, 1) do post, w, d
+            acc[] += w
+        end
+        @test acc[] == 0.75f0
+
+        # Adapt-movable: CSR-parallel arrays become device arrays
+        gconn = adapt(JLArray, conn)
+        @test gconn.post isa JLArray
+        @test gconn.weight isa JLArray{Float32}
+        @test gconn.delay isa JLArray
+        @test Dewdrop.npre(gconn) == 3
     end
-    @test seen[] == 0
 end
 
-@testset "edge-source array + Int32 indices" begin
+@testitem "empty connectivity" tags = [:fast] setup = [Connectivity] begin
+    let
+        arch = Dewdrop.CPU()
+        conn = Dewdrop.SparseCSR(arch, Tuple{Int, Int, Float32, Int}[]; npre = 4, npost = 4)
+        @test Dewdrop.nedges(conn) == 0
+        @test eltype(conn.weight) == Float32        # default weight type when no edges
+        @test all(==(1), conn.rowptr)               # 1-based CSR, every row empty
+        seen = Ref(0)
+        for i in 1:4
+            Dewdrop.for_each_post(conn, i) do post, w, d
+                seen[] += 1
+            end
+        end
+        @test seen[] == 0
+    end
+end
+
+@testitem "edge-source array + Int32 indices" tags = [:fast] setup = [Connectivity] begin
     arch = Dewdrop.CPU()
     edges = [(1, 2, 0.5f0, 1), (1, 3, 0.25f0, 2), (2, 3, 1.0f0, 1)]
     conn = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3)
@@ -89,7 +94,7 @@ end
 # correlate_weights!: in-degree-normalised (1/√k) weights with relative Gaussian jitter, reproducible from
 # the seed: the generic primitive spatial E/I models consume. See networkspec.jl for the curried
 # `correlate_weights` used through the builder's `adjust` hook.
-@testset "correlate_weights! (in-degree normalisation)" begin
+@testitem "correlate_weights! (in-degree normalisation)" tags = [:fast] setup = [Connectivity] begin
     arch = Dewdrop.CPU()
     _mean(x) = sum(x) / length(x)
     mk() = fixed_prob(arch, 30, 30, 0.5; weight = 1.0, delay = steps(1), seed = UInt64(1))
@@ -128,7 +133,7 @@ end
 # assignment are serial, so they run on a host copy of `post` with a single bulk write-back, never
 # scalar-indexing the device array. A JLArray connectome (which bans scalar indexing, like CUDA) exercises
 # this; the result must be identical to the host path.
-@testset "correlate_weights! on a device connectome (no scalar indexing)" begin
+@testitem "correlate_weights! on a device connectome (no scalar indexing)" tags = [:fast] setup = [Connectivity] begin
     c = fixed_prob(Dewdrop.CPU(), 64, 64, 0.3; weight = 1.0, delay = steps(1), seed = UInt64(11))
     cdev = adapt(JLArray, c)
     correlate_weights!(cdev, 0.1; seed = UInt64(7))      # would scalar-index a device array if not host-staged
@@ -146,7 +151,7 @@ end
 # Every scatter reads `post[e]` under `@inbounds`, so an out-of-range edge is an out-of-bounds write
 # into the delay ring, not an error; and a 0-step delay deposits into the slot the deliver phase has
 # just cleared, so it arrives a whole ring length later instead of next step.
-@testset "SparseCSR validates its edge list" begin
+@testitem "SparseCSR validates its edge list" tags = [:fast] setup = [Connectivity] begin
     ok = [(1, 2, 1.0, 1), (2, 3, 1.0, 2)]
     @test Dewdrop.nedges(SparseCSR(Dewdrop.CPU(), ok; npre = 3, npost = 3)) == 2
     @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(1, 9, 1.0, 1)]; npre = 3, npost = 3)   # target out of range
@@ -163,7 +168,7 @@ end
     @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 2.0), (2, 3, 1.0, 0.5f0)]; npre = 3, npost = 3).delay == [2.0, 0.5]
 end
 
-@testset "correlate_weights! rejects edges outside `targets`" begin
+@testitem "correlate_weights! rejects edges outside `targets`" tags = [:fast] setup = [Connectivity] begin
     conn = fixed_prob(Dewdrop.CPU(), 40, 40, 0.3; weight = 1.0, delay = 1.0, seed = UInt64(1))
     @test correlate_weights!(conn, 1.0; seed = UInt64(2)) === conn          # the default covers every post
     # a narrower `targets` used to index `k` out of bounds under `@inbounds` and return silently
@@ -171,24 +176,26 @@ end
 end
 
 # The delay function is probed once for the unit of all delays, so every value has to be in that unit.
-@testset "a delay function that mixes milliseconds and steps is refused" begin
-    pos = line_positions(12)
-    build = (
-        delay -> fixed_prob(Dewdrop.CPU(), 12, 12, 0.5; weight = 1.0, delay, seed = UInt64(1)),
-        delay -> distance_prob(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), weight = 1.0, delay, seed = UInt64(1)),
-        delay -> distance_fixed_count(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), count = 40, weight = 1.0, delay, seed = UInt64(1)),
-    )
-    for f in build
-        @test_throws "delays mix milliseconds and `steps(n)`" f(i -> i > 6 ? 2.0 : steps(2))
-        @test_throws "delays mix milliseconds and `steps(n)`" f(i -> i > 6 ? steps(2) : 2.0)
-        @test eltype(f(i -> i > 6 ? 2.0 : 1.5f0).delay) <: AbstractFloat
-        @test Set(f(i -> i > 6 ? steps(2) : steps(3)).delay) == Set([2, 3])
+@testitem "a delay function that mixes milliseconds and steps is refused" tags = [:fast] setup = [Connectivity] begin
+    let
+        pos = line_positions(12)
+        build = (
+            delay -> fixed_prob(Dewdrop.CPU(), 12, 12, 0.5; weight = 1.0, delay, seed = UInt64(1)),
+            delay -> distance_prob(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), weight = 1.0, delay, seed = UInt64(1)),
+            delay -> distance_fixed_count(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), count = 40, weight = 1.0, delay, seed = UInt64(1)),
+        )
+        for f in build
+            @test_throws "delays mix milliseconds and `steps(n)`" f(i -> i > 6 ? 2.0 : steps(2))
+            @test_throws "delays mix milliseconds and `steps(n)`" f(i -> i > 6 ? steps(2) : 2.0)
+            @test eltype(f(i -> i > 6 ? 2.0 : 1.5f0).delay) <: AbstractFloat
+            @test Set(f(i -> i > 6 ? steps(2) : steps(3)).delay) == Set([2, 3])
+        end
     end
 end
 
 # An empty `sources`/`targets` admits no edges, but also leaves no real index to probe the weight and
 # delay types against: `first` on it used to escape as a `BoundsError` from inside the builder.
-@testset "connectivity builders accept an empty source/target set" begin
+@testitem "connectivity builders accept an empty source/target set" tags = [:fast] setup = [Connectivity] begin
     pos = random_positions(12, (1.0, 1.0); seed = UInt64(1))
     k = d -> exp(-d / 0.2)
     empties = (

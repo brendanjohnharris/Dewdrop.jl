@@ -1,52 +1,55 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
+@testsnippet Noise begin
+    using Adapt
 
-# SDE noise: an additive-voltage white-noise source (`WhiteNoise`) attached to the
-# network, integrated by the EXACT Ornstein--Uhlenbeck discretization (the noise analogue of the
-# engine's exact drift propagator). Opt-in and compiling away when absent (the `Nothing`
-# strong-zero idiom). The increment is the counter-based Gaussian `draw_normal`, keyed by
-# (seed, step, neuron): pure, allocation-free, GPU-safe, reproducible.
+    using JLArrays
 
-_meanvar(x) = (μ = sum(x) / length(x); (μ, sum(y -> (y - μ)^2, x) / length(x)))
+    # SDE noise: an additive-voltage white-noise source (`WhiteNoise`) attached to the
+    # network, integrated by the EXACT Ornstein--Uhlenbeck discretization (the noise analogue of the
+    # engine's exact drift propagator). Opt-in and compiling away when absent (the `Nothing`
+    # strong-zero idiom). The increment is the counter-based Gaussian `draw_normal`, keyed by
+    # (seed, step, neuron): pure, allocation-free, GPU-safe, reproducible.
 
-@testset "draw_normal (counter-based Gaussian)" begin
-    seed = UInt64(0x00C0FFEE)
-    # purity: identical inputs -> identical draw
-    @test Dewdrop.draw_normal(Float64, seed, 5, 3) === Dewdrop.draw_normal(Float64, seed, 5, 3)
-    # distinct step/entity -> (almost surely) distinct draw
-    @test Dewdrop.draw_normal(Float64, seed, 5, 3) != Dewdrop.draw_normal(Float64, seed, 5, 4)
-    @test Dewdrop.draw_normal(Float64, seed, 5, 3) != Dewdrop.draw_normal(Float64, seed, 6, 3)
-    # 4-arg ≡ 5-arg(batch = 0): the scalar path is the batch-0 column
-    @test Dewdrop.draw_normal(Float64, seed, 5, 3) === Dewdrop.draw_normal(Float64, seed, 5, 3, 0)
-
-    # standard-normal statistics over many independent draws
-    N = 200_000
-    s = [Dewdrop.draw_normal(Float64, seed, 1, i) for i in 1:N]
-    μ, v = _meanvar(s)
-    @test abs(μ) < 0.02
-    @test abs(v - 1.0) < 0.03
-
-    # distinct batches -> independent (uncorrelated) streams
-    a = [Dewdrop.draw_normal(Float64, seed, 1, i, 0) for i in 1:N]
-    b = [Dewdrop.draw_normal(Float64, seed, 1, i, 1) for i in 1:N]
-    μa = _meanvar(a)[1]; μb = _meanvar(b)[1]
-    cab = sum((a .- μa) .* (b .- μb)) / N
-    @test abs(cab) < 0.02
-
-    # parametric float type + finiteness (the log(0) guard holds)
-    @test Dewdrop.draw_normal(Float32, seed, 1, 1) isa Float32
-    @test all(isfinite, (Dewdrop.draw_normal(Float32, seed, k, 1) for k in 1:10_000))
-
-    # zero allocation in the inner loop (both float widths)
-    Dewdrop.draw_normal(Float32, UInt64(0x1234), 1, 1)
-    Dewdrop.draw_normal(Float64, UInt64(0x1234), 1, 1)
-    @test @allocated(Dewdrop.draw_normal(Float32, UInt64(0x1234), 2, 3)) == 0
-    @test @allocated(Dewdrop.draw_normal(Float64, UInt64(0x1234), 2, 3)) == 0
+    _meanvar(x) = (μ = sum(x) / length(x); (μ, sum(y -> (y - μ)^2, x) / length(x)))
 end
 
-@testset "WhiteNoise OU stationary variance (exact, dt-invariant)" begin
+@testitem "draw_normal (counter-based Gaussian)" tags = [:fast] setup = [Noise] begin
+    let
+        seed = UInt64(0x00C0FFEE)
+        # purity: identical inputs -> identical draw
+        @test Dewdrop.draw_normal(Float64, seed, 5, 3) === Dewdrop.draw_normal(Float64, seed, 5, 3)
+        # distinct step/entity -> (almost surely) distinct draw
+        @test Dewdrop.draw_normal(Float64, seed, 5, 3) != Dewdrop.draw_normal(Float64, seed, 5, 4)
+        @test Dewdrop.draw_normal(Float64, seed, 5, 3) != Dewdrop.draw_normal(Float64, seed, 6, 3)
+        # 4-arg ≡ 5-arg(batch = 0): the scalar path is the batch-0 column
+        @test Dewdrop.draw_normal(Float64, seed, 5, 3) === Dewdrop.draw_normal(Float64, seed, 5, 3, 0)
+
+        # standard-normal statistics over many independent draws
+        N = 200_000
+        s = [Dewdrop.draw_normal(Float64, seed, 1, i) for i in 1:N]
+        μ, v = _meanvar(s)
+        @test abs(μ) < 0.02
+        @test abs(v - 1.0) < 0.03
+
+        # distinct batches -> independent (uncorrelated) streams
+        a = [Dewdrop.draw_normal(Float64, seed, 1, i, 0) for i in 1:N]
+        b = [Dewdrop.draw_normal(Float64, seed, 1, i, 1) for i in 1:N]
+        μa = _meanvar(a)[1]; μb = _meanvar(b)[1]
+        cab = sum((a .- μa) .* (b .- μb)) / N
+        @test abs(cab) < 0.02
+
+        # parametric float type + finiteness (the log(0) guard holds)
+        @test Dewdrop.draw_normal(Float32, seed, 1, 1) isa Float32
+        @test all(isfinite, (Dewdrop.draw_normal(Float32, seed, k, 1) for k in 1:10_000))
+
+        # zero allocation in the inner loop (both float widths)
+        Dewdrop.draw_normal(Float32, UInt64(0x1234), 1, 1)
+        Dewdrop.draw_normal(Float64, UInt64(0x1234), 1, 1)
+        @test @allocated(Dewdrop.draw_normal(Float32, UInt64(0x1234), 2, 3)) == 0
+        @test @allocated(Dewdrop.draw_normal(Float64, UInt64(0x1234), 2, 3)) == 0
+    end
+end
+
+@testitem "WhiteNoise OU stationary variance (exact, dt-invariant)" tags = [:fast] setup = [Noise] begin
     # A purely subthreshold LIF (threshold pushed to +∞, no input) is an Ornstein--Uhlenbeck
     # process with stationary variance σ²τ/2. The exact-OU noise scaling reproduces this EXACTLY
     # at any dt; the literal Euler--Maruyama scaling σ√dt would be dt-biased; the dt-invariance
@@ -71,7 +74,7 @@ end
     @test isapprox(vars[1], vars[2]; rtol = 0.08)   # dt-invariance (selects OU over EM)
 end
 
-@testset "WhiteNoise: off ≡ no-noise; reproducible; raises rate" begin
+@testitem "WhiteNoise: off ≡ no-noise; reproducible; raises rate" tags = [:fast] setup = [Noise] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     dt, tend = 0.1, 500.0
     # the noise = nothing path is identical to a build with no noise kwarg (regression guard)
@@ -106,30 +109,32 @@ end
     @test r2 > r1 > 0
 end
 
-@testset "WhiteNoise: CPU broadcast ≡ JLArray fused; allocation-free" begin
-    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
-    dt = 0.1
-    prob = DewdropNetwork(
-        m, 64; input = 16.0, tspan = (0.0, 50.0),
-        noise = WhiteNoise(2.0; seed = UInt64(99))
-    )
-    # draw_normal is a pure function and JLArrays is CPU-backed, so the fused megakernel matches
-    # the broadcast path (same libm exp/log/cos/sqrt): bit-identical spikes, V within ULPs.
-    cpu = init(prob, FixedStep(dt))
-    gpu = adapt(JLArray, init(prob, FixedStep(dt)))
-    for _ in 1:500
-        step!(cpu); step!(gpu)
-    end
-    @test Array(gpu.spike_count) == cpu.spike_count
-    @test Array(gpu.state.state.V) ≈ cpu.state.state.V
-    @test sum(cpu.spike_count) > 0   # the regime actually fires (noise-driven)
+@testitem "WhiteNoise: CPU broadcast ≡ JLArray fused; allocation-free" tags = [:fast] setup = [Noise] begin
+    let
+        m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+        dt = 0.1
+        prob = DewdropNetwork(
+            m, 64; input = 16.0, tspan = (0.0, 50.0),
+            noise = WhiteNoise(2.0; seed = UInt64(99))
+        )
+        # draw_normal is a pure function and JLArrays is CPU-backed, so the fused megakernel matches
+        # the broadcast path (same libm exp/log/cos/sqrt): bit-identical spikes, V within ULPs.
+        cpu = init(prob, FixedStep(dt))
+        gpu = adapt(JLArray, init(prob, FixedStep(dt)))
+        for _ in 1:500
+            step!(cpu); step!(gpu)
+        end
+        @test Array(gpu.spike_count) == cpu.spike_count
+        @test Array(gpu.state.state.V) ≈ cpu.state.state.V
+        @test sum(cpu.spike_count) > 0   # the regime actually fires (noise-driven)
 
-    # allocation-free hot loop with noise active
-    warm = init(prob, FixedStep(dt)); step!(warm)
-    @test @allocated(step!(warm)) == 0
+        # allocation-free hot loop with noise active
+        warm = init(prob, FixedStep(dt)); step!(warm)
+        @test @allocated(step!(warm)) == 0
+    end
 end
 
-@testset "WhiteNoise: batched ≡ scalar reference (per-column streams)" begin
+@testitem "WhiteNoise: batched ≡ scalar reference (per-column streams)" tags = [:fast] setup = [Noise] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     dt = 0.1
     prob = DewdropNetwork(

@@ -1,19 +1,21 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
-using Statistics
+@testsnippet Dualexp begin
+    using Adapt
 
-# Dual-exponential COBA synapse (`DualExpSynapse`).
-# Two per-target accumulators `g_rise`/`g_decay`, both kicked by a
-# delivered weight, decay with `exp(-dt/τr)` / `exp(-dt/τd)`; the conductance is
-# `g(t) = a·(g_decay − g_rise)` with `a = (τd/(τd−τr))·(τr/τd)^(τr/(τr−τd))` (peak normalised to the
-# kick). COBA output `g·(Erev − V)`. A difference-of-exponentials PSG (rise then decay), vs the
-# single-exponential `ConductanceSynapse`.
+    using JLArrays
 
-dt = 0.1
+    using Statistics
 
-@testset "dual-exp normalisation coefficient" begin
+    # Dual-exponential COBA synapse (`DualExpSynapse`).
+    # Two per-target accumulators `g_rise`/`g_decay`, both kicked by a
+    # delivered weight, decay with `exp(-dt/τr)` / `exp(-dt/τd)`; the conductance is
+    # `g(t) = a·(g_decay − g_rise)` with `a = (τd/(τd−τr))·(τr/τd)^(τr/(τr−τd))` (peak normalised to the
+    # kick). COBA output `g·(Erev − V)`. A difference-of-exponentials PSG (rise then decay), vs the
+    # single-exponential `ConductanceSynapse`.
+
+    dt = 0.1
+end
+
+@testitem "dual-exp normalisation coefficient" tags = [:fast] setup = [Dualexp] begin
     τr, τd = 1.0, 5.0
     a = Dewdrop._dualexp_a(τr, τd)
     @test a ≈ (τd / (τd - τr)) * (τr / τd)^(τr / (τr - τd))
@@ -23,7 +25,7 @@ dt = 0.1
     @test_throws Exception DualExpSynapse(; τr = 3.0, τd = 3.0, Erev = 0.0)   # τr == τd is singular
 end
 
-@testset "dual-exp PSG kinetics vs analytic difference-of-exponentials" begin
+@testitem "dual-exp PSG kinetics vs analytic difference-of-exponentials" tags = [:fast] setup = [Dualexp] begin
     syn = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
     conn = fixed_prob(Dewdrop.CPU(), 1, 1, 1.0; weight = 1.0, delay = steps(1), seed = UInt64(1))
     st = Dewdrop._make_synstate(Dewdrop.CPU(), syn, conn, Float64, 1, dt)
@@ -45,7 +47,7 @@ end
     @test argmax(gs) > 1                            # peak is delayed (not at delivery)
 end
 
-@testset "dual-exp COBA transmission: post depolarised toward Erev" begin
+@testitem "dual-exp COBA transmission: post depolarised toward Erev" setup = [Dualexp] begin
     # neuron 1 driven supra-threshold (fires); neuron 2 receives an excitatory (Erev=0) dual-exp
     # conductance via a single 1→2 edge and depolarises above its rest.
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
@@ -72,7 +74,7 @@ end
     @test solF.record.g.data ≈ solS.record.g.data   # fused ≡ Serial accumulator
 end
 
-@testset "dual-exp COBA: CPU broadcast ≡ JLArray fused" begin
+@testitem "dual-exp COBA: CPU broadcast ≡ JLArray fused" tags = [:fast] setup = [Dualexp] begin
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 64, 64, 0.1; weight = 1.5, delay = steps(2), seed = UInt64(3))
     prob = DewdropNetwork(
@@ -89,7 +91,7 @@ end
     @test Array(gpu.state.state.V) ≈ cpu.state.state.V
 end
 
-@testset "dual-exp COBA: batched ≡ scalar reference" begin
+@testitem "dual-exp COBA: batched ≡ scalar reference" tags = [:fast] setup = [Dualexp] begin
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 80, 80, 0.1; weight = 1.5, delay = steps(2), seed = UInt64(5))
     prob = DewdropNetwork(

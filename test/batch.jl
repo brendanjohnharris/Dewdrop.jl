@@ -1,33 +1,40 @@
-using Dewdrop
-using Test
-using JLArrays
-using GPUArrays
-using Statistics
-using Adapt: adapt
+@testsnippet Batch begin
+    using JLArrays
 
-# Ensemble (tensor) batching (src/Batch.jl): run B independent network instances at once, sharing
-# connectivity STRUCTURE. The correctness check is a SCALAR REFERENCE: with the per-column drive
-# stream forced to 0 (the scalar default), batched column b must equal a scalar solve configured
-# with that column's input/v0: BIT-IDENTICALLY (delta synapses + counter RNG are exact). With
-# distinct streams the columns are independent realizations. No GPU is needed: KA kernels run on
-# the CPU backend, and JLArrays' allowscalar(false) proves the batched path never scalar-indexes.
-# (Real-CUDA correctness + the ensemble speedup are in test/cuda.jl, behind a functional GPU.)
+    using GPUArrays
 
-const ARCH = Dewdrop.CPU()
-_lif() = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
-function _ei_delta(input; N = 100, T = 80.0, arch = ARCH)
-    ce = fixed_prob(arch, N, N, 0.1; weight = 0.5, delay = steps(5), seed = UInt64(1), sources = 1:(4N ÷ 5), allow_self = false)
-    ci = fixed_prob(arch, N, N, 0.1; weight = -1.0, delay = steps(5), seed = UInt64(2), sources = (4N ÷ 5 + 1):N, allow_self = false)
-    return DewdropNetwork(
-        _lif(), N; input = input, tspan = (0.0, T), arch = arch,
-        projections = (Projection(DeltaSynapse(), ce), Projection(DeltaSynapse(), ci)),
-        drive = PoissonDrive(rate = 20.0, weight = 0.5, seed = UInt64(3))
-    )
+    using Statistics
+
+    using Adapt: adapt
+
+    # Ensemble (tensor) batching (src/Batch.jl): run B independent network instances at once, sharing
+    # connectivity STRUCTURE. The correctness check is a SCALAR REFERENCE: with the per-column drive
+    # stream forced to 0 (the scalar default), batched column b must equal a scalar solve configured
+    # with that column's input/v0: BIT-IDENTICALLY (delta synapses + counter RNG are exact). With
+    # distinct streams the columns are independent realizations. No GPU is needed: KA kernels run on
+    # the CPU backend, and JLArrays' allowscalar(false) proves the batched path never scalar-indexes.
+    # (Real-CUDA correctness + the ensemble speedup are in test/cuda.jl, behind a functional GPU.)
+
+    const ARCH = Dewdrop.CPU()
+
+    _lif() = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+
+    function _ei_delta(input; N = 100, T = 80.0, arch = ARCH)
+        ce = fixed_prob(arch, N, N, 0.1; weight = 0.5, delay = steps(5), seed = UInt64(1), sources = 1:(4N ÷ 5), allow_self = false)
+        ci = fixed_prob(arch, N, N, 0.1; weight = -1.0, delay = steps(5), seed = UInt64(2), sources = (4N ÷ 5 + 1):N, allow_self = false)
+        return DewdropNetwork(
+            _lif(), N; input = input, tspan = (0.0, T), arch = arch,
+            projections = (Projection(DeltaSynapse(), ce), Projection(DeltaSynapse(), ci)),
+            drive = PoissonDrive(rate = 20.0, weight = 0.5, seed = UInt64(3))
+        )
+    end
+
+    _colmat(vals, N) = repeat(reshape(collect(Float64, vals), 1, :), N, 1)   # (N,B) per-column constant input
+
+    _ncols_expected(T) = round(Int, T / 0.1)                                 # recorded columns at dt=0.1, every=1
 end
-_colmat(vals, N) = repeat(reshape(collect(Float64, vals), 1, :), N, 1)   # (N,B) per-column constant input
-_ncols_expected(T) = round(Int, T / 0.1)                                 # recorded columns at dt=0.1, every=1
 
-@testset "ensemble (tensor) batching" begin
+@testitem "ensemble (tensor) batching" setup = [Batch] begin
     @testset "RNG batch axis: 4-arg ≡ 5-arg(0); distinct batches independent" begin
         a = [Dewdrop.draw_uniform(Float64, UInt64(7), s, e) for s in 0:40 for e in 1:40]
         b = [Dewdrop.draw_uniform(Float64, UInt64(7), s, e, 0) for s in 0:40 for e in 1:40]
@@ -179,7 +186,7 @@ end
 # Named subpopulations are network metadata; a batched run must resolve them exactly as a scalar one.
 # The registry never reached `_make_batched_monitors`, so `Trace(:V; of = :E)` (a spec that works on
 # the scalar path) died with "unknown selector E", and the solution carried no registry at all.
-@testset "batched runs carry the subpopulation registry" begin
+@testitem "batched runs carry the subpopulation registry" setup = [Batch] begin
     nb = network(; tspan = (0.0, 40.0))
     population!(nb, :E, LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0), 6; input = 0.4)
     population!(nb, :I, LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0), 4; input = 0.25)
@@ -203,7 +210,7 @@ end
 
 # `streams` keys the per-column RNG. It must key the initial condition too, or an all-zero `streams`
 # stops reproducing the scalar reference the way the batched drive documents it does.
-@testset "batched v0 is drawn on the column\'s own stream" begin
+@testitem "batched v0 is drawn on the column's own stream" tags = [:fast] setup = [Batch] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 6; input = 0.0, tspan = (0.0, 10.0))
     v0 = (-70.0, -60.0)
@@ -217,7 +224,7 @@ end
 
 # The batched megakernel keeps the accumulators in registers too, so the same gate applies: their
 # per-(neuron, member) stores must appear exactly when a monitor reads them back.
-@testset "batched :itot/:gtot are materialised exactly when recorded" begin
+@testitem "batched :itot/:gtot are materialised exactly when recorded" setup = [Batch] begin
     N, B = 32, 3
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, N; input = 0.5, tspan = (0.0, 20.0))
@@ -237,7 +244,7 @@ end
 # The spatial reduction scales a `:mean` by dividing, not by multiplying by a precomputed reciprocal:
 # `x * inv(n)` differs from `x / n` in the last ulp for about a third of all `x`. Both aggregates come
 # from the same reduction here, so the mean is exactly the sum over n whenever the scaling is a division.
-@testset "batched :mean aggregate is the :sum divided by n, exactly" begin
+@testitem "batched :mean aggregate is the :sum divided by n, exactly" tags = [:fast] setup = [Batch] begin
     N, B = 60, 4
     prob = _ei_delta(0.0; N)
     sol = solve(
@@ -247,7 +254,7 @@ end
     @test sol.record.m.data == sol.record.s.data ./ N
 end
 
-@testset "the number of members is any whole number" begin
+@testitem "the number of members is any whole number" tags = [:fast] setup = [Batch] begin
     net = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0), 4; input = 30.0, tspan = (0.0, 50.0))
     count(batch) = solve(net, FixedStep(0.1); batch, progress = false).spike_count
     @test count(2.0) == count(2 // 1) == count(2)
@@ -255,7 +262,7 @@ end
 end
 
 # The batched step runs the canonical order in one pass, so it could only ignore another schedule.
-@testset "a batched run refuses another schedule" begin
+@testitem "a batched run refuses another schedule" tags = [:fast] setup = [Batch] begin
     lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     mk(schedule) = DewdropNetwork(lif, 4; input = 0.3, tspan = (0.0, 20.0), schedule)
     @test_throws ArgumentError init(mk(Schedule(:deliver, :integrate, :threshold, :propagate, :record)), FixedStep(0.1); batch = 2)

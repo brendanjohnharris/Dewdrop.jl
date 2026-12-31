@@ -1,14 +1,13 @@
-using Dewdrop
-using Dewdrop: Differentiable, duration
-using Test
-using ForwardDiff
-
 # The `Differentiable` backend swaps the discontinuous spike for a smooth fast-sigmoid surrogate + soft
 # reset + real-valued count, so a scalar loss is back-propagatable to the model parameters through the
 # whole time loop (surrogate-gradient training / gradient-based fitting). It is a SEPARATE step path; the
 # default backends stay bit-identical (covered by backends.jl `Serial ≡ Fused`).
 
-@testset "differentiable backend (surrogate-gradient training)" begin
+@testitem "differentiable backend (surrogate-gradient training)" begin
+    using Dewdrop: Differentiable, duration
+
+    using ForwardDiff
+
     # an unconnected LIF population driven above threshold; tref = 0 (conventional for surrogate training).
     build(R) = DewdropNetwork(
         LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = R, tref = 0.0),

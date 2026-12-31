@@ -1,11 +1,9 @@
-using Dewdrop
-using Test
-using Unitful
-
 # The Unitful boundary extension. Physical-unit inputs are converted + stripped to Dewdrop's
 # coherent canonical float system (ms, mV, nS, pA, pF, GΩ, kHz) at construction, so the engine
 # state stays plain isbits floats (the GPU requirement) while the API accepts real units.
-@testset "Unitful boundary extension" begin
+@testitem "Unitful boundary extension" begin
+    using Unitful
+
     @testset "neuron + synapse construction strips to canonical floats" begin
         mu = LIF(; τ = 20u"ms", EL = -60u"mV", Vθ = -50u"mV", Vr = -60u"mV", R = 0.1u"GΩ", tref = 5u"ms")
         mb = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 5.0)

@@ -1,14 +1,13 @@
-using Dewdrop
-using LoopVectorization        # activates DewdropLoopVectorizationExt → registers the Turbo kernels
-using Test
+@testitem "Turbo backend (LoopVectorization extension)" begin
+    using LoopVectorization        # activates DewdropLoopVectorizationExt → registers the Turbo kernels
 
-# The `Turbo` backend (SIMD via LoopVectorization): the dense membrane/threshold/reset is replaced by
-# a `@turbo`-vectorised kernel chosen per model (`turbo_kernel`), the rest of the step stays scalar.
-# Spike-IDENTICAL to `Serial` (V differs only at the SIMD-exp ULP level), CPU-only, opt-in. NOTE: this
-# file `using LoopVectorization`, so it must come AFTER test/backends.jl (which assumes no ext).
+    # The `Turbo` backend (SIMD via LoopVectorization): the dense membrane/threshold/reset is replaced by
+    # a `@turbo`-vectorised kernel chosen per model (`turbo_kernel`), the rest of the step stays scalar.
+    # Spike-IDENTICAL to `Serial` (V differs only at the SIMD-exp ULP level), CPU-only, opt-in. NOTE: this
+    # file `using LoopVectorization`, so it must come AFTER test/backends.jl (which assumes no ext).
 
-# the kernel that the guide gives as an example, as it is written there
-module TurboGuide
+    # the kernel that the guide gives as an example, as it is written there
+    module TurboGuide
     using Dewdrop
     @neuron MyLIF begin
         @parameters τ = 20.0f0 EL = 0.0f0 Vθ = 20.0f0 Vr = 5.0f0 R = 1.0f0 tref = 2.0f0
@@ -23,9 +22,8 @@ module TurboGuide
     for code in eachmatch(r"```julia\r?\n(.*?)```"s, read(joinpath(pkgdir(Dewdrop), "docs", "src", "guide", "turbo.md"), String))
         occursin("_turbo_mylif!", code[1]) && include_string(@__MODULE__, code[1])
     end
-end
+    end
 
-@testset "Turbo backend (LoopVectorization extension)" begin
     @test Dewdrop._turbo_available()                 # the extension loaded
     @test Dewdrop.supports_turbo(AdEx) && Dewdrop.supports_turbo(LIF)
     @test Dewdrop.turbo_kernel(AdEx) !== nothing && Dewdrop.turbo_kernel(LIF) !== nothing

@@ -1,32 +1,59 @@
-using Dewdrop
-using Test
-using GPUArrays, JLArrays
+@testsnippet Synapticinput begin
+    using GPUArrays, JLArrays
 
-# `SynapticInput` (src/SynapticInput.jl): a stimulus that arrives through a synapse. The stimulus gives the weight that
-# reaches each neuron in each step, and the synapse its decay, its reversal potential, and its way into the membrane.
+    # `SynapticInput` (src/SynapticInput.jl): a stimulus that arrives through a synapse. The stimulus gives the weight that
+    # reaches each neuron in each step, and the synapse its decay, its reversal potential, and its way into the membrane.
 
-struct InputDevice <: Dewdrop.AbstractArchitecture end                    # a stand-in for a device: its arrays are `JLArray`s
-Dewdrop.array_type(::InputDevice) = JLArray
+    struct InputDevice <: Dewdrop.AbstractArchitecture end                    # a stand-in for a device: its arrays are `JLArray`s
 
-_inlif(::Type{T} = Float64) where {T} = LIF(; τ = T(20), EL = T(-70), Vθ = T(-50), Vr = T(-60), R = T(0.1), tref = T(2))
-_input(syn, stim, targets, N; arch = Dewdrop.CPU()) = Projection(SynapticInput(syn, stim, targets), Dewdrop._empty_csr(arch, N))
-function _innet(syn, stim; N = 6, targets = 1:N, model = _inlif(), arch = Dewdrop.CPU(), kw...)
-    T = Dewdrop.float_type(model)
-    return DewdropNetwork(model, N; input = T(150), tspan = (T(0), T(60)), arch, projection = _input(syn, stim, targets, N; arch), kw...)
+    Dewdrop.array_type(::InputDevice) = JLArray
+
+    _inlif(::Type{T} = Float64) where {T} = LIF(; τ = T(20), EL = T(-70), Vθ = T(-50), Vr = T(-60), R = T(0.1), tref = T(2))
+
+    _input(syn, stim, targets, N; arch = Dewdrop.CPU()) = Projection(SynapticInput(syn, stim, targets), Dewdrop._empty_csr(arch, N))
+
+    function _innet(syn, stim; N = 6, targets = 1:N, model = _inlif(), arch = Dewdrop.CPU(), kw...)
+        T = Dewdrop.float_type(model)
+        return DewdropNetwork(model, N; input = T(150), tspan = (T(0), T(60)), arch, projection = _input(syn, stim, targets, N; arch), kw...)
+    end
+
+    _involts(net; kw...) = solve(net, FixedStep(0.1); record = (; V = Trace(:V)), progress = false, kw...).record.V.data
+
+    # one of each kind, for 600 steps
+    _instims(N; w = 1.0) = (
+        "PoissonDrive" => PoissonDrive(; rate = 0.4, weight = w, seed = 3),
+        "a rate per neuron" => InhomogeneousPoisson([0.1i for i in 1:N]; weight = w, seed = 4),
+        "a rate per neuron and step" => InhomogeneousPoisson([0.1i * (n > 200) for i in 1:N, n in 1:600]; weight = w, seed = 5),
+        "a rate function" => InhomogeneousPoisson((i, t) -> 0.1i + t / 200; weight = w, seed = 6),
+        "FunctionalKick" => FunctionalKick((i, t) -> w * (i + t / 30) / 20),
+        "TimedArray" => TimedArray([w * i * (n % 40 == 0) for i in 1:N, n in 1:600]; as = :kick),
+    )
+
+    # a stimulus that is only a description of its data until the network is built
+    struct Recipe <: Dewdrop.AbstractStimulus
+        steps::Int
+    end
+
+    Dewdrop.stim_point(::Type{Recipe}) = Val(:kick)
+
+    Dewdrop.stim_upload(r::Recipe, arch) = Dewdrop.stim_upload(TimedArray(zeros(r.steps); as = :kick), arch)
+
+    struct TableKick                                           # a stimulus by its methods alone
+        table::Matrix{Float64}
+    end
+
+    Dewdrop.stim_point(::Type{TableKick}) = Val(:kick)
+
+    Dewdrop.stim_kick(s::TableKick, x) = s.table[x.i, x.n + 1]
+
+    struct ReadsV <: Dewdrop.AbstractStimulus end                 # a kick that depends on the voltage
+
+    Dewdrop.stim_point(::Type{ReadsV}) = Val(:kick)
+
+    Dewdrop.stim_kick(::ReadsV, x) = x.v / 100
 end
-_involts(net; kw...) = solve(net, FixedStep(0.1); record = (; V = Trace(:V)), progress = false, kw...).record.V.data
 
-# one of each kind, for 600 steps
-_instims(N; w = 1.0) = (
-    "PoissonDrive" => PoissonDrive(; rate = 0.4, weight = w, seed = 3),
-    "a rate per neuron" => InhomogeneousPoisson([0.1i for i in 1:N]; weight = w, seed = 4),
-    "a rate per neuron and step" => InhomogeneousPoisson([0.1i * (n > 200) for i in 1:N, n in 1:600]; weight = w, seed = 5),
-    "a rate function" => InhomogeneousPoisson((i, t) -> 0.1i + t / 200; weight = w, seed = 6),
-    "FunctionalKick" => FunctionalKick((i, t) -> w * (i + t / 30) / 20),
-    "TimedArray" => TimedArray([w * i * (n % 40 == 0) for i in 1:N, n in 1:600]; as = :kick),
-)
-
-@testset "through a DeltaSynapse, the input is the voltage kick itself" begin
+@testitem "through a DeltaSynapse, the input is the voltage kick itself" setup = [Synapticinput] begin
     @testset "$name" for (name, stim) in _instims(6)
         plain = DewdropNetwork(_inlif(), 6; input = 150.0, tspan = (0.0, 60.0), stimuli = stim)
         for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 3))
@@ -35,21 +62,23 @@ _instims(N; w = 1.0) = (
     end
 end
 
-@testset "the synapse gives the events its decay and reversal potential" begin
-    N, nsteps, dt, τ, w = 3, 600, 0.1, 5.0, 2.0
-    events = [w * i * (n % (50i) == 7) for i in 1:N, n in 0:(nsteps - 1)]
-    held = accumulate((g, e) -> g * exp(-dt / τ) + e, events; dims = 2, init = 0.0)       # the state after each delivery
-    at(i, t) = held[i, round(Int, t / dt) + 1]
-    direct(stim) = _involts(DewdropNetwork(_inlif(), N; input = 150.0, tspan = (0.0, 60.0), stimuli = stim))
-    stim = TimedArray(events; as = :kick)
-    @test maximum(held) > w
-    @test _involts(_innet(ConductanceSynapse(; τ, Erev = 0.0), stim; N)) ≈ direct(FunctionalConductance(at; Erev = 0.0)) rtol = 1.0e-10
-    @test _involts(_innet(CurrentSynapse(; τ), stim; N)) ≈ direct(FunctionalCurrent(at)) rtol = 1.0e-10
-    @test direct(FunctionalConductance(at; Erev = 0.0)) != direct(FunctionalCurrent(at))
+@testitem "the synapse gives the events its decay and reversal potential" setup = [Synapticinput] begin
+    let
+        N, nsteps, dt, τ, w = 3, 600, 0.1, 5.0, 2.0
+        events = [w * i * (n % (50i) == 7) for i in 1:N, n in 0:(nsteps - 1)]
+        held = accumulate((g, e) -> g * exp(-dt / τ) + e, events; dims = 2, init = 0.0)       # the state after each delivery
+        at(i, t) = held[i, round(Int, t / dt) + 1]
+        direct(stim) = _involts(DewdropNetwork(_inlif(), N; input = 150.0, tspan = (0.0, 60.0), stimuli = stim))
+        stim = TimedArray(events; as = :kick)
+        @test maximum(held) > w
+        @test _involts(_innet(ConductanceSynapse(; τ, Erev = 0.0), stim; N)) ≈ direct(FunctionalConductance(at; Erev = 0.0)) rtol = 1.0e-10
+        @test _involts(_innet(CurrentSynapse(; τ), stim; N)) ≈ direct(FunctionalCurrent(at)) rtol = 1.0e-10
+        @test direct(FunctionalConductance(at; Erev = 0.0)) != direct(FunctionalCurrent(at))
+    end
 end
 
 # A synapse and a stimulus dispatch independently of each other, so every one of them takes part once.
-@testset "the same input on every path" begin
+@testitem "the same input on every path" setup = [Synapticinput] begin
     GPUArrays.allowscalar(false)
     alg = FixedStep(0.1)
     dual = (; τr = 1.0, τd = 5.0, Erev = 0.0)
@@ -72,7 +101,7 @@ end
     end
 end
 
-@testset "inputs add up, and keep the float type of the network" begin
+@testitem "inputs add up, and keep the float type of the network" setup = [Synapticinput] begin
     ampa, gaba = ConductanceSynapse(; τ = 5.0f0, Erev = 0.0f0), ConductanceSynapse(; τ = 10.0f0, Erev = -80.0f0)
     N, arch = 6, Dewdrop.CPU()
     drive(seed) = PoissonDrive(; rate = 0.5, weight = 0.8, seed)                  # `Float64` parameters
@@ -97,13 +126,13 @@ end
     @test (diff(pair.a.data; dims = 2) .> 0) == (diff(pair.b.data; dims = 2) .> 0)
 end
 
-@testset "a parameter of the synapse per member" begin
+@testitem "a parameter of the synapse per member" tags = [:fast] setup = [Synapticinput] begin
     net(τ) = _innet(ConductanceSynapse(; τ, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3))
     each = _involts(net(5.0); batch = 2, streams = [0, 0], syn_overrides = Dict(1 => (; τ = [5.0, 9.0])))
     @test each[:, 1, :] == _involts(net(5.0)) != _involts(net(9.0)) == each[:, 2, :]
 end
 
-@testset "a stacked member checks and offsets its own input" begin
+@testitem "a stacked member checks and offsets its own input" tags = [:fast] setup = [Synapticinput] begin
     N, alg = 6, FixedStep(0.1)
     rates(k) = InhomogeneousPoisson([0.1i for i in 1:k]; weight = 1.0, seed = 4)
     member(input; stim = rates(N)) = _innet(ConductanceSynapse(; τ = 5.0, Erev = 0.0), stim; targets = 2:4)
@@ -112,7 +141,7 @@ end
     end
 end
 
-@testset "what cannot be an input is refused" begin
+@testitem "what cannot be an input is refused" setup = [Synapticinput] begin
     N, alg = 6, FixedStep(0.1)
     ampa, poisson = ConductanceSynapse(; τ = 5.0, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0)
     for stim in (FunctionalCurrent(t -> 1.0), FunctionalConductance(t -> 1.0; Erev = 0.0), TimedArray(zeros(600)), WhiteNoise(1.0))
@@ -144,29 +173,24 @@ end
     @test_throws "covers only 600" step!(ig)
 end
 
-# a stimulus that is only a description of its data until the network is built
-struct Recipe <: Dewdrop.AbstractStimulus
-    steps::Int
-end
-Dewdrop.stim_point(::Type{Recipe}) = Val(:kick)
-Dewdrop.stim_upload(r::Recipe, arch) = Dewdrop.stim_upload(TimedArray(zeros(r.steps); as = :kick), arch)
-
-@testset "an input is set up with the network, like any other stimulus" begin
-    alg, ampa = FixedStep(0.1), ConductanceSynapse(; τ = 5.0, Erev = 0.0)
-    for kw in ((;), (; batch = 2))                                         # so the checks see the data that the run reads
-        @test init(_innet(ampa, Recipe(600)), alg; kw...).nsteps == 600
-        @test_throws "time points" init(_innet(ampa, Recipe(599)), alg; kw...)
+@testitem "an input is set up with the network, like any other stimulus" setup = [Synapticinput] begin
+    let
+        alg, ampa = FixedStep(0.1), ConductanceSynapse(; τ = 5.0, Erev = 0.0)
+        for kw in ((;), (; batch = 2))                                         # so the checks see the data that the run reads
+            @test init(_innet(ampa, Recipe(600)), alg; kw...).nsteps == 600
+            @test_throws "time points" init(_innet(ampa, Recipe(599)), alg; kw...)
+        end
+        gain = fill(1.0, 6)                                                    # and a device copies the arrays then
+        stim, arch = FunctionalKick((i, t) -> gain[i]), InputDevice()
+        direct = DewdropNetwork(_inlif(), 6; input = 150.0, tspan = (0.0, 60.0), arch, stimuli = stim)
+        through = _innet(DeltaSynapse(), stim; arch)
+        gain .= 5.0
+        V(net) = Array(solve!(init(net, alg)).state.state.V)
+        @test V(through) == V(direct) != V(_innet(DeltaSynapse(), stim; arch))
     end
-    gain = fill(1.0, 6)                                                    # and a device copies the arrays then
-    stim, arch = FunctionalKick((i, t) -> gain[i]), InputDevice()
-    direct = DewdropNetwork(_inlif(), 6; input = 150.0, tspan = (0.0, 60.0), arch, stimuli = stim)
-    through = _innet(DeltaSynapse(), stim; arch)
-    gain .= 5.0
-    V(net) = Array(solve!(init(net, alg)).state.state.V)
-    @test V(through) == V(direct) != V(_innet(DeltaSynapse(), stim; arch))
 end
 
-@testset "a population may have any name" begin
+@testitem "a population may have any name" tags = [:fast] setup = [Synapticinput] begin
     for name in (:input, :__input__)
         nb = network(; tspan = (0.0, 60.0))
         population!(nb, name, _inlif(), 2; input = 150.0)
@@ -178,73 +202,67 @@ end
     end
 end
 
-struct TableKick                                           # a stimulus by its methods alone
-    table::Matrix{Float64}
+@testitem "drive!(nb, target, synapse, stimulus)" setup = [Synapticinput] begin
+    let
+        ampa = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
+        stim = InhomogeneousPoisson((i, t, b) -> 0.1i + 0.05b; weight = 1.0, seed = 4)
+        function net(add!)
+            nb = network(; tspan = (0.0, 60.0))
+            population!(nb, :E, _inlif(), 4; input = 150.0)
+            population!(nb, :I, _inlif(), 2; input = 150.0)
+            add!(nb)
+            return build(nb)
+        end
+        built = net(nb -> drive!(nb, :I, ampa, stim))
+        p = only(built.projections)
+        @test p.synapse isa SynapticInput && p.synapse.targets == 5:6
+        @test _involts(built; batch = 2) == _involts(_innet(ampa, stim; targets = 5:6); batch = 2)
+        @test net(nb -> drive!(nb, :all, ampa, stim)).projections[1].synapse.targets == 1:6
+        @test eltype(solve(convertfloat(Float32, built), FixedStep(0.1f0); batch = 2, progress = false).state.state.V) == Float32
+        @test_throws "kick" net(nb -> drive!(nb, :I, ampa, FunctionalCurrent(t -> 1.0)))
+        # it takes no part in the default seeds of the virtual sources
+        sources!(nb) = drive!(nb, :E, ampa; rate = 20.0, n_ext = 10, p = 0.5)
+        @test net(nb -> (drive!(nb, :I, ampa, stim); sources!(nb))).projections[2].synapse.seed == net(sources!).projections[1].synapse.seed
+        nb = network(; tspan = (0.0, 60.0))
+        population!(nb, :E, _inlif(), 4)
+        drive!(nb, :E, ampa, stim)
+        for shown in (nb, build(nb))
+            @test occursin("input → E", sprint(show, MIME("text/plain"), shown))
+        end
+        text = sprint(show, MIME("text/plain"), p.synapse)
+        @test occursin("ConductanceSynapse", text) && occursin("InhomogeneousPoisson", text) && occursin("5:6", text)
+        @test count('\n', sprint(show, p.synapse)) == 0
+        # nor does the display spell out a table
+        for table in (TimedArray(zeros(6, 600); as = :kick), TableKick(zeros(6, 600)))
+            nb = network(; tspan = (0.0, 60.0))
+            population!(nb, :E, _inlif(), 6)
+            drive!(nb, :E, ampa, table)
+            p = only(build(nb).projections)
+            for shown in (nb, build(nb), p, p.synapse), text in (sprint(show, MIME("text/plain"), shown), sprint(show, shown))
+                @test length(text) < 1000
+            end
+        end
+        @test occursin("rate=0.4", sprint(show, SynapticInput(ampa, PoissonDrive(; rate = 0.4, weight = 1.0), 1:6)))
+    end
 end
-Dewdrop.stim_point(::Type{TableKick}) = Val(:kick)
-Dewdrop.stim_kick(s::TableKick, x) = s.table[x.i, x.n + 1]
 
-@testset "drive!(nb, target, synapse, stimulus)" begin
-    ampa = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
-    stim = InhomogeneousPoisson((i, t, b) -> 0.1i + 0.05b; weight = 1.0, seed = 4)
-    function net(add!)
-        nb = network(; tspan = (0.0, 60.0))
-        population!(nb, :E, _inlif(), 4; input = 150.0)
-        population!(nb, :I, _inlif(), 2; input = 150.0)
-        add!(nb)
-        return build(nb)
-    end
-    built = net(nb -> drive!(nb, :I, ampa, stim))
-    p = only(built.projections)
-    @test p.synapse isa SynapticInput && p.synapse.targets == 5:6
-    @test _involts(built; batch = 2) == _involts(_innet(ampa, stim; targets = 5:6); batch = 2)
-    @test net(nb -> drive!(nb, :all, ampa, stim)).projections[1].synapse.targets == 1:6
-    @test eltype(solve(convertfloat(Float32, built), FixedStep(0.1f0); batch = 2, progress = false).state.state.V) == Float32
-    @test_throws "kick" net(nb -> drive!(nb, :I, ampa, FunctionalCurrent(t -> 1.0)))
-    # it takes no part in the default seeds of the virtual sources
-    sources!(nb) = drive!(nb, :E, ampa; rate = 20.0, n_ext = 10, p = 0.5)
-    @test net(nb -> (drive!(nb, :I, ampa, stim); sources!(nb))).projections[2].synapse.seed == net(sources!).projections[1].synapse.seed
-    nb = network(; tspan = (0.0, 60.0))
-    population!(nb, :E, _inlif(), 4)
-    drive!(nb, :E, ampa, stim)
-    for shown in (nb, build(nb))
-        @test occursin("input → E", sprint(show, MIME("text/plain"), shown))
-    end
-    text = sprint(show, MIME("text/plain"), p.synapse)
-    @test occursin("ConductanceSynapse", text) && occursin("InhomogeneousPoisson", text) && occursin("5:6", text)
-    @test count('\n', sprint(show, p.synapse)) == 0
-    # nor does the display spell out a table
-    for table in (TimedArray(zeros(6, 600); as = :kick), TableKick(zeros(6, 600)))
-        nb = network(; tspan = (0.0, 60.0))
-        population!(nb, :E, _inlif(), 6)
-        drive!(nb, :E, ampa, table)
-        p = only(build(nb).projections)
-        for shown in (nb, build(nb), p, p.synapse), text in (sprint(show, MIME("text/plain"), shown), sprint(show, shown))
-            @test length(text) < 1000
+@testitem "a step with an input allocates nothing" setup = [Synapticinput] begin
+    let
+        poisson, alg = PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3), FixedStep(0.1)
+        dual = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
+        cases = (
+            (ConductanceSynapse(; τ = 5.0, Erev = 0.0), poisson, Serial()), (DeltaSynapse(), poisson, Serial()), (dual, poisson, Serial()),
+            (CurrentSynapse(; τ = 5.0), InhomogeneousPoisson((i, t) -> 0.1i + t / 200; weight = 1.0, seed = 6), Serial()), (dual, poisson, Fused()),
+        )
+        @testset "$(nameof(typeof(syn))), $(nameof(typeof(stim))), $backend" for (syn, stim, backend) in cases
+            warm = init(_innet(syn, stim), alg; backend)
+            step!(warm)
+            @test @allocated(step!(warm)) == 0
         end
     end
-    @test occursin("rate=0.4", sprint(show, SynapticInput(ampa, PoissonDrive(; rate = 0.4, weight = 1.0), 1:6)))
 end
 
-@testset "a step with an input allocates nothing" begin
-    poisson, alg = PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3), FixedStep(0.1)
-    dual = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
-    cases = (
-        (ConductanceSynapse(; τ = 5.0, Erev = 0.0), poisson, Serial()), (DeltaSynapse(), poisson, Serial()), (dual, poisson, Serial()),
-        (CurrentSynapse(; τ = 5.0), InhomogeneousPoisson((i, t) -> 0.1i + t / 200; weight = 1.0, seed = 6), Serial()), (dual, poisson, Fused()),
-    )
-    @testset "$(nameof(typeof(syn))), $(nameof(typeof(stim))), $backend" for (syn, stim, backend) in cases
-        warm = init(_innet(syn, stim), alg; backend)
-        step!(warm)
-        @test @allocated(step!(warm)) == 0
-    end
-end
-
-struct ReadsV <: Dewdrop.AbstractStimulus end                 # a kick that depends on the voltage
-Dewdrop.stim_point(::Type{ReadsV}) = Val(:kick)
-Dewdrop.stim_kick(::ReadsV, x) = x.v / 100
-
-@testset "every jump of a step is taken from the voltage at its start" begin
+@testitem "every jump of a step is taken from the voltage at its start" setup = [Synapticinput] begin
     jumps = (_input(DeltaSynapse(), FunctionalKick(t -> 1.0), 1:6, 6), _input(DeltaSynapse(), ReadsV(), 1:6, 6))
     net(projections) = DewdropNetwork(_inlif(), 6; input = 150.0, tspan = (0.0, 60.0), projections)
     ref = _involts(net(jumps); backend = Fused())
@@ -254,7 +272,7 @@ Dewdrop.stim_kick(::ReadsV, x) = x.v / 100
     end
 end
 
-@testset "an input is a projection by itself" begin
+@testitem "an input is a projection by itself" tags = [:fast] setup = [Synapticinput] begin
     N, ampa, stim = 6, ConductanceSynapse(; τ = 5.0, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0, seed = 3)
     net(; kw...) = DewdropNetwork(_inlif(), N; input = 150.0, tspan = (0.0, 60.0), kw...)
     input = SynapticInput(ampa, stim, 2:5)
@@ -269,32 +287,34 @@ end
     @test replay.synapse isa SpikeSourceArray && Dewdrop.nedges(replay.conn) == 0
 end
 
-@testset "a batch keeps no delay ring for an input" begin
+@testitem "a batch keeps no delay ring for an input" tags = [:fast] setup = [Synapticinput] begin
     ig = init(_innet(ConductanceSynapse(; τ = 5.0, Erev = 0.0), PoissonDrive(; rate = 0.4, weight = 1.0)), FixedStep(0.1); batch = 3)
     @test size(ig.syns[1].inner.buf.slots) == (0, 3, 1)
     @test size(ig.syns[1].inner.acc.g) == (6, 3)
 end
 
-@testset "the inputs of a builder are independent, unless they share a seed" begin
-    ampa = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
-    function events(first, second)                            # of two inputs, in each neuron and step
-        nb = network(; tspan = (0.0, 100.0))
-        population!(nb, :E, _inlif(), 200; input = 0.0)
-        drive!(nb, :E, ampa, first)
-        drive!(nb, :E, ampa, second)
-        record = (; a = Trace(:g; projection = 1), b = Trace(:g; projection = 2))
-        g = solve(build(nb), FixedStep(0.1); record, progress = false).record
-        return diff(g.a.data; dims = 2) .> 0, diff(g.b.data; dims = 2) .> 0
+@testitem "the inputs of a builder are independent, unless they share a seed" setup = [Synapticinput] begin
+    let
+        ampa = ConductanceSynapse(; τ = 5.0, Erev = 0.0)
+        function events(first, second)                            # of two inputs, in each neuron and step
+            nb = network(; tspan = (0.0, 100.0))
+            population!(nb, :E, _inlif(), 200; input = 0.0)
+            drive!(nb, :E, ampa, first)
+            drive!(nb, :E, ampa, second)
+            record = (; a = Trace(:g; projection = 1), b = Trace(:g; projection = 2))
+            g = solve(build(nb), FixedStep(0.1); record, progress = false).record
+            return diff(g.a.data; dims = 2) .> 0, diff(g.b.data; dims = 2) .> 0
+        end
+        poisson(rate; kw...) = PoissonDrive(; rate, weight = 0.5, kw...)
+        varying(; kw...) = InhomogeneousPoisson((i, t) -> 0.4; weight = 0.5, kw...)
+        for (first, second) in ((poisson(0.4), poisson(0.4)), (varying(), varying()))
+            a, b = events(first, second)
+            @test 0.03 < count(a) / length(a) < 0.05              # 0.04 events per step
+            @test count(a .& b) < 0.1 * count(a)                  # 4% of them coincide by chance; all would in one stream
+        end
+        a, b = events(poisson(2.4), poisson(1.0))
+        @test count(b .& .!a) > 0.5 * count(b)                    # in one stream, the slower never has an event alone
+        a, b = events(poisson(0.4; seed = 7), poisson(0.4; seed = 7))
+        @test a == b && any(a)                                    # one release that opens two kinds of receptor
     end
-    poisson(rate; kw...) = PoissonDrive(; rate, weight = 0.5, kw...)
-    varying(; kw...) = InhomogeneousPoisson((i, t) -> 0.4; weight = 0.5, kw...)
-    for (first, second) in ((poisson(0.4), poisson(0.4)), (varying(), varying()))
-        a, b = events(first, second)
-        @test 0.03 < count(a) / length(a) < 0.05              # 0.04 events per step
-        @test count(a .& b) < 0.1 * count(a)                  # 4% of them coincide by chance; all would in one stream
-    end
-    a, b = events(poisson(2.4), poisson(1.0))
-    @test count(b .& .!a) > 0.5 * count(b)                    # in one stream, the slower never has an event alone
-    a, b = events(poisson(0.4; seed = 7), poisson(0.4; seed = 7))
-    @test a == b && any(a)                                    # one release that opens two kinds of receptor
 end

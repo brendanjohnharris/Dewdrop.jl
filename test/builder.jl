@@ -1,56 +1,55 @@
-using Dewdrop
-using Test
-
 # A chained builder for E/I networks: one population of NE+NI neurons with named
 # :E (1:NE) and :I (NE+1:end) subpopulations, projections added by `connect!`, an external
 # drive by `drive!`, assembled with `build`. Removes the manual fixed_prob / sources /
 # Projection boilerplate that Brunel and Vogels-Abbott otherwise need.
-@testset "network builder API" begin
-    m = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 5.0)
+@testitem "network builder API" tags = [:fast] begin
+    let
+        m = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 5.0)
 
-    nb = network(m, 80, 20; arch = Dewdrop.CPU(), tspan = (0.0, 200.0))
-    @test nb isa Dewdrop.NetworkBuilder
-    project!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0); p = 0.1, weight = 0.6, delay = steps(1), seed = UInt64(1))
-    project!(nb, :I, ConductanceSynapse(τ = 10.0, Erev = -80.0); p = 0.1, weight = 6.7, delay = steps(1), seed = UInt64(2))
-    drive!(nb, PoissonDrive(; rate = 6.0, weight = 0.1, seed = UInt64(7)))
-    prob = build(nb)
+        nb = network(m, 80, 20; arch = Dewdrop.CPU(), tspan = (0.0, 200.0))
+        @test nb isa Dewdrop.NetworkBuilder
+        project!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0); p = 0.1, weight = 0.6, delay = steps(1), seed = UInt64(1))
+        project!(nb, :I, ConductanceSynapse(τ = 10.0, Erev = -80.0); p = 0.1, weight = 6.7, delay = steps(1), seed = UInt64(2))
+        drive!(nb, PoissonDrive(; rate = 6.0, weight = 0.1, seed = UInt64(7)))
+        prob = build(nb)
 
-    @test prob isa DewdropNetwork
-    @test prob.n == 100                         # NE + NI
-    @test length(prob.projections) == 2
-    @test prob.drive !== nothing
+        @test prob isa DewdropNetwork
+        @test prob.n == 100                         # NE + NI
+        @test length(prob.projections) == 2
+        @test prob.drive !== nothing
 
-    # the :E projection draws only from excitatory neurons (1..80): I neurons emit no E-edges
-    e_conn = prob.projections[1].conn
-    n_i_out = 0
-    for pre in 81:100
-        Dewdrop.for_each_post(e_conn, pre) do post, w, d
-            n_i_out += 1
+        # the :E projection draws only from excitatory neurons (1..80): I neurons emit no E-edges
+        e_conn = prob.projections[1].conn
+        n_i_out = 0
+        for pre in 81:100
+            Dewdrop.for_each_post(e_conn, pre) do post, w, d
+                n_i_out += 1
+            end
         end
+        @test n_i_out == 0
+
+        # the assembled problem runs (and the hot loop is concrete: the builder boundary is the
+        # only dynamic point), producing some activity
+        sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(),))
+        @test sol.nsteps == 2000
+        @test sum(sol.spike_count) > 0
+
+        # :all sources span the whole population
+        nb2 = network(m, 80, 20; arch = Dewdrop.CPU(), tspan = (0.0, 50.0))
+        project!(nb2, :all, CurrentSynapse(τ = 5.0); p = 0.05, weight = 1.0, delay = steps(1), seed = UInt64(3))
+        @test length(build(nb2).projections) == 1
+
+        # the 2-arg builder now registers the :E / :I subpops on the problem (for the reference API)
+        @test build(nb2).subpops.E == 1:80
+        @test build(nb2).subpops.I == 81:100
     end
-    @test n_i_out == 0
-
-    # the assembled problem runs (and the hot loop is concrete: the builder boundary is the
-    # only dynamic point), producing some activity
-    sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(),))
-    @test sol.nsteps == 2000
-    @test sum(sol.spike_count) > 0
-
-    # :all sources span the whole population
-    nb2 = network(m, 80, 20; arch = Dewdrop.CPU(), tspan = (0.0, 50.0))
-    project!(nb2, :all, CurrentSynapse(τ = 5.0); p = 0.05, weight = 1.0, delay = steps(1), seed = UInt64(3))
-    @test length(build(nb2).projections) == 1
-
-    # the 2-arg builder now registers the :E / :I subpops on the problem (for the reference API)
-    @test build(nb2).subpops.E == 1:80
-    @test build(nb2).subpops.I == 81:100
 end
 
 # Chained multi-population builder: `network(; tspan)` accumulates named populations via
 # `population!`, projections via `project!(src => dst, …)`, an external drive by `drive!`, assembled
 # by `build` into a flat DewdropNetwork with a subpop registry. Same-type groups with differing
 # parameters are merged into one `Heterogeneous` model (block per-neuron arrays).
-@testset "chained multi-population builder" begin
+@testitem "chained multi-population builder" begin
     @testset "named populations → registry + runs" begin
         nb = network(; arch = Dewdrop.CPU(), tspan = (0.0, 200.0))
         mE = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
@@ -152,7 +151,7 @@ end
 
 # `_build_projection` reads the keywords it knows by name, so a misspelling was silently dropped and
 # the projection was built with that setting's default.
-@testset "project! rejects unknown keywords" begin
+@testitem "project! rejects unknown keywords" tags = [:fast] begin
     nb() = (b = network(; tspan = (0.0, 20.0)); population!(b, :E, LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0), 8; input = 0.3); b)
     good = nb()
     @test project!(good, :E => :E, DeltaSynapse(); p = 0.3, weight = 0.2, delay = steps(1), seed = UInt64(1), allow_self = true) === good
@@ -166,7 +165,7 @@ end
 
 # A prebuilt connectome holds flat indices: made for other populations, it ran without an error and drove
 # the wrong neurons.
-@testset "a prebuilt connectome must fit its projection" begin
+@testitem "a prebuilt connectome must fit its projection" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     csr(edges, npre = 4, npost = npre) =
         Dewdrop.SparseCSR(Dewdrop.CPU(), [(e..., 1.0, 1) for e in edges]; npre, npost)

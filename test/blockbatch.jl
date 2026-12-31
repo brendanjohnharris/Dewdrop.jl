@@ -1,25 +1,183 @@
-using Dewdrop
-using Test
-using Adapt, GPUArrays, JLArrays
-using InteractiveUtils: subtypes
+@testsnippet Blockbatch begin
+    using Adapt, GPUArrays, JLArrays
 
-# Batching (src/BlockBatch.jl): run B network members together via `batch(...)` → `solve` → `BatchSolution`.
-# Three execution modes, auto-routed by what varies (and forceable via `mode=`):
-#   :shared:   fused shared-CSR ensemble (one connectome, B (N,B) columns; vary input/v0/seed).
-#   :multirun: B separate scalar solves SHARING the connectome array (vary the model; Mode-A memory, no kernel).
-#   :block:    block-diagonal stack into one network (distinct topology).
-# With NO drive the members are deterministic, so every mode must give the SAME per-member result.
+    using InteractiveUtils: subtypes
 
-_lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-_mk(I; seed = 1) = (
-    nb = network(; tspan = (0.0, 50.0));
-    population!(nb, :E, _lif(), 6; input = I);
-    project!(nb, :E => :E, DeltaSynapse(); p = 0.5, weight = 0.3, delay = steps(2), seed = UInt64(seed), allow_self = true);
-    build(nb)
-)
-_solve(net) = solve(net, FixedStep(0.1); progress = false)
+    # Batching (src/BlockBatch.jl): run B network members together via `batch(...)` → `solve` → `BatchSolution`.
+    # Three execution modes, auto-routed by what varies (and forceable via `mode=`):
+    #   :shared:   fused shared-CSR ensemble (one connectome, B (N,B) columns; vary input/v0/seed).
+    #   :multirun: B separate scalar solves SHARING the connectome array (vary the model; Mode-A memory, no kernel).
+    #   :block:    block-diagonal stack into one network (distinct topology).
+    # With NO drive the members are deterministic, so every mode must give the SAME per-member result.
 
-@testset "batching" begin
+    _lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+
+    _mk(I; seed = 1) = (
+        nb = network(; tspan = (0.0, 50.0));
+        population!(nb, :E, _lif(), 6; input = I);
+        project!(nb, :E => :E, DeltaSynapse(); p = 0.5, weight = 0.3, delay = steps(2), seed = UInt64(seed), allow_self = true);
+        build(nb)
+    )
+
+    _solve(net) = solve(net, FixedStep(0.1); progress = false)
+
+    # The result of a member must not depend on the mode. The tensor batch defines it: neuron `i` of member `b`
+    # sees every stimulus at its own index `i`, and draws from the random stream `streams[b]`.
+    const _MODES = (:shared, :fused, :multirun, :block)
+
+    # the recording `key` of member `b`, wherever the mode keeps it
+    function _member(bs, b, key = :s)
+        bs.mode === :multirun && return bs.raw[b].record[key].data
+        bs.mode === :block && return bs.raw.record[key].data[bs.raw.subpops[Symbol(:member, b)], :]
+        return bs.raw.record[key].data[:, b, :]
+    end
+
+    const UPLOADS = Ref(0)
+
+    struct Counted <: Dewdrop.AbstractStimulus end
+
+    Dewdrop.stim_point(::Type{Counted}) = Val(:kick)
+
+    Dewdrop.stim_kick(::Counted, x) = 0.1 * x.b
+
+    Dewdrop.stim_upload(s::Counted, arch) = (UPLOADS[] += 1; s)
+
+    struct Doubled <: Dewdrop.AbstractStimulus                                  # by every upload
+        kick::Float64
+    end
+
+    Dewdrop.stim_point(::Type{Doubled}) = Val(:kick)
+
+    Dewdrop.stim_kick(s::Doubled, x) = s.kick
+
+    Dewdrop.stim_upload(s::Doubled, arch) = Doubled(2 * s.kick)
+
+    struct _Doubled <: AbstractStimulus     # its upload changes it, which shows a second one
+        amplitude::Float64
+    end
+
+    Dewdrop.stim_point(::Type{_Doubled}) = Val(:current)
+
+    Dewdrop.stim_current(s::_Doubled, x) = s.amplitude
+
+    Dewdrop.stim_upload(s::_Doubled, arch) = _Doubled(2 * s.amplitude)
+
+    @neuron _Signed begin
+        @parameters τ = 1.0 R = 1.0 side = 0.0
+        @state V refrac
+        @asymptote R * I
+        @resistance R
+        @timeconstant τ
+        @threshold V ≥ 2 + copysign(1.0, side)
+        @reset 0.0
+        @refractory 0.0
+    end
+
+    # Neurons that jump to `target` in every step and fire from `_level` on.
+    abstract type _Jumper <: Dewdrop.AbstractNeuronModel end
+
+    Dewdrop.statevars(::Type{<:_Jumper}) = (:V, :refrac)
+
+    Dewdrop.float_type(::_Jumper) = Float64
+
+    Dewdrop.membrane_step(m::_Jumper, V, gtot, itot, dt) = m.target + itot
+
+    Dewdrop.threshold(m::_Jumper, V) = V ≥ _level(m)
+
+    Dewdrop.reset_value(::_Jumper) = 0.0
+
+    Dewdrop.refractory(::_Jumper) = 0.0
+
+    Dewdrop._resting(::_Jumper) = 0.0
+
+    # One stores a percentage as a fraction, the other derives a field: neither constructor gives a model back from its fields.
+    struct _Percent <: _Jumper
+        target::Float64
+        fraction::Float64
+        _Percent(target, percent) = new(target, percent / 100)
+    end
+
+    struct _Derived <: _Jumper
+        target::Float64
+        percent::Float64
+        fraction::Float64
+        _Derived(target, percent) = new(target, percent, percent / 100)
+    end
+
+    _level(m::Union{_Percent, _Derived}) = m.fraction
+
+    struct _InPlace <: _Jumper
+        target::Float64
+        levels::Vector{Float64}
+        _InPlace(target, percents) = new(target, percents ./= 100)
+    end
+
+    struct _InPlaceAdapted{A} <: _Jumper                          # `Adapt` calls the constructor that changes the array
+        target::Float64
+        levels::A
+        _InPlaceAdapted{A}(target, levels) where {A} = new{A}(target, levels)
+        _InPlaceAdapted(target, percents) = new{typeof(percents)}(target, percents ./= 100)
+    end
+
+    Adapt.@adapt_structure _InPlaceAdapted
+
+    _level(m::Union{_InPlace, _InPlaceAdapted}) = only(m.levels)
+
+    struct BatchDevice <: Dewdrop.AbstractArchitecture end
+
+    Dewdrop.array_type(::BatchDevice) = JLArray
+
+    struct _Checked{A} <: _Jumper                                 # reads its array, which a device forbids
+        target::Float64
+        levels::A
+        function _Checked{A}(target, levels) where {A}
+            levels[1] > 0 || throw(ArgumentError("a level must be positive"))
+            return new{A}(target, levels)
+        end
+        _Checked(target, levels) = new{typeof(levels)}(target, levels)
+    end
+
+    Adapt.@adapt_structure _Checked
+
+    _level(m::_Checked) = @inbounds m.levels[1]
+
+    struct _Ranged <: _Jumper                                     # takes other arguments than its fields
+        target::Float64
+        levels::StepRange{Int, Int}
+        _Ranged(levels) = new(0.0, levels)
+    end
+
+    _level(m::_Ranged) = first(m.levels)
+
+    struct _Either <: _Jumper                                     # a field of two number types
+        target::Float64
+        cut::Union{Float32, Float64}
+        fraction::Float64
+        _Either(target, cut, percent) = new(target, cut, percent / 100)
+    end
+
+    _level(m::_Either) = m.cut + m.fraction
+
+    struct _Kinetics
+        τ::Union{Float32, Float64, Vector{Float32}, Vector{Float64}}
+    end
+
+    struct _Decaying <: _Jumper
+        target::Float64
+        kinetics::_Kinetics
+    end
+
+    _level(m::_Decaying) = inv(only(m.kinetics.τ))                # 0.33333334 for 3.0f0, and 0.33333333 for 3.0
+
+    struct _Loose <: _Jumper                                      # a field of two number types, which no device array can hold
+        target::Float64
+        cut::Union{Float32, Float64}
+    end
+
+    _level(m::_Loose) = m.cut
+end
+
+@testitem "batching" setup = [Blockbatch] begin
     @testset "block-diagonal engine: each block ≡ that member standalone (deterministic)" begin
         n1, n2 = _mk(0.3), _mk(0.5)
         bd = Dewdrop._block_diagonal([n1, n2])
@@ -243,7 +401,7 @@ end
 
 # A drive carrying its own member-local wiring cannot be shared across the block: reusing member 1\'s
 # `extconn` would leave members 2..B undriven, silently and with no error.
-@testset "a replayed spike source is offset per member, not shared" begin
+@testitem "a replayed spike source is offset per member, not shared" tags = [:fast] setup = [Blockbatch] begin
     arch = Dewdrop.CPU()
     ec = fixed_prob(arch, 3, 6, 1.0; weight = 1.0, delay = steps(1), seed = UInt64(1))
     ssa = SpikeSourceArray(DeltaSynapse(), ec, trues(3, 20))
@@ -256,7 +414,7 @@ end
     @test Array(off.extconn.post) == Array(ec.post) .+ 6
 end
 
-@testset "every member of a block batch keeps its own replayed drive" begin
+@testitem "every member of a block batch keeps its own replayed drive" setup = [Blockbatch] begin
     arch = Dewdrop.CPU()
     N, n_ext, dt, tspan = 4, 2, 0.1, (0.0, 40.0)
     nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
@@ -278,7 +436,7 @@ end
 # A source synapse carries its own member-local wiring, so plasticity must refuse to wrap it and
 # block-stacking must refuse to share it. Both follow from `is_source_synapse`; the wiring offset
 # cannot be derived and needs a method per type. This fails if a new model misses either.
-@testset "every synapse model is classified, and every source model can be offset" begin
+@testitem "every synapse model is classified, and every source model can be offset" tags = [:fast] setup = [Blockbatch] begin
     arch = Dewdrop.CPU()
     ec = fixed_prob(arch, 3, 6, 1.0; weight = 1.0, delay = steps(1), seed = UInt64(1))
     sources = (
@@ -307,188 +465,182 @@ end
     @test Set(nameof.(subtypes(Dewdrop.AbstractSynapseModel))) == covered
 end
 
-# The result of a member must not depend on the mode. The tensor batch defines it: neuron `i` of member `b`
-# sees every stimulus at its own index `i`, and draws from the random stream `streams[b]`.
-const _MODES = (:shared, :fused, :multirun, :block)
-
-# the recording `key` of member `b`, wherever the mode keeps it
-function _member(bs, b, key = :s)
-    bs.mode === :multirun && return bs.raw[b].record[key].data
-    bs.mode === :block && return bs.raw.record[key].data[bs.raw.subpops[Symbol(:member, b)], :]
-    return bs.raw.record[key].data[:, b, :]
-end
-
-@testset "a member is the same in every mode, whatever drives it" begin
-    N, B, alg = 6, 3, FixedStep(0.1)
-    conn = fixed_prob(Dewdrop.CPU(), N, N, 0.5; weight = 0.4, delay = 0.5, seed = UInt64(7))
-    mk(more...; model = _lif(), input = 0.15, kw...) = DewdropNetwork(
-        model, N; input, tspan = (0.0, 100.0), projections = (Projection(DeltaSynapse(), conn), more...), kw...
-    )
-    through(stimulus) = Projection(
-        SynapticInput(ConductanceSynapse(; τ = 5.0, Erev = 0.0), stimulus, 1:N), Dewdrop._empty_csr(Dewdrop.CPU(), N)
-    )
-    raster(x; kw...) = solve(x, alg; record = (s = Spikes(),), progress = false, kw...)
-
-    random = (
-        "PoissonDrive" => mk(; drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3)),
-        "WhiteNoise" => mk(; noise = WhiteNoise(8.0; seed = 4)),
-        "InhomogeneousPoisson, a rate per neuron" =>
-            mk(; stimuli = InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 3.0, seed = 5)),
-        "InhomogeneousPoisson, rate(i, t)" =>
-            mk(; stimuli = InhomogeneousPoisson((i, t) -> 0.1 * i; weight = 3.0, seed = 5)),
-        "PoissonDrive through a synapse" => mk(through(PoissonDrive(; rate = 0.5, weight = 0.003, seed = 3))),
-        "a MultiModel" => mk(;
-            model = MultiModel([_lif(), AdaptLIF(; τ = 15.0, EL = -68.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0, a = 0.0, b = 0.01, τw = 50.0)], [4, 2]),
-            drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3)
-        ),
-    )
-    @testset "$name" for (name, net) in random
-        ref = raster(net; batch = B).record.s.data
-        @test ref[:, 1, :] == raster(net).record.s.data          # member 1 is the network solved by itself
-        @test any(ref) && ref[:, 1, :] != ref[:, 2, :]
-        for mode in _MODES
-            bs = raster(batch(fill(net, B)); mode)
-            @test bs.mode === mode && all(b -> _member(bs, b) == ref[:, b, :], 1:B)
-            same = raster(batch(fill(net, B)); mode, streams = zeros(Int, B))
-            @test all(b -> _member(same, b) == ref[:, 1, :], 1:B)
-        end
-    end
-
-    fixed = (
-        "a function of the neuron index" => mk(; stimuli = FunctionalCurrent((i, t) -> 0.05 * i)),
-        "rate(i, t, b) through a synapse" =>
-            mk(through(InhomogeneousPoisson((i, t, b) -> 0.1 * i + 0.05 * b; weight = 0.003, seed = 5))),
-        "a function of the neuron and the member" => mk(; stimuli = FunctionalCurrent((i, t, b) -> 0.03 * (i + b))),
-        "a TimedArray per neuron" => mk(; stimuli = TimedArray([0.05 * i * (n > 200) for i in 1:N, n in 1:1000])),
-        "a current per neuron and member" => mk(; stimuli = ConstantCurrent([0.03 * (i + b) for i in 1:N, b in 1:B])),
-    )
-    @testset "$name" for (name, net) in fixed
-        ref = raster(net; batch = B).record.s.data
-        @test any(ref) && ref[1, 1, :] != ref[N, 1, :]
-        for mode in _MODES
-            bs = raster(batch(fill(net, B)); mode)
-            @test all(b -> _member(bs, b) == ref[:, b, :], 1:B)
-        end
-    end
-
-    @testset "several jumps on one neuron add up in the same order" begin
-        # with one projection, the backends agree to the last bit; with two, only the same backend does
-        two = DewdropNetwork(
-            _lif(), N; input = 0.19, tspan = (0.0, 100.0), drive = PoissonDrive(; rate = 0.5, weight = 0.7, seed = 3), projections = map(
-                (0.37, -0.23, 0.11), UInt64.((11, 12, 13))
-            ) do weight, seed
-                Projection(DeltaSynapse(), fixed_prob(Dewdrop.CPU(), N, N, 0.5; weight, delay = 0.5, seed))
-            end
+@testitem "a member is the same in every mode, whatever drives it" setup = [Blockbatch] begin
+    let
+        N, B, alg = 6, 3, FixedStep(0.1)
+        conn = fixed_prob(Dewdrop.CPU(), N, N, 0.5; weight = 0.4, delay = 0.5, seed = UInt64(7))
+        mk(more...; model = _lif(), input = 0.15, kw...) = DewdropNetwork(
+            model, N; input, tspan = (0.0, 100.0), projections = (Projection(DeltaSynapse(), conn), more...), kw...
         )
-        volts(x; kw...) = solve(x, alg; record = (s = Trace(:V),), progress = false, kw...)
-        ref = volts(two; batch = B).record.s.data
-        @test ref[:, 1, :] == volts(two).record.s.data
-        for mode in _MODES, threads in (false, true)
-            bs = volts(batch(fill(two, B)); mode, threads)
-            @test all(b -> _member(bs, b) == ref[:, b, :], 1:B)
-        end
-    end
+        through(stimulus) = Projection(
+            SynapticInput(ConductanceSynapse(; τ = 5.0, Erev = 0.0), stimulus, 1:N), Dewdrop._empty_csr(Dewdrop.CPU(), N)
+        )
+        raster(x; kw...) = solve(x, alg; record = (s = Spikes(),), progress = false, kw...)
 
-    @testset "drive! source: its seed sets the spikes, for all members" begin
-        nb = network(; tspan = (0.0, 100.0))
-        population!(nb, :E, _lif(), N; input = 0.0)
-        drive!(nb, :E, DeltaSynapse(); rate = 200.0, n_ext = 12, p = 0.5, weight = 2.0, delay = steps(1), seed = UInt64(7))
-        net = build(nb)
-        own = raster(net).record.s.data
-        @test any(own)
-        for mode in _MODES
-            bs = raster(batch(fill(net, B)); mode)
-            @test all(b -> _member(bs, b) == own, 1:B)
-        end
-    end
-
-    @testset "v0" begin
-        net = mk(; input = 0.3)
-        own = [-70.0 + 3.0 * i for i in 1:N]
-        all_members = [-70.0 + i for i in 1:(N * B)]             # the members' neurons in a row
-        columns = reshape(all_members, N, B)
-        for (v0, ref0) in (-55.0 => -55.0, (-70.0, -50.0) => (-70.0, -50.0), own => own, columns => columns, all_members => columns)
-            ref = raster(net; batch = B, v0 = ref0).record.s.data
+        random = (
+            "PoissonDrive" => mk(; drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3)),
+            "WhiteNoise" => mk(; noise = WhiteNoise(8.0; seed = 4)),
+            "InhomogeneousPoisson, a rate per neuron" =>
+                mk(; stimuli = InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 3.0, seed = 5)),
+            "InhomogeneousPoisson, rate(i, t)" =>
+                mk(; stimuli = InhomogeneousPoisson((i, t) -> 0.1 * i; weight = 3.0, seed = 5)),
+            "PoissonDrive through a synapse" => mk(through(PoissonDrive(; rate = 0.5, weight = 0.003, seed = 3))),
+            "a MultiModel" => mk(;
+                model = MultiModel([_lif(), AdaptLIF(; τ = 15.0, EL = -68.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0, a = 0.0, b = 0.01, τw = 50.0)], [4, 2]),
+                drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3)
+            ),
+        )
+        @testset "$name" for (name, net) in random
+            ref = raster(net; batch = B).record.s.data
+            @test ref[:, 1, :] == raster(net).record.s.data          # member 1 is the network solved by itself
+            @test any(ref) && ref[:, 1, :] != ref[:, 2, :]
             for mode in _MODES
-                bs = raster(batch(fill(net, B)); mode, v0)
+                bs = raster(batch(fill(net, B)); mode)
+                @test bs.mode === mode && all(b -> _member(bs, b) == ref[:, b, :], 1:B)
+                same = raster(batch(fill(net, B)); mode, streams = zeros(Int, B))
+                @test all(b -> _member(same, b) == ref[:, 1, :], 1:B)
+            end
+        end
+
+        fixed = (
+            "a function of the neuron index" => mk(; stimuli = FunctionalCurrent((i, t) -> 0.05 * i)),
+            "rate(i, t, b) through a synapse" =>
+                mk(through(InhomogeneousPoisson((i, t, b) -> 0.1 * i + 0.05 * b; weight = 0.003, seed = 5))),
+            "a function of the neuron and the member" => mk(; stimuli = FunctionalCurrent((i, t, b) -> 0.03 * (i + b))),
+            "a TimedArray per neuron" => mk(; stimuli = TimedArray([0.05 * i * (n > 200) for i in 1:N, n in 1:1000])),
+            "a current per neuron and member" => mk(; stimuli = ConstantCurrent([0.03 * (i + b) for i in 1:N, b in 1:B])),
+        )
+        @testset "$name" for (name, net) in fixed
+            ref = raster(net; batch = B).record.s.data
+            @test any(ref) && ref[1, 1, :] != ref[N, 1, :]
+            for mode in _MODES
+                bs = raster(batch(fill(net, B)); mode)
                 @test all(b -> _member(bs, b) == ref[:, b, :], 1:B)
             end
         end
-        ref = raster(net; v0 = (-70.0, -50.0), v0_seed = UInt64(9)).record.s.data
-        for mode in _MODES                                       # an interval is drawn on the member's stream
-            bs = raster(batch(fill(net, B)); mode, v0 = (-70.0, -50.0), v0_seed = UInt64(9), streams = [0, 1, 0])
-            @test _member(bs, 1) == _member(bs, 3) == ref != _member(bs, 2)
+
+        @testset "several jumps on one neuron add up in the same order" begin
+            # with one projection, the backends agree to the last bit; with two, only the same backend does
+            two = DewdropNetwork(
+                _lif(), N; input = 0.19, tspan = (0.0, 100.0), drive = PoissonDrive(; rate = 0.5, weight = 0.7, seed = 3), projections = map(
+                    (0.37, -0.23, 0.11), UInt64.((11, 12, 13))
+                ) do weight, seed
+                    Projection(DeltaSynapse(), fixed_prob(Dewdrop.CPU(), N, N, 0.5; weight, delay = 0.5, seed))
+                end
+            )
+            volts(x; kw...) = solve(x, alg; record = (s = Trace(:V),), progress = false, kw...)
+            ref = volts(two; batch = B).record.s.data
+            @test ref[:, 1, :] == volts(two).record.s.data
+            for mode in _MODES, threads in (false, true)
+                bs = volts(batch(fill(two, B)); mode, threads)
+                @test all(b -> _member(bs, b) == ref[:, b, :], 1:B)
+            end
+        end
+
+        @testset "drive! source: its seed sets the spikes, for all members" begin
+            nb = network(; tspan = (0.0, 100.0))
+            population!(nb, :E, _lif(), N; input = 0.0)
+            drive!(nb, :E, DeltaSynapse(); rate = 200.0, n_ext = 12, p = 0.5, weight = 2.0, delay = steps(1), seed = UInt64(7))
+            net = build(nb)
+            own = raster(net).record.s.data
+            @test any(own)
+            for mode in _MODES
+                bs = raster(batch(fill(net, B)); mode)
+                @test all(b -> _member(bs, b) == own, 1:B)
+            end
+        end
+
+        @testset "v0" begin
+            net = mk(; input = 0.3)
+            own = [-70.0 + 3.0 * i for i in 1:N]
+            all_members = [-70.0 + i for i in 1:(N * B)]             # the members' neurons in a row
+            columns = reshape(all_members, N, B)
+            for (v0, ref0) in (-55.0 => -55.0, (-70.0, -50.0) => (-70.0, -50.0), own => own, columns => columns, all_members => columns)
+                ref = raster(net; batch = B, v0 = ref0).record.s.data
+                for mode in _MODES
+                    bs = raster(batch(fill(net, B)); mode, v0)
+                    @test all(b -> _member(bs, b) == ref[:, b, :], 1:B)
+                end
+            end
+            ref = raster(net; v0 = (-70.0, -50.0), v0_seed = UInt64(9)).record.s.data
+            for mode in _MODES                                       # an interval is drawn on the member's stream
+                bs = raster(batch(fill(net, B)); mode, v0 = (-70.0, -50.0), v0_seed = UInt64(9), streams = [0, 1, 0])
+                @test _member(bs, 1) == _member(bs, 3) == ref != _member(bs, 2)
+            end
+        end
+
+        @testset "the step of a block network" begin
+            for (_, net) in (random..., fixed[1:2]...)
+                integ = init(Dewdrop._block_diagonal(fill(net, B)), alg; v0 = -60.0)
+                step!(integ)
+                @test @allocated(step!(integ)) == 0
+            end
+
+            # the member of each neuron is an array too, so it must follow the state to a device
+            net = mk(;
+                drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3), noise = WhiteNoise(5.0; seed = 4), stimuli = (
+                    InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 1.0, seed = 5), FunctionalCurrent((i, t) -> 0.01 * i),
+                    TimedArray([0.01 * i for i in 1:N, n in 1:1000]),
+                )
+            )
+            block() = init(Dewdrop._block_diagonal(fill(net, B)), alg; v0 = -60.0)
+            GPUArrays.allowscalar(false)
+            device = solve!(adapt(JLArray, block()))
+            @test Array(device.spike_count) == solve!(block()).spike_count == vec(raster(net; batch = B, v0 = -60.0).spike_count)
+        end
+
+        @testset "sizes are checked in every mode" begin
+            bt = batch(fill(mk(), B))
+            for mode in (:auto, _MODES...)
+                @test_throws ArgumentError raster(bt; mode, streams = 0:(B - 2))
+                @test_throws DimensionMismatch raster(bt; mode, v0 = zeros(N + 1))
+                @test_throws DimensionMismatch raster(bt; mode, v0 = zeros(N, B + 1))
+            end
         end
     end
+end
 
-    @testset "the step of a block network" begin
-        for (_, net) in (random..., fixed[1:2]...)
-            integ = init(Dewdrop._block_diagonal(fill(net, B)), alg; v0 = -60.0)
-            step!(integ)
-            @test @allocated(step!(integ)) == 0
-        end
-
-        # the member of each neuron is an array too, so it must follow the state to a device
-        net = mk(;
-            drive = PoissonDrive(; rate = 0.5, weight = 2.0, seed = 3), noise = WhiteNoise(5.0; seed = 4), stimuli = (
-                InhomogeneousPoisson([0.1 * i for i in 1:N]; weight = 1.0, seed = 5), FunctionalCurrent((i, t) -> 0.01 * i),
-                TimedArray([0.01 * i for i in 1:N, n in 1:1000]),
+@testitem "members with their own connectome equal their own solves" setup = [Blockbatch] begin
+    let
+        # Weights that need another scale of the delay ring, and delays in ms or in steps: to stay exact, a member
+        # keeps what `init` derives from its own connectome.
+        alg = FixedStep(0.1)
+        mk(n, seed, weight, delay) = DewdropNetwork(
+            _lif(), n; input = 0.18, tspan = (0.0, 100.0), noise = WhiteNoise(5.0; seed = 4),
+            projection = Projection(
+                CurrentSynapse(τ = 5.0),
+                fixed_prob(Dewdrop.CPU(), n, n, 0.5; weight, delay, seed = UInt64(seed), allow_self = true)
             )
         )
-        block() = init(Dewdrop._block_diagonal(fill(net, B)), alg; v0 = -60.0)
-        GPUArrays.allowscalar(false)
-        device = solve!(adapt(JLArray, block()))
-        @test Array(device.spike_count) == solve!(block()).spike_count == vec(raster(net; batch = B, v0 = -60.0).spike_count)
-    end
-
-    @testset "sizes are checked in every mode" begin
-        bt = batch(fill(mk(), B))
-        for mode in (:auto, _MODES...)
-            @test_throws ArgumentError raster(bt; mode, streams = 0:(B - 2))
-            @test_throws DimensionMismatch raster(bt; mode, v0 = zeros(N + 1))
-            @test_throws DimensionMismatch raster(bt; mode, v0 = zeros(N, B + 1))
+        run(x; kw...) = solve(x, alg; record = (v = Trace(:V),), v0 = (-70.0, -50.0), progress = false, kw...)
+        own(net, b) = run(net; batch = 1, streams = [b - 1]).record.v.data[:, 1, :]
+        nets = [mk(6, 1, 0.037, 1.0), mk(6, 2, 37.1, steps(3)), mk(6, 3, 0.0123, 0.55)]
+        @test own(nets[1], 1) == run(nets[1]).record.v.data
+        for mode in (:auto, :multirun, :block)
+            bs = run(batch(nets); mode)
+            @test all(b -> _member(bs, b, :v) == own(nets[b], b), 1:3)
         end
-    end
-end
+        sizes = [nets[1], mk(8, 4, 0.5, 0.3)]
+        bs = run(batch(sizes))
+        @test bs.mode === :block && all(b -> _member(bs, b, :v) == own(sizes[b], b), 1:2)
 
-@testset "members with their own connectome equal their own solves" begin
-    # Weights that need another scale of the delay ring, and delays in ms or in steps: to stay exact, a member
-    # keeps what `init` derives from its own connectome.
-    alg = FixedStep(0.1)
-    mk(n, seed, weight, delay) = DewdropNetwork(
-        _lif(), n; input = 0.18, tspan = (0.0, 100.0), noise = WhiteNoise(5.0; seed = 4),
-        projection = Projection(
-            CurrentSynapse(τ = 5.0),
-            fixed_prob(Dewdrop.CPU(), n, n, 0.5; weight, delay, seed = UInt64(seed), allow_self = true)
+        # one projection serves them all if the coarsest scale holds their weights exactly
+        single = [mk(6, 1, 0.037f0, 1.0), mk(6, 2, 37.1f0, steps(3)), mk(6, 3, 0.0123f0, 0.55)]
+        nstacked(nets) = length(Dewdrop._block_diagonal(Dewdrop._resolve_members(nets, alg)).projections)
+        @test nstacked(nets) == 3 && nstacked(single) == 1
+        bs = run(batch(single); mode = :block)
+        @test all(b -> _member(bs, b, :v) == own(single[b], b), 1:3)
+
+        # the edge 1 → 6 of the first member would end at neuron 2 of the second
+        small(target, n) = DewdropNetwork(
+            _lif(), 4; input = 0.3, tspan = (0.0, 20.0),
+            projection = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, target, 100.0, 1)]; npre = n, npost = n))
         )
-    )
-    run(x; kw...) = solve(x, alg; record = (v = Trace(:V),), v0 = (-70.0, -50.0), progress = false, kw...)
-    own(net, b) = run(net; batch = 1, streams = [b - 1]).record.v.data[:, 1, :]
-    nets = [mk(6, 1, 0.037, 1.0), mk(6, 2, 37.1, steps(3)), mk(6, 3, 0.0123, 0.55)]
-    @test own(nets[1], 1) == run(nets[1]).record.v.data
-    for mode in (:auto, :multirun, :block)
-        bs = run(batch(nets); mode)
-        @test all(b -> _member(bs, b, :v) == own(nets[b], b), 1:3)
+        @test_throws ArgumentError solve(batch([small(6, 8), small(2, 4)]), alg; mode = :block, progress = false)
     end
-    sizes = [nets[1], mk(8, 4, 0.5, 0.3)]
-    bs = run(batch(sizes))
-    @test bs.mode === :block && all(b -> _member(bs, b, :v) == own(sizes[b], b), 1:2)
-
-    # one projection serves them all if the coarsest scale holds their weights exactly
-    single = [mk(6, 1, 0.037f0, 1.0), mk(6, 2, 37.1f0, steps(3)), mk(6, 3, 0.0123f0, 0.55)]
-    nstacked(nets) = length(Dewdrop._block_diagonal(Dewdrop._resolve_members(nets, alg)).projections)
-    @test nstacked(nets) == 3 && nstacked(single) == 1
-    bs = run(batch(single); mode = :block)
-    @test all(b -> _member(bs, b, :v) == own(single[b], b), 1:3)
-
-    # the edge 1 → 6 of the first member would end at neuron 2 of the second
-    small(target, n) = DewdropNetwork(
-        _lif(), 4; input = 0.3, tspan = (0.0, 20.0),
-        projection = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, target, 100.0, 1)]; npre = n, npost = n))
-    )
-    @test_throws ArgumentError solve(batch([small(6, 8), small(2, 4)]), alg; mode = :block, progress = false)
 end
-@testset "STDP members keep the delay ring of their own solves" begin
+
+@testitem "STDP members keep the delay ring of their own solves" setup = [Blockbatch] begin
     alg = FixedStep(0.1)
     run(x; kw...) = solve(x, alg; record = (v = Trace(:V),), progress = false, kw...)
     rule(A; kw...) = STDP(; Aplus = A, Aminus = A / 2, τplus = 20.0, τminus = 20.0, wmin = 0.0, kw...)
@@ -517,57 +669,60 @@ end
         @test all(b -> _member(bs, b, :v) == run(nets[b]).record.v.data, eachindex(nets))
     end
 end
-@testset "a stacked network knows the length of its members' input tables" begin
+
+@testitem "a stacked network knows the length of its members' input tables" tags = [:fast] setup = [Blockbatch] begin
     net = DewdropNetwork(_lif(), 4; input = 0.3, tspan = (0.0, 1.0), stimuli = (TimedArray(fill(0.1, 10)),))
     integ = init(Dewdrop._block_diagonal([net, net]), FixedStep(0.1); progress = false)
     solve!(integ)
     @test_throws ArgumentError step!(integ)
 end
 
-@testset "a mode refuses members it cannot tell apart" begin
-    alg = FixedStep(0.1)
-    run(x; kw...) = solve(x, alg; progress = false, kw...)
-    net(; tspan = (0.0, 40.0), kw...) = DewdropNetwork(_lif(), 4; input = 0.3, tspan, kw...)
+@testitem "a mode refuses members it cannot tell apart" setup = [Blockbatch] begin
+    let
+        alg = FixedStep(0.1)
+        run(x; kw...) = solve(x, alg; progress = false, kw...)
+        net(; tspan = (0.0, 40.0), kw...) = DewdropNetwork(_lif(), 4; input = 0.3, tspan, kw...)
 
-    # one time window, which `tspan` sets for built networks too
-    windows = batch([net(), net(; tspan = (0.0, 80.0))])
-    own = run(net(; tspan = (0.0, 60.0)))
-    for mode in (:auto, _MODES...)
-        @test_throws ArgumentError run(windows; mode)
-        bs = run(windows; mode, tspan = (0.0, 60.0))
-        @test bs.duration ≈ 60.0 && bs[1] == bs[2] == own.spike_count
-    end
-    lif32 = LIF(; τ = 20.0f0, EL = -70.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 100.0f0, tref = 2.0f0)
-    mixed = run(batch([DewdropNetwork(lif32, 4; input = 0.3, tspan = (0.0, 40.1)), net(; tspan = (0.0, 40.1))]))
-    @test mixed.mode === :multirun                               # the same window in two float types
+        # one time window, which `tspan` sets for built networks too
+        windows = batch([net(), net(; tspan = (0.0, 80.0))])
+        own = run(net(; tspan = (0.0, 60.0)))
+        for mode in (:auto, _MODES...)
+            @test_throws ArgumentError run(windows; mode)
+            bs = run(windows; mode, tspan = (0.0, 60.0))
+            @test bs.duration ≈ 60.0 && bs[1] == bs[2] == own.spike_count
+        end
+        lif32 = LIF(; τ = 20.0f0, EL = -70.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 100.0f0, tref = 2.0f0)
+        mixed = run(batch([DewdropNetwork(lif32, 4; input = 0.3, tspan = (0.0, 40.1)), net(; tspan = (0.0, 40.1))]))
+        @test mixed.mode === :multirun                               # the same window in two float types
 
-    # subpopulations and connectomes, which the tensor modes take from member 1
-    pops = [net(; subpops = (E = 1:1,)), net(; subpops = (E = 2:4,))]
-    bs = run(batch(pops); record = (s = Spikes(of = :E),))
-    @test bs.mode === :multirun
-    @test [size(_member(bs, b), 1) for b in 1:2] == [1, 3]
-    wired = [_mk(0.5; seed = 1), _mk(0.5; seed = 2)]
-    for mode in (:shared, :fused), nets in (pops, wired)
-        @test_throws ArgumentError run(batch(nets); mode)
-    end
-    @test_throws ArgumentError run(batch([net(), DewdropNetwork(_lif(), 5; input = 0.3, tspan = (0.0, 40.0))]); mode = :shared)
-    @test_throws ArgumentError run(batch(net(); τ = [20.0, 10.0]); mode = :shared)
+        # subpopulations and connectomes, which the tensor modes take from member 1
+        pops = [net(; subpops = (E = 1:1,)), net(; subpops = (E = 2:4,))]
+        bs = run(batch(pops); record = (s = Spikes(of = :E),))
+        @test bs.mode === :multirun
+        @test [size(_member(bs, b), 1) for b in 1:2] == [1, 3]
+        wired = [_mk(0.5; seed = 1), _mk(0.5; seed = 2)]
+        for mode in (:shared, :fused), nets in (pops, wired)
+            @test_throws ArgumentError run(batch(nets); mode)
+        end
+        @test_throws ArgumentError run(batch([net(), DewdropNetwork(_lif(), 5; input = 0.3, tspan = (0.0, 40.0))]); mode = :shared)
+        @test_throws ArgumentError run(batch(net(); τ = [20.0, 10.0]); mode = :shared)
 
-    # values that the members already carry, and a batch of none
-    alike, τ, I = batch([net(), net()]), [20.0, 10.0], [0.3, 0.5]
-    @test_throws ArgumentError run(alike; batch = 2)
-    @test_throws ArgumentError run(batch(net(); input = I); input = 0.5)
-    @test run(alike; model_overrides = (; τ)).spike_counts == run(batch(net(); τ)).spike_counts
-    @test run(alike; input = repeat(I', 4)).spike_counts == run(batch(net(); input = I)).spike_counts
-    @test run(alike; mode = :fused, input = repeat(I', 4)).spike_counts == run(batch(net(); input = I)).spike_counts
-    @test_throws ArgumentError run(batch(net(); input = I, τ); mode = :fused, input = 0.5)      # the members' inputs differ
-    for (mode, kw) in ((:multirun, (; input = 0.5)), (:block, (; input = 0.5)), ((m, (; model_overrides = (; τ))) for m in (:fused, :multirun, :block))...)
-        @test_throws ArgumentError run(alike; mode, kw...)
+        # values that the members already carry, and a batch of none
+        alike, τ, I = batch([net(), net()]), [20.0, 10.0], [0.3, 0.5]
+        @test_throws ArgumentError run(alike; batch = 2)
+        @test_throws ArgumentError run(batch(net(); input = I); input = 0.5)
+        @test run(alike; model_overrides = (; τ)).spike_counts == run(batch(net(); τ)).spike_counts
+        @test run(alike; input = repeat(I', 4)).spike_counts == run(batch(net(); input = I)).spike_counts
+        @test run(alike; mode = :fused, input = repeat(I', 4)).spike_counts == run(batch(net(); input = I)).spike_counts
+        @test_throws ArgumentError run(batch(net(); input = I, τ); mode = :fused, input = 0.5)      # the members' inputs differ
+        for (mode, kw) in ((:multirun, (; input = 0.5)), (:block, (; input = 0.5)), ((m, (; model_overrides = (; τ))) for m in (:fused, :multirun, :block))...)
+            @test_throws ArgumentError run(alike; mode, kw...)
+        end
+        @test_throws ArgumentError run(batch(DewdropNetwork[]))
     end
-    @test_throws ArgumentError run(batch(DewdropNetwork[]))
 end
 
-@testset "members' neuron models merge into as few groups as possible" begin
+@testitem "members' neuron models merge into as few groups as possible" setup = [Blockbatch] begin
     alg = FixedStep(0.1)
     lif(; τ = 20.0, Vθ = -50.0) = LIF(; τ, EL = -70.0, Vθ, Vr = -60.0, R = 100.0, tref = 2.0)
     adex = AdEx(; C = 281.0, gL = 30.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -60.0, Vpeak = -40.0, a = 4.0, b = 80.0, τw = 144.0, tref = 2.0)
@@ -604,7 +759,7 @@ end
     end
 end
 
-@testset "parameter sweeps over each kind of base" begin
+@testitem "parameter sweeps over each kind of base" setup = [Blockbatch] begin
     alg = FixedStep(0.1)
     lif(τ, Vθ = -50.0) = LIF(; τ, EL = -70.0, Vθ, Vr = -60.0, R = 100.0, tref = 2.0)
     net(model, input = 0.3) = DewdropNetwork(model, 4; input, tspan = (0.0, 100.0))
@@ -640,7 +795,7 @@ end
     @test_throws ArgumentError solve(batch(_lif(); τ = [10.0, 20.0]), alg; tspan = (0.0, 50.0))
 end
 
-@testset "auto mode: STDP, schedules and model groups" begin
+@testitem "auto mode: STDP, schedules and model groups" setup = [Blockbatch] begin
     alg = FixedStep(0.1)
     run(x; kw...) = solve(x, alg; progress = false, kw...)
     mk(input; model = _lif(), plasticity = nothing, kw...) = DewdropNetwork(
@@ -664,7 +819,7 @@ end
     @test_throws ArgumentError run(batch(mk(0.3; schedule = no_reset); input = [0.3, 0.45]); mode = :shared)
 end
 
-@testset "a block network records a projection only if all members share it" begin
+@testitem "a block network records a projection only if all members share it" setup = [Blockbatch] begin
     mk(τ) = DewdropNetwork(
         _lif(), 4; input = 0.3, tspan = (0.0, 50.0), projection = Projection(
             CurrentSynapse(; τ),
@@ -681,7 +836,7 @@ end
     @test [_member(bs, 1), _member(bs, 2)] == own
 end
 
-@testset "a block network records a projection of one member under the member's own number" begin
+@testitem "a block network records a projection of one member under the member's own number" setup = [Blockbatch] begin
     conn(seed) = fixed_prob(Dewdrop.CPU(), 4, 4, 0.8; weight = 4.0, delay = steps(2), seed = UInt64(seed), allow_self = true)
     mk(τ; seed = 2) = DewdropNetwork(                            # the members share projection 1, and 2 only at equal τ
         _lif(), 4; input = 0.3, tspan = (0.0, 50.0),
@@ -718,19 +873,7 @@ end
     @test_throws "has no `g`" block(Trace(:g; of = :member2, projection = 2))
 end
 
-const UPLOADS = Ref(0)
-struct Counted <: Dewdrop.AbstractStimulus end
-Dewdrop.stim_point(::Type{Counted}) = Val(:kick)
-Dewdrop.stim_kick(::Counted, x) = 0.1 * x.b
-Dewdrop.stim_upload(s::Counted, arch) = (UPLOADS[] += 1; s)
-struct Doubled <: Dewdrop.AbstractStimulus                                  # by every upload
-    kick::Float64
-end
-Dewdrop.stim_point(::Type{Doubled}) = Val(:kick)
-Dewdrop.stim_kick(s::Doubled, x) = s.kick
-Dewdrop.stim_upload(s::Doubled, arch) = Doubled(2 * s.kick)
-
-@testset "an input through a synapse is uploaded with its network alone" begin
+@testitem "an input through a synapse is uploaded with its network alone" setup = [Blockbatch] begin
     net(τ) = DewdropNetwork(
         LIF(; τ, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0), 4; input = 0.0, tspan = (0.0, 200.0),
         projection = Projection(SynapticInput(DeltaSynapse(), Doubled(0.1), 1:4), Dewdrop._empty_csr(Dewdrop.CPU(), 4))
@@ -744,7 +887,7 @@ Dewdrop.stim_upload(s::Doubled, arch) = Doubled(2 * s.kick)
     end
 end
 
-@testset "a batch uploads a stimulus of its members once at most" begin
+@testitem "a batch uploads a stimulus of its members once at most" setup = [Blockbatch] begin
     arch = Dewdrop.CPU()
     net() = DewdropNetwork(
         _lif(), 4; input = 0.3, tspan = (0.0, 5.0), stimuli = Counted(),
@@ -762,7 +905,7 @@ end
     @test UPLOADS[] == 0
 end
 
-@testset "synapse parameters per member need members with one connectome" begin
+@testitem "synapse parameters per member need members with one connectome" setup = [Blockbatch] begin
     net = DewdropNetwork(
         _lif(), 4; input = 0.3, tspan = (0.0, 50.0), projection = Projection(
             CurrentSynapse(; τ = 5.0), fixed_prob(Dewdrop.CPU(), 4, 4, 0.8; weight = 4.0, delay = steps(2), seed = UInt64(1))
@@ -777,7 +920,7 @@ end
     @test run(:shared; swept...).spike_counts == run(:fused; swept...).spike_counts
 end
 
-@testset "members that differ in the sign of a zero differ" begin
+@testitem "members that differ in the sign of a zero differ" tags = [:fast] setup = [Blockbatch] begin
     net(a) = DewdropNetwork(
         _lif(), 2; input = 0.3, tspan = (0.0, 5.0),
         projection = Projection(SynapticInput(DeltaSynapse(), FunctionalKick((i, t) -> copysign(0.1, a[i])), 1:2), Dewdrop._empty_csr(Dewdrop.CPU(), 2))
@@ -789,7 +932,7 @@ end
     @test Dewdrop._same(NaN, NaN) && Dewdrop._same([NaN], [NaN]) && !Dewdrop._same(0.0, -0.0)
 end
 
-@testset "a single column of `ConstantCurrent` serves every member" begin
+@testitem "a single column of `ConstantCurrent` serves every member" setup = [Blockbatch] begin
     current = collect(range(0.3, 0.6; length = 6))
     net(c) = DewdropNetwork(_lif(), 6; input = 0.0, tspan = (0.0, 50.0), stimuli = ConstantCurrent(c))
     alone = _solve(net(current)).spike_count
@@ -799,7 +942,7 @@ end
     end
 end
 
-@testset "`input` replaces the shared one of members with parameters of their own" begin
+@testitem "`input` replaces the shared one of members with parameters of their own" tags = [:fast] setup = [Blockbatch] begin
     base = _mk(0.3)
     input = [0.3; 0.4; 0.5; 0.6; 0.7; 0.8;; 0.8; 0.7; 0.6; 0.5; 0.4; 0.3]
     own = [_solve(Dewdrop._respec(base; model = Dewdrop._setparams(base.model, (; τ)), input = input[:, b])).spike_count for (b, τ) in enumerate((20.0, 30.0))]
@@ -807,37 +950,21 @@ end
     @test solve(batch(base; τ = [20.0, 30.0]), FixedStep(0.1); mode = :fused, input, progress = false).spike_counts == own
 end
 
-@testset "a keyword that is `nothing` is absent ($mode)" for mode in (:shared, :multirun, :fused, :block)
-    b = batch([_mk(0.3)])
-    result(; kw...) = solve(b, FixedStep(0.1); mode, progress = false, kw...).spike_counts
-    @test result(; input = nothing, model_overrides = nothing, syn_overrides = nothing) == result()
+@testitem "a keyword that is `nothing` is absent" tags = [:fast] setup = [Blockbatch] begin
+    @testset "a keyword that is `nothing` is absent ($mode)" for mode in (:shared, :multirun, :fused, :block)
+        b = batch([_mk(0.3)])
+        result(; kw...) = solve(b, FixedStep(0.1); mode, progress = false, kw...).spike_counts
+        @test result(; input = nothing, model_overrides = nothing, syn_overrides = nothing) == result()
+    end
 end
 
-struct _Doubled <: AbstractStimulus     # its upload changes it, which shows a second one
-    amplitude::Float64
-end
-Dewdrop.stim_point(::Type{_Doubled}) = Val(:current)
-Dewdrop.stim_current(s::_Doubled, x) = s.amplitude
-Dewdrop.stim_upload(s::_Doubled, arch) = _Doubled(2 * s.amplitude)
-
-@testset "a rebuilt network keeps its uploaded stimuli" begin
+@testitem "a rebuilt network keeps its uploaded stimuli" tags = [:fast] setup = [Blockbatch] begin
     net = DewdropNetwork(_lif(), 2; input = 0.0, tspan = (0.0, 50.0), stimuli = _Doubled(0.15))
     @test only(Dewdrop._respec(net; tspan = (0.0, 20.0)).stimuli) == only(net.stimuli) == _Doubled(0.3)
     @test all(n -> only(n.stimuli) == _Doubled(0.3), batch(net; τ = [20.0, 30.0]).members)
 end
 
-@neuron _Signed begin
-    @parameters τ = 1.0 R = 1.0 side = 0.0
-    @state V refrac
-    @asymptote R * I
-    @resistance R
-    @timeconstant τ
-    @threshold V ≥ 2 + copysign(1.0, side)
-    @reset 0.0
-    @refractory 0.0
-end
-
-@testset "a batch keeps the sign of a zero parameter" begin
+@testitem "a batch keeps the sign of a zero parameter" setup = [Blockbatch] begin
     nets = [DewdropNetwork(_Signed(; side), 1; input = 2.0, tspan = (0.0, 5.0)) for side in (0.0, -0.0)]
     own = [solve(net, FixedStep(1.0)).spike_count for net in nets]
     @test own[1] != own[2]
@@ -846,66 +973,30 @@ end
     end
 end
 
-# Neurons that jump to `target` in every step and fire from `_level` on.
-abstract type _Jumper <: Dewdrop.AbstractNeuronModel end
-Dewdrop.statevars(::Type{<:_Jumper}) = (:V, :refrac)
-Dewdrop.float_type(::_Jumper) = Float64
-Dewdrop.membrane_step(m::_Jumper, V, gtot, itot, dt) = m.target + itot
-Dewdrop.threshold(m::_Jumper, V) = V ≥ _level(m)
-Dewdrop.reset_value(::_Jumper) = 0.0
-Dewdrop.refractory(::_Jumper) = 0.0
-Dewdrop._resting(::_Jumper) = 0.0
+@testitem "members keep their models, although the constructor changes its arguments" setup = [Blockbatch] begin
+    @testset "members keep their models, although the constructor changes its arguments ($M)" for M in (_Percent, _Derived)
+        alg = FixedStep(1.0)
+        net(percent) = DewdropNetwork(M(0.6, percent), 1; input = 0.0, tspan = (0.0, 1.0))
+        nets = [net(50), net(80)]
+        own = [solve(n, alg; progress = false).spike_count for n in nets]
+        @test own == [[1], [0]]
+        for mode in (:auto, :multirun, :block)
+            @test solve(batch(nets), alg; mode, progress = false).spike_counts == own
+        end
+        @test_throws "mode = :multirun" solve(batch(nets), alg; mode = :fused, progress = false)
+        nb = network(; tspan = (0.0, 1.0))
+        foreach(percent -> population!(nb, Symbol(:p, percent), M(0.6, percent), 1), (50, 80))
+        @test solve(build(nb), alg; progress = false).spike_count == [1, 0]
 
-# One stores a percentage as a fraction, the other derives a field: neither constructor gives a model back from its fields.
-struct _Percent <: _Jumper
-    target::Float64
-    fraction::Float64
-    _Percent(target, percent) = new(target, percent / 100)
-end
-struct _Derived <: _Jumper
-    target::Float64
-    percent::Float64
-    fraction::Float64
-    _Derived(target, percent) = new(target, percent, percent / 100)
-end
-_level(m::Union{_Percent, _Derived}) = m.fraction
-
-@testset "members keep their models, although the constructor changes its arguments ($M)" for M in (_Percent, _Derived)
-    alg = FixedStep(1.0)
-    net(percent) = DewdropNetwork(M(0.6, percent), 1; input = 0.0, tspan = (0.0, 1.0))
-    nets = [net(50), net(80)]
-    own = [solve(n, alg; progress = false).spike_count for n in nets]
-    @test own == [[1], [0]]
-    for mode in (:auto, :multirun, :block)
-        @test solve(batch(nets), alg; mode, progress = false).spike_counts == own
-    end
-    @test_throws "mode = :multirun" solve(batch(nets), alg; mode = :fused, progress = false)
-    nb = network(; tspan = (0.0, 1.0))
-    foreach(percent -> population!(nb, Symbol(:p, percent), M(0.6, percent), 1), (50, 80))
-    @test solve(build(nb), alg; progress = false).spike_count == [1, 0]
-
-    alike = [net(50), net(50)]                                # nothing to rebuild: one plain model serves them all
-    @test Dewdrop._block_diagonal(alike).model === M(0.6, 50)
-    for mode in (:auto, _MODES...)
-        @test solve(batch(alike), alg; mode, progress = false).spike_counts == [[1], [1]]
+        alike = [net(50), net(50)]                                # nothing to rebuild: one plain model serves them all
+        @test Dewdrop._block_diagonal(alike).model === M(0.6, 50)
+        for mode in (:auto, _MODES...)
+            @test solve(batch(alike), alg; mode, progress = false).spike_counts == [[1], [1]]
+        end
     end
 end
 
-struct _InPlace <: _Jumper
-    target::Float64
-    levels::Vector{Float64}
-    _InPlace(target, percents) = new(target, percents ./= 100)
-end
-struct _InPlaceAdapted{A} <: _Jumper                          # `Adapt` calls the constructor that changes the array
-    target::Float64
-    levels::A
-    _InPlaceAdapted{A}(target, levels) where {A} = new{A}(target, levels)
-    _InPlaceAdapted(target, percents) = new{typeof(percents)}(target, percents ./= 100)
-end
-Adapt.@adapt_structure _InPlaceAdapted
-_level(m::Union{_InPlace, _InPlaceAdapted}) = only(m.levels)
-
-@testset "a batch leaves alone an array that the constructor of a model changes" begin
+@testitem "a batch leaves alone an array that the constructor of a model changes" setup = [Blockbatch] begin
     alg = FixedStep(1.0)
     net(model) = DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0))
     table(target) = net(_InPlace(target, [80.0]))
@@ -932,7 +1023,7 @@ _level(m::Union{_InPlace, _InPlaceAdapted}) = only(m.levels)
     @test solve(build(nb), alg; progress = false).spike_count == [0, 1, 1]
 end
 
-@testset "a sweep refuses a constructor that changes its arguments" begin
+@testitem "a sweep refuses a constructor that changes its arguments" setup = [Blockbatch] begin
     alg = FixedStep(1.0)
     net(model) = DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0))
     advice = "its constructor changes them"
@@ -953,41 +1044,22 @@ end
     @test solve(made, alg; progress = false).spike_counts == own
 end
 
-struct BatchDevice <: Dewdrop.AbstractArchitecture end
-Dewdrop.array_type(::BatchDevice) = JLArray
-struct _Checked{A} <: _Jumper                                 # reads its array, which a device forbids
-    target::Float64
-    levels::A
-    function _Checked{A}(target, levels) where {A}
-        levels[1] > 0 || throw(ArgumentError("a level must be positive"))
-        return new{A}(target, levels)
-    end
-    _Checked(target, levels) = new{typeof(levels)}(target, levels)
-end
-Adapt.@adapt_structure _Checked
-_level(m::_Checked) = @inbounds m.levels[1]
-
-@testset "`:fused` takes a model that reads its array when it is made ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
-    levels = Dewdrop.on_architecture(arch, [0.8])
-    nets = [DewdropNetwork(_Checked(target, levels), 1; input = 0.0, tspan = (0.0, 1.0), arch) for target in (0.6, 0.9)]
-    for mode in (:auto, :fused)
-        bs = solve(batch(nets), FixedStep(1.0); mode, progress = false)
-        @test bs.mode === :fused && Array.(bs.spike_counts) == [[0], [1]]
-    end
-    tables = [DewdropNetwork(_Checked(0.6, Dewdrop.on_architecture(arch, [level])), n; input = 0.0, tspan = (0.0, 1.0), arch) for (level, n) in ((0.8, 1), (0.4, 2))]
-    for mode in (:auto, :block, :multirun)                    # each member with a table of its own
-        @test Array.(solve(batch(tables), FixedStep(1.0); mode, progress = false).spike_counts) == [[0], [1, 1]]
+@testitem "`:fused` takes a model that reads its array when it is made" setup = [Blockbatch] begin
+    @testset "`:fused` takes a model that reads its array when it is made ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
+        levels = Dewdrop.on_architecture(arch, [0.8])
+        nets = [DewdropNetwork(_Checked(target, levels), 1; input = 0.0, tspan = (0.0, 1.0), arch) for target in (0.6, 0.9)]
+        for mode in (:auto, :fused)
+            bs = solve(batch(nets), FixedStep(1.0); mode, progress = false)
+            @test bs.mode === :fused && Array.(bs.spike_counts) == [[0], [1]]
+        end
+        tables = [DewdropNetwork(_Checked(0.6, Dewdrop.on_architecture(arch, [level])), n; input = 0.0, tspan = (0.0, 1.0), arch) for (level, n) in ((0.8, 1), (0.4, 2))]
+        for mode in (:auto, :block, :multirun)                    # each member with a table of its own
+            @test Array.(solve(batch(tables), FixedStep(1.0); mode, progress = false).spike_counts) == [[0], [1, 1]]
+        end
     end
 end
 
-struct _Ranged <: _Jumper                                     # takes other arguments than its fields
-    target::Float64
-    levels::StepRange{Int, Int}
-    _Ranged(levels) = new(0.0, levels)
-end
-_level(m::_Ranged) = first(m.levels)
-
-@testset "`:fused` needs no constructor for models of equal content" begin
+@testitem "`:fused` needs no constructor for models of equal content" setup = [Blockbatch] begin
     conn = SparseCSR(Dewdrop.CPU(), [(1, 1, 2.0, 1)]; npre = 1, npost = 1)
     net(levels, τ) = DewdropNetwork(_Ranged(levels), 1; input = 2.0, tspan = (0.0, 3.0), projection = Projection(CurrentSynapse(; τ), conn))
     record = (i = Trace(:Isyn; projection = 1),)
@@ -998,15 +1070,7 @@ _level(m::_Ranged) = first(m.levels)
     @test [_member(bs, b, :i) for b in 1:2] == [run(net(ranges[b], τ[b])).record.i.data for b in 1:2]
 end
 
-struct _Either <: _Jumper                                     # a field of two number types
-    target::Float64
-    cut::Union{Float32, Float64}
-    fraction::Float64
-    _Either(target, cut, percent) = new(target, cut, percent / 100)
-end
-_level(m::_Either) = m.cut + m.fraction
-
-@testset "a group keeps the number type of its per-neuron values" begin
+@testitem "a group keeps the number type of its per-neuron values" setup = [Blockbatch] begin
     alg = FixedStep(1.0)
     fine = Heterogeneous(_Either(1.5, 1.0f0, 50.0); cut = [1.00000001], fraction = [50.0])     # just above `target`
     plain = _Either(1.5, 1.0f0, 0.0)
@@ -1022,69 +1086,60 @@ _level(m::_Either) = m.cut + m.fraction
     @test solve(build(nb), alg; progress = false).spike_count == [0, 1]
 end
 
-struct _Kinetics
-    τ::Union{Float32, Float64, Vector{Float32}, Vector{Float64}}
-end
-struct _Decaying <: _Jumper
-    target::Float64
-    kinetics::_Kinetics
-end
-_level(m::_Decaying) = inv(only(m.kinetics.τ))                # 0.33333334 for 3.0f0, and 0.33333333 for 3.0
-
-@testset "equal numbers of two types are two values" begin
-    alg = FixedStep(1.0)
-    for τs in ((3.0f0, 3.0), ([3.0f0], [3.0]))
-        nets = [DewdropNetwork(_Decaying(0.333333335, _Kinetics(τ)), 1; input = 0.0, tspan = (0.0, 1.0)) for τ in τs]
-        for mode in (:auto, :fused, :multirun, :block)
-            @test solve(batch(nets), alg; mode, progress = false).spike_counts == [[0], [1]]
+@testitem "equal numbers of two types are two values" setup = [Blockbatch] begin
+    let
+        alg = FixedStep(1.0)
+        for τs in ((3.0f0, 3.0), ([3.0f0], [3.0]))
+            nets = [DewdropNetwork(_Decaying(0.333333335, _Kinetics(τ)), 1; input = 0.0, tspan = (0.0, 1.0)) for τ in τs]
+            for mode in (:auto, :fused, :multirun, :block)
+                @test solve(batch(nets), alg; mode, progress = false).spike_counts == [[0], [1]]
+            end
+            @test_throws "same `model`" solve(batch(nets), alg; mode = :shared, progress = false)
         end
-        @test_throws "same `model`" solve(batch(nets), alg; mode = :shared, progress = false)
-    end
 
-    lif(τ) = LIF(; map(BigFloat, (; τ, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = 0))...)
-    nets = [DewdropNetwork(lif(τ), 1; input = big(2.0), tspan = (0, 3)) for τ in (1, 5)]
-    for mode in (:auto, :fused)
-        bs = solve(batch(nets), FixedStep(big(1.0)); mode, progress = false)
-        @test bs.mode === :fused && bs.spike_counts == [[3], [0]]
-    end
-end
-
-@testset "the arrays of a model move to the network ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
-    lif = LIF(; τ = 20.0, EL = 0.0, Vθ = 10.0, Vr = 0.0, R = 1.0, tref = 0.0)
-    for home in (Dewdrop.CPU(), BatchDevice())
-        h = Heterogeneous(lif; Vθ = Dewdrop.on_architecture(home, [10.0, 50.0]))
-        nb = network(; tspan = (0.0, 100.0), arch)
-        population!(nb, :E, h, 2; input = 20.0)
-        for net in (DewdropNetwork(h, 2; input = 20.0, tspan = (0.0, 100.0), arch), build(nb))
-            @test net.model.params.Vθ isa Dewdrop.array_type(arch)
-            @test Array(solve(net, FixedStep(0.1); progress = false).spike_count .> 0) == [true, false]
+        lif(τ) = LIF(; map(BigFloat, (; τ, EL = 0, Vθ = 1, Vr = 0, R = 1, tref = 0))...)
+        nets = [DewdropNetwork(lif(τ), 1; input = big(2.0), tspan = (0, 3)) for τ in (1, 5)]
+        for mode in (:auto, :fused)
+            bs = solve(batch(nets), FixedStep(big(1.0)); mode, progress = false)
+            @test bs.mode === :fused && bs.spike_counts == [[3], [0]]
         end
-        mixed = DewdropNetwork(MultiModel([h, LIF(20.0, 0.0, 10.0, 0.0, 1.0, 0.0)], [2, 0]), 2; input = 20.0, tspan = (0.0, 100.0), arch)
-        @test mixed.model.models[1].params.Vθ isa Dewdrop.array_type(arch)
-        @test Array(solve(mixed, FixedStep(0.1); progress = false).spike_count .> 0) == [true, false]
     end
 end
 
-struct _Loose <: _Jumper                                      # a field of two number types, which no device array can hold
-    target::Float64
-    cut::Union{Float32, Float64}
-end
-_level(m::_Loose) = m.cut
-
-@testset "a group keeps an array of one number type ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
-    alg = FixedStep(1.0)
-    cuts(T, x) = Dewdrop.on_architecture(arch, T[x])
-    models = (Heterogeneous(_Loose(1.0, 1.0f0); cut = cuts(Float32, 0.5)), Heterogeneous(_Loose(1.0, 1.0f0); cut = cuts(Float64, 1.00000001)), _Percent(0.6, 50))
-    nets = [DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0), arch) for model in models]
-    for mode in (:auto, :block, :multirun)
-        @test Array.(solve(batch(nets), alg; mode, progress = false).spike_counts) == [[1], [0], [1]]
+@testitem "the arrays of a model move to the network" setup = [Blockbatch] begin
+    @testset "the arrays of a model move to the network ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
+        lif = LIF(; τ = 20.0, EL = 0.0, Vθ = 10.0, Vr = 0.0, R = 1.0, tref = 0.0)
+        for home in (Dewdrop.CPU(), BatchDevice())
+            h = Heterogeneous(lif; Vθ = Dewdrop.on_architecture(home, [10.0, 50.0]))
+            nb = network(; tspan = (0.0, 100.0), arch)
+            population!(nb, :E, h, 2; input = 20.0)
+            for net in (DewdropNetwork(h, 2; input = 20.0, tspan = (0.0, 100.0), arch), build(nb))
+                @test net.model.params.Vθ isa Dewdrop.array_type(arch)
+                @test Array(solve(net, FixedStep(0.1); progress = false).spike_count .> 0) == [true, false]
+            end
+            mixed = DewdropNetwork(MultiModel([h, LIF(20.0, 0.0, 10.0, 0.0, 1.0, 0.0)], [2, 0]), 2; input = 20.0, tspan = (0.0, 100.0), arch)
+            @test mixed.model.models[1].params.Vθ isa Dewdrop.array_type(arch)
+            @test Array(solve(mixed, FixedStep(0.1); progress = false).spike_count .> 0) == [true, false]
+        end
     end
-    nb = network(; tspan = (0.0, 1.0), arch)
-    foreach((name, model) -> population!(nb, name, model, 1), (:single, :double, :other), models)
-    @test Array(solve(build(nb), alg; progress = false).spike_count) == [1, 0, 1]
 end
 
-@testset "the number types of the others' inputs do not change the current of a member" begin
+@testitem "a group keeps an array of one number type" setup = [Blockbatch] begin
+    @testset "a group keeps an array of one number type ($(nameof(typeof(arch))))" for arch in (Dewdrop.CPU(), BatchDevice())
+        alg = FixedStep(1.0)
+        cuts(T, x) = Dewdrop.on_architecture(arch, T[x])
+        models = (Heterogeneous(_Loose(1.0, 1.0f0); cut = cuts(Float32, 0.5)), Heterogeneous(_Loose(1.0, 1.0f0); cut = cuts(Float64, 1.00000001)), _Percent(0.6, 50))
+        nets = [DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0), arch) for model in models]
+        for mode in (:auto, :block, :multirun)
+            @test Array.(solve(batch(nets), alg; mode, progress = false).spike_counts) == [[1], [0], [1]]
+        end
+        nb = network(; tspan = (0.0, 1.0), arch)
+        foreach((name, model) -> population!(nb, name, model, 1), (:single, :double, :other), models)
+        @test Array(solve(build(nb), alg; progress = false).spike_count) == [1, 0, 1]
+    end
+end
+
+@testitem "the number types of the others' inputs do not change the current of a member" setup = [Blockbatch] begin
     lif = LIF(; map(Float32, (; τ = 0.01, EL = 0, Vθ = 0.01, Vr = 0, R = 1, tref = 0))...)
     net(input) = DewdropNetwork(lif, 1; input, tspan = (0, 1), stimuli = ConstantCurrent(-99 // 100))
     record = (i = Trace(:itot),)

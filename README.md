@@ -86,6 +86,17 @@ test suite is Aqua- and JET-clean.
 
 See the [documentation](https://brendanjohnharris.github.io/Dewdrop.jl/dev) for a full guide.
 
+## Tests
+
+```julia
+using Pkg
+Pkg.test("Dewdrop")                           # everything
+Pkg.test("Dewdrop"; test_args = ["fast"])     # the test items with the tag `:fast`
+```
+
+In a session of the `test` environment, `include("test/run.jl")` defines `runtests`: `runtests("fast")` runs the fast
+items, `runtests("stats")` one file, and `runtests()` everything. Tag an item `:fast` if it takes at most about a second.
+
 ## Benchmarks
 
 On an identical recurrent E/I AdEx network (same connectome, verified statistics), Dewdrop's `Fused`

@@ -1,11 +1,8 @@
-using Dewdrop
-using Test
-
 # The fixed-step engine behind the CommonSolve verbs (init/step!/solve!/
 # solve), driving a single LIF population. Validated in the SUBTHRESHOLD regime: with
 # constant sub-rheobase input the engine must reproduce the exact analytic trajectory
 # and never spike.
-@testset "CommonSolve engine (subthreshold)" begin
+@testitem "CommonSolve engine (subthreshold)" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     N = 5
     I = 0.1            # sub-rheobase: V∞ = -60 < Vθ = -50  → no spikes
@@ -42,30 +39,32 @@ end
 
 # The fixed-step loop runs millions of times, so the step must be allocation-free:
 # this also pins that the Val-dispatched schedule unrolls and the phases stay type-stable.
-@testset "step! is allocation-free" begin
-    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-    integ = init(DewdropNetwork(m, 64; input = 0.5, tspan = (0.0, 10.0)), FixedStep(0.1))
-    step!(integ)            # warm
-    step!(integ)
-    @test @allocated(step!(integ)) == 0
+@testitem "step! is allocation-free" tags = [:fast] begin
+    let
+        m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+        integ = init(DewdropNetwork(m, 64; input = 0.5, tspan = (0.0, 10.0)), FixedStep(0.1))
+        step!(integ)            # warm
+        step!(integ)
+        @test @allocated(step!(integ)) == 0
 
-    # and with a projection: a small connected network must not pay the scatter's `@threads`
-    # dispatch (see `_SCATTER_MIN_PER_THREAD`), which an unconnected network never exercises
-    conn = fixed_prob(Dewdrop.CPU(), 64, 64, 0.1; weight = 0.5, delay = steps(3), seed = UInt64(1))
-    ci = init(
-        DewdropNetwork(
-            m, 64; input = 0.5, tspan = (0.0, 10.0),
-            projections = (Projection(CurrentSynapse(τ = 5.0), conn),)
-        ), FixedStep(0.1)
-    )
-    for _ in 1:5
-        step!(ci)
+        # and with a projection: a small connected network must not pay the scatter's `@threads`
+        # dispatch (see `_SCATTER_MIN_PER_THREAD`), which an unconnected network never exercises
+        conn = fixed_prob(Dewdrop.CPU(), 64, 64, 0.1; weight = 0.5, delay = steps(3), seed = UInt64(1))
+        ci = init(
+            DewdropNetwork(
+                m, 64; input = 0.5, tspan = (0.0, 10.0),
+                projections = (Projection(CurrentSynapse(τ = 5.0), conn),)
+            ), FixedStep(0.1)
+        )
+        for _ in 1:5
+            step!(ci)
+        end
+        @test @allocated(step!(ci)) == 0
     end
-    @test @allocated(step!(ci)) == 0
 end
 
 # Step `n` begins at `tspan[1] + n*dt`; a window that is not a whole number of steps is rounded at its end.
-@testset "a run starts at tspan[1] and ends with a step" begin
+@testitem "a run starts at tspan[1] and ends with a step" begin
     lif(T) = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))
     solved(tspan, dt; kw...) = solve(DewdropNetwork(lif(typeof(dt)), 2; input = 0, tspan), FixedStep(dt); kw...)
     for kw in ((;), (; batch = 2))

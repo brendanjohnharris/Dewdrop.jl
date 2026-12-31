@@ -1,19 +1,20 @@
-using Dewdrop
-using Test
-using CairoMakie
-using TimeseriesMakie
+@testitem "Makie recipes" begin
+    using CairoMakie
 
-# The TimeseriesMakie extension: base neural recipes (spikeraster/psth/ratemap) live in TimeseriesMakie
-# and are specialised here for Dewdrop solutions; traceplot/phaseplane reuse traces/trajectory;
-# positionplot/connectivity are Dewdrop-only. The oracle is a full RENDER: each recipe is drawn into a
-# figure and saved (a recipe that merely builds but fails to draw is caught by `save`). Artifacts go to
-# the gitignored test/plots/ for visual inspection.
+    using TimeseriesMakie
 
-const MPLOTDIR = joinpath(@__DIR__, "plots")
-isdir(MPLOTDIR) || mkpath(MPLOTDIR)
-_saved(fig, name) = (p = joinpath(MPLOTDIR, name); save(p, fig); isfile(p))
+    # The TimeseriesMakie extension: base neural recipes (spikeraster/psth/ratemap) live in TimeseriesMakie
+    # and are specialised here for Dewdrop solutions; traceplot/phaseplane reuse traces/trajectory;
+    # positionplot/connectivity are Dewdrop-only. The oracle is a full RENDER: each recipe is drawn into a
+    # figure and saved (a recipe that merely builds but fails to draw is caught by `save`). Artifacts go to
+    # the gitignored test/plots/ for visual inspection.
 
-@testset "Makie recipes" begin
+    const MPLOTDIR = joinpath(@__DIR__, "plots")
+
+    isdir(MPLOTDIR) || mkpath(MPLOTDIR)
+
+    _saved(fig, name) = (p = joinpath(MPLOTDIR, name); save(p, fig); isfile(p))
+
     dt = 0.1
 
     @testset "base recipes on plain arrays" begin

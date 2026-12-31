@@ -1,19 +1,21 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
-using Statistics
+@testsnippet Frozendualexp begin
+    using Adapt
 
-# FrozenDualExpSynapse: frozen-current variant of `DualExpSynapse`. IDENTICAL dual-exponential
-# conductance kinetics (`g(t) = a·(g_decay − g_rise)`, same `a`/`decay_r`/`decay_d`), but the synaptic
-# current `g·(Erev − V)` is injected with `V` FROZEN at its pre-update value and does NOT enter the
-# effective leak (`gtot`); so it does not shunt the membrane time constant. Reproduces the BrainPy
-# `sum_current_inputs`/`COBA` integration. Only the accumulate step differs from exact COBA, so the test
-# focus is: (1) the accumulate semantics, (2) it diverges from exact, (3) every backend agrees.
+    using JLArrays
 
-dt = 0.1
+    using Statistics
 
-@testset "frozen dual-exp: same kinetics, constructor guard" begin
+    # FrozenDualExpSynapse: frozen-current variant of `DualExpSynapse`. IDENTICAL dual-exponential
+    # conductance kinetics (`g(t) = a·(g_decay − g_rise)`, same `a`/`decay_r`/`decay_d`), but the synaptic
+    # current `g·(Erev − V)` is injected with `V` FROZEN at its pre-update value and does NOT enter the
+    # effective leak (`gtot`); so it does not shunt the membrane time constant. Reproduces the BrainPy
+    # `sum_current_inputs`/`COBA` integration. Only the accumulate step differs from exact COBA, so the test
+    # focus is: (1) the accumulate semantics, (2) it diverges from exact, (3) every backend agrees.
+
+    dt = 0.1
+end
+
+@testitem "frozen dual-exp: same kinetics, constructor guard" tags = [:fast] setup = [Frozendualexp] begin
     fr = FrozenDualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
     ex = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
     @test (fr.τr, fr.τd, fr.Erev) == (ex.τr, ex.τd, ex.Erev)
@@ -24,7 +26,7 @@ dt = 0.1
     @test_throws Exception FrozenDualExpSynapse(; τr = 3.0, τd = 3.0, Erev = 0.0)   # τr == τd is singular
 end
 
-@testset "frozen dual-exp: accumulate is frozen current, no shunt" begin
+@testitem "frozen dual-exp: accumulate is frozen current, no shunt" tags = [:fast] setup = [Frozendualexp] begin
     fr = FrozenDualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
     ex = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
     conn = fixed_prob(Dewdrop.CPU(), 1, 1, 1.0; weight = 1.0, delay = steps(1), seed = UInt64(1))
@@ -47,7 +49,7 @@ end
     @test iff[1] ≈ g * (fr.Erev - V[1])
 end
 
-@testset "frozen dual-exp ≠ exact: different post dynamics" begin
+@testitem "frozen dual-exp ≠ exact: different post dynamics" setup = [Frozendualexp] begin
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
     mkedge() = fixed_prob(
         Dewdrop.CPU(), 2, 2, 1.0; weight = 5.0, delay = steps(1), seed = UInt64(1),
@@ -72,7 +74,7 @@ end
     @test !(solf.record.V.data[2, :] ≈ sole.record.V.data[2, :])   # but the two schemes diverge
 end
 
-@testset "frozen dual-exp: CPU broadcast ≡ JLArray fused" begin
+@testitem "frozen dual-exp: CPU broadcast ≡ JLArray fused" setup = [Frozendualexp] begin
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 64, 64, 0.1; weight = 1.5, delay = steps(2), seed = UInt64(3))
     prob = DewdropNetwork(
@@ -89,7 +91,7 @@ end
     @test Array(gpu.state.state.V) ≈ cpu.state.state.V
 end
 
-@testset "frozen dual-exp: batched ≡ scalar reference" begin
+@testitem "frozen dual-exp: batched ≡ scalar reference" tags = [:fast] setup = [Frozendualexp] begin
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -65.0, R = 1.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 80, 80, 0.1; weight = 1.5, delay = steps(2), seed = UInt64(5))
     prob = DewdropNetwork(

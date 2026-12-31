@@ -1,13 +1,14 @@
-using Dewdrop
-using Test
-using Adapt
-using JLArrays
+@testsnippet Scatter begin
+    using Adapt
+
+    using JLArrays
+end
 
 # The event-driven sparse scatter as a KernelAbstractions kernel: one thread per
 # presynaptic neuron, spiking ones walk their CSR row and deposit each synapse's weight into
 # the delay ring buffer at (now + per-synapse delay), accumulating atomically. The SAME
 # kernel runs on CPU and device arrays via `get_backend`.
-@testset "partitioned CSR scatter (KernelAbstractions)" begin
+@testitem "partitioned CSR scatter (KernelAbstractions)" tags = [:fast] setup = [Scatter] begin
     arch = Dewdrop.CPU()
     edges = [(1, 2, 0.5f0, 1), (1, 3, 0.25f0, 2), (2, 1, 1.0f0, 3), (4, 3, 2.0f0, 1)]
     conn = Dewdrop.SparseCSR(arch, edges; npre = 4, npost = 3)
@@ -41,7 +42,7 @@ end
 # The CPU scatter picks a serial or a threaded walk by how many edges this step deposits: threading
 # costs a fixed `@threads` dispatch that only pays on enough work. The ring holds fixed-point counts,
 # so integer addition is associative and both branches must leave exactly the same slots.
-@testset "the scatter's work gate changes speed, not results" begin
+@testitem "the scatter's work gate changes speed, not results" tags = [:fast] setup = [Scatter] begin
     N, L = 300, 8
     conn = Dewdrop._resolve_delays(
         fixed_prob(Dewdrop.CPU(), N, N, 0.2; weight = 0.5f0, delay = steps(3), seed = UInt64(1)), 0.1f0

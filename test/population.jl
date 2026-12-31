@@ -1,12 +1,12 @@
-using Dewdrop
-using Test
-using Adapt
-using StructArrays
-using JLArrays
-
 # Struct-of-arrays population state of `isbits` elements,
 # allocated through the architecture seam and movable to a device via `Adapt`.
-@testset "SoA population state" begin
+@testitem "SoA population state" tags = [:fast] begin
+    using Adapt
+
+    using StructArrays
+
+    using JLArrays
+
     arch = Dewdrop.CPU()
     pop = Dewdrop.Population(arch, Float32, (:V, :ge), 4)
 

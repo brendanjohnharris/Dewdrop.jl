@@ -1,11 +1,11 @@
-using Dewdrop
-using Test
-using Adapt
+@testsnippet Architecture begin
+    using Adapt
+end
 
 # The architecture seam.
 # A single `AbstractArchitecture` trait with a single allocation point, so the
 # whole simulation can be moved to a device via `Adapt`.
-@testset "architecture seam" begin
+@testitem "architecture seam" tags = [:fast] setup = [Architecture] begin
     @test Dewdrop.CPU() isa Dewdrop.AbstractArchitecture
 
     # `array_type` names the backing array type for an architecture.
@@ -29,7 +29,7 @@ end
 # The inverse map: recover the architecture that owns an array (counterpart of
 # `on_architecture`). Recurses through wrapper arrays to their parent; GPU array
 # types extend it in the GPU extension. Used by tests and the reinit path.
-@testset "inverse architecture map" begin
+@testitem "inverse architecture map" tags = [:fast] setup = [Architecture] begin
     @test Dewdrop.architecture([1.0, 2.0]) === Dewdrop.CPU()
     @test Dewdrop.architecture(view([1.0, 2.0, 3.0], 1:2)) === Dewdrop.CPU()        # SubArray
     @test Dewdrop.architecture(reshape(collect(1:12), 3, 4)) === Dewdrop.CPU()

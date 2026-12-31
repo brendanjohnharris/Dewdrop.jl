@@ -1,16 +1,15 @@
-using Dewdrop
-using Test
+@testsnippet Poissonsource begin
+    # Generic streaming Poisson drive (src/PoissonSource.jl): `PoissonSource{S}` decorates ANY synapse model `S`
+    # with a once-per-step Poisson event generator, scattering events through the SAME `scatter!` + delay-buffer
+    # + `_deliver!` pipeline the network uses for real spikes; so the postsynaptic kinetics are exactly `S`'s.
+    # Attachment to a postsynaptic population = the extconn's post indices fall in that population's global range.
+    # The generic streaming external drive (replacing bespoke per-model drive synapses), plus the targeted
+    # `drive!` builder verb.
 
-# Generic streaming Poisson drive (src/PoissonSource.jl): `PoissonSource{S}` decorates ANY synapse model `S`
-# with a once-per-step Poisson event generator, scattering events through the SAME `scatter!` + delay-buffer
-# + `_deliver!` pipeline the network uses for real spikes; so the postsynaptic kinetics are exactly `S`'s.
-# Attachment to a postsynaptic population = the extconn's post indices fall in that population's global range.
-# The generic streaming external drive (replacing bespoke per-model drive synapses), plus the targeted
-# `drive!` builder verb.
+    _lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+end
 
-_lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-
-@testset "PoissonSource: core decorator + attachment" begin
+@testitem "PoissonSource: core decorator + attachment" tags = [:fast] setup = [Poissonsource] begin
     arch = Dewdrop.CPU()
     N = 4
     # one virtual Poisson source wired to ONLY neuron 1; a big delta kick → each delivered event = a spike
@@ -34,7 +33,7 @@ _lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref =
     @test solve(mknet(300.0; seed = UInt64(2)), FixedStep(0.1); progress = false).spike_count != sol.spike_count
 end
 
-@testset "PoissonSource is generic over the inner synapse family" begin
+@testitem "PoissonSource is generic over the inner synapse family" tags = [:fast] setup = [Poissonsource] begin
     arch = Dewdrop.CPU()
     extconn = Dewdrop.SparseCSR(arch, [(1, 1, 30.0, 1)]; npre = 1, npost = 1)   # 1 source → 1 neuron, strong
     fires(syn) = solve(
@@ -57,37 +56,39 @@ end
 
 # With a drive as the only input, `:itot`/`:gtot` is what its synapse holds before the step's decay, and
 # `Trace(...; projection)` what is left after it.
-@testset "Trace reads the synapse that a drive wraps" begin
-    N, nsteps, dt = 4, 200, 0.1
-    ext = fixed_prob(Dewdrop.CPU(), 6, N, 0.6; weight = 0.3, delay = steps(2), seed = UInt64(5))
-    before(x, τ) = x.data .* exp(dt / τ)
-    a = Dewdrop._dualexp_a(1.0, 5.0)
-    cases = (
-        (CurrentSynapse(; τ = 5.0), (:Isyn,), :itot, r -> before(r.Isyn, 5.0)),
-        (ConductanceSynapse(; τ = 5.0, Erev = 0.0), (:g,), :gtot, r -> before(r.g, 5.0)),
-        (
-            DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0), (:g_rise, :g_decay), :gtot,
-            r -> a .* (before(r.g_decay, 5.0) .- before(r.g_rise, 1.0)),
-        ),
-    )
-    for (syn, vars, total, held) in cases, drive in (
-                PoissonSource(syn, ext; rate = 500.0, seed = 1),
-                Dewdrop.SpikeSourceArray(syn, ext, [isodd((i * n) ÷ 3) for i in 1:6, n in 1:nsteps]),
-            )
-        prob = DewdropNetwork(
-            _lif(), N; input = 0.0, tspan = (0.0, nsteps * dt),
-            projection = Projection(drive, Dewdrop._empty_csr(Dewdrop.CPU(), N))
+@testitem "Trace reads the synapse that a drive wraps" setup = [Poissonsource] begin
+    let
+        N, nsteps, dt = 4, 200, 0.1
+        ext = fixed_prob(Dewdrop.CPU(), 6, N, 0.6; weight = 0.3, delay = steps(2), seed = UInt64(5))
+        before(x, τ) = x.data .* exp(dt / τ)
+        a = Dewdrop._dualexp_a(1.0, 5.0)
+        cases = (
+            (CurrentSynapse(; τ = 5.0), (:Isyn,), :itot, r -> before(r.Isyn, 5.0)),
+            (ConductanceSynapse(; τ = 5.0, Erev = 0.0), (:g,), :gtot, r -> before(r.g, 5.0)),
+            (
+                DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0), (:g_rise, :g_decay), :gtot,
+                r -> a .* (before(r.g_decay, 5.0) .- before(r.g_rise, 1.0)),
+            ),
         )
-        rec = (; total = Trace(total), (v => Trace(v; projection = 1) for v in vars)...)
-        r = solve(prob, FixedStep(dt); record = rec).record
-        @test maximum(r.total.data) > 0
-        @test held(r) ≈ r.total.data
-        b = solve(prob, FixedStep(dt); batch = 2, record = rec).record
-        @test all(b[v].data[:, c, :] ≈ r[v].data for v in vars, c in 1:2)
+        for (syn, vars, total, held) in cases, drive in (
+                    PoissonSource(syn, ext; rate = 500.0, seed = 1),
+                    Dewdrop.SpikeSourceArray(syn, ext, [isodd((i * n) ÷ 3) for i in 1:6, n in 1:nsteps]),
+                )
+            prob = DewdropNetwork(
+                _lif(), N; input = 0.0, tspan = (0.0, nsteps * dt),
+                projection = Projection(drive, Dewdrop._empty_csr(Dewdrop.CPU(), N))
+            )
+            rec = (; total = Trace(total), (v => Trace(v; projection = 1) for v in vars)...)
+            r = solve(prob, FixedStep(dt); record = rec).record
+            @test maximum(r.total.data) > 0
+            @test held(r) ≈ r.total.data
+            b = solve(prob, FixedStep(dt); batch = 2, record = rec).record
+            @test all(b[v].data[:, c, :] ≈ r[v].data for v in vars, c in 1:2)
+        end
     end
 end
 
-@testset "drive! verb attaches a Poisson source to a population" begin
+@testitem "drive! verb attaches a Poisson source to a population" tags = [:fast] setup = [Poissonsource] begin
     nb = network(; tspan = (0.0, 200.0))
     population!(nb, :E, _lif(), 5; input = 0.0)
     population!(nb, :I, _lif(), 5; input = 0.0)
@@ -104,7 +105,7 @@ end
 end
 
 # One default seed for every drive gave them all the same external spikes and the same fan-out.
-@testset "drive! without a seed: each drive has its own wiring and spikes" begin
+@testitem "drive! without a seed: each drive has its own wiring and spikes" setup = [Poissonsource] begin
     function driven(seeds...; assemble = build)           # one drive onto :E per NamedTuple of seeds
         nb = network(; tspan = (0.0, 20.0))
         population!(nb, :E, _lif(), 50)
@@ -147,7 +148,7 @@ end
     end
 end
 
-@testset "PoissonSource renders cleanly (no CSR dump)" begin
+@testitem "PoissonSource renders cleanly (no CSR dump)" tags = [:fast] setup = [Poissonsource] begin
     arch = Dewdrop.CPU()
     extconn = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, 1), (2, 1, 1.0, 1)]; npre = 3, npost = 2)
     ps = PoissonSource(ConductanceSynapse(; τ = 5.0, Erev = 0.0), extconn; rate = 12.0)
@@ -162,7 +163,7 @@ end
 
 # `_synprestep!` replays column `n + 1` every step, so a pattern shorter than the run was a BoundsError
 # deep in the loop rather than a shape error at init (as `TimedArray` already gives).
-@testset "SpikeSourceArray pattern length is checked at init" begin
+@testitem "SpikeSourceArray pattern length is checked at init" tags = [:fast] setup = [Poissonsource] begin
     N, next, nsteps = 6, 4, 200
     ext = Dewdrop.SparseCSR(
         Dewdrop.CPU(), [(i, j, 0.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N
@@ -181,14 +182,14 @@ end
 
 # `domain_seed` narrowed the seed type at one point, turning a signed seed into a MethodError on a
 # public constructor; every other seeded entry point coerces rather than dispatches.
-@testset "PoissonSource accepts a signed seed" begin
+@testitem "PoissonSource accepts a signed seed" tags = [:fast] setup = [Poissonsource] begin
     ec = fixed_prob(Dewdrop.CPU(), 4, 4, 0.5; weight = 0.5, delay = steps(1), seed = UInt64(1))
     @test PoissonSource(DeltaSynapse(), ec; rate = 20.0, seed = 3) isa PoissonSource
     @test PoissonSource(DeltaSynapse(), ec; rate = 20.0, seed = 3).seed ==
         PoissonSource(DeltaSynapse(), ec; rate = 20.0, seed = UInt64(3)).seed
 end
 
-@testset "SpikeSourceArray needs one row per source" begin
+@testitem "SpikeSourceArray needs one row per source" tags = [:fast] setup = [Poissonsource] begin
     N, next, nsteps = 6, 4, 10
     ext = Dewdrop.SparseCSR(
         Dewdrop.CPU(), [(i, j, 0.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N

@@ -1,21 +1,22 @@
-using Dewdrop
-using Test
+@testsnippet BatchedParams begin
+    # Generic per-member ("(N,B)") batched parameters: the shared-connectome ensemble extended so a
+    # parameter may carry a per-member batch axis, resolved at the EXISTING `_resolve(m,i,b)` /
+    # `_bsyn_one(s,i,b)` seams (no new kernels). Built model-agnostically. Cases:
+    #   (a) a single-group `Heterogeneous` model runs in the (N,B) batch (per-neuron resolve under the batch axis);
+    #   (b) `BatchedModel` wraps ANY base + per-member (B) or per-(neuron,member) (N×B) overrides;
+    #   (c) synapse scalar params may be per-member (length B).
 
-# Generic per-member ("(N,B)") batched parameters: the shared-connectome ensemble extended so a
-# parameter may carry a per-member batch axis, resolved at the EXISTING `_resolve(m,i,b)` /
-# `_bsyn_one(s,i,b)` seams (no new kernels). Built model-agnostically. Cases:
-#   (a) a single-group `Heterogeneous` model runs in the (N,B) batch (per-neuron resolve under the batch axis);
-#   (b) `BatchedModel` wraps ANY base + per-member (B) or per-(neuron,member) (N×B) overrides;
-#   (c) synapse scalar params may be per-member (length B).
+    _adex() = AdEx(;
+        C = 281.0, gL = 30.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -60.0,
+        Vpeak = -40.0, a = 4.0, b = 80.0, τw = 144.0, tref = 2.0
+    )
 
-_adex() = AdEx(;
-    C = 281.0, gL = 30.0, EL = -70.0, VT = -50.0, ΔT = 2.0, Vr = -60.0,
-    Vpeak = -40.0, a = 4.0, b = 80.0, τw = 144.0, tref = 2.0
-)
-_net(model, N) = DewdropNetwork(model, N; input = 800.0, tspan = (0.0, 200.0))
-_run(model, N; kw...) = solve(_net(model, N), FixedStep(0.1); progress = false, kw...)
+    _net(model, N) = DewdropNetwork(model, N; input = 800.0, tspan = (0.0, 200.0))
 
-@testset "batched per-member params" begin
+    _run(model, N; kw...) = solve(_net(model, N), FixedStep(0.1); progress = false, kw...)
+end
+
+@testitem "batched per-member params" setup = [BatchedParams] begin
     @testset "(a) Heterogeneous model runs in the (N,B) batch ≡ standalone" begin
         N = 8
         # E/I adaptation pattern: first half adapt, second half do not.
@@ -177,7 +178,7 @@ end
 
 # With no explicit v0 each cell must start at its OWN resolved resting potential. A `BatchedModel`
 # delegated straight to its unswept base, so sweeping `EL` left every column starting at the base's.
-@testset "a swept EL sets each member's initial V" begin
+@testitem "a swept EL sets each member's initial V" tags = [:fast] setup = [BatchedParams] begin
     ELs = [-70.0, -60.0, -50.0]
     B = length(ELs)
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -45.0, Vr = -60.0, R = 100.0, tref = 2.0)
@@ -194,7 +195,7 @@ end
 end
 
 # The kernels read the arrays unchecked, and an override under an unknown name would change nothing.
-@testset "the parameter arrays of a batch are checked by name and size" begin
+@testitem "the parameter arrays of a batch are checked by name and size" setup = [BatchedParams] begin
     N, B = 4, 3
     lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), N, N, 0.8; weight = 0.1, delay = steps(1), seed = UInt64(1), allow_self = true)
@@ -225,7 +226,7 @@ end
     @test run(mk(); model_overrides = (; τ = 10.0)).spike_count == run(mk(); model_overrides = (; τ = fill(10.0, B))).spike_count
 end
 
-@testset "a sweep refuses equal rise and decay times" begin
+@testitem "a sweep refuses equal rise and decay times" setup = [BatchedParams] begin
     lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     conn = fixed_prob(Dewdrop.CPU(), 4, 4, 0.8; weight = 0.1, delay = steps(1), seed = UInt64(1), allow_self = true)
     for Synapse in (DualExpSynapse, FrozenDualExpSynapse)

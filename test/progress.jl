@@ -1,43 +1,43 @@
-using Dewdrop
-using Test
-using Logging
+@testitem "progress bar" begin
+    using Logging
 
-# Progress bar (src/Progress.jl): `solve(prob, alg; progress = …)` emits the ProgressLogging
-# convention (a `@logmsg LogLevel(-1) name progress=frac _id=id` per update) so VSCode /
-# TerminalLoggers render a live bar and a bare script silently filters it. We do NOT depend on any
-# progress package; the producer side is a logging convention, captured here with a `TestLogger`.
-#
-# What's checked:
-#   `:auto` (default) → on, but auto-SUPPRESSED until the run has run ~0.3 s wall-clock (so trivial
-#                       runs never flash a bar); the update stride is CALIBRATED to ~2 Hz.
-#   `true`            → force on from the start (visible during the calibration window too).
-#   `false`           → off (no records at all).
-#   "label"::String   → force on, custom bar name.
-#   N::Int            → force on, update every N steps (skip calibration).
-# The bar must NEVER perturb the simulation (read-only): a `progress` run is bit-identical to none.
+    # Progress bar (src/Progress.jl): `solve(prob, alg; progress = …)` emits the ProgressLogging
+    # convention (a `@logmsg LogLevel(-1) name progress=frac _id=id` per update) so VSCode /
+    # TerminalLoggers render a live bar and a bare script silently filters it. We do NOT depend on any
+    # progress package; the producer side is a logging convention, captured here with a `TestLogger`.
+    #
+    # What's checked:
+    #   `:auto` (default) → on, but auto-SUPPRESSED until the run has run ~0.3 s wall-clock (so trivial
+    #                       runs never flash a bar); the update stride is CALIBRATED to ~2 Hz.
+    #   `true`            → force on from the start (visible during the calibration window too).
+    #   `false`           → off (no records at all).
+    #   "label"::String   → force on, custom bar name.
+    #   N::Int            → force on, update every N steps (skip calibration).
+    # The bar must NEVER perturb the simulation (read-only): a `progress` run is bit-identical to none.
 
-# every captured log record carrying a `progress` kwarg → (record-id, fraction)
-function _progress_records(logs)
-    out = Tuple{Any, Any}[]
-    for r in logs, (k, v) in r.kwargs
-        k === :progress && push!(out, (r.id, v))
+    # every captured log record carrying a `progress` kwarg → (record-id, fraction)
+    function _progress_records(logs)
+        out = Tuple{Any, Any}[]
+        for r in logs, (k, v) in r.kwargs
+            k === :progress && push!(out, (r.id, v))
+        end
+        return out
     end
-    return out
-end
-_is_progress(r) = any(((k, v),) -> k === :progress, r.kwargs)
 
-# run `f` (a `solve` call) capturing progress log records at the ProgressLogging level (-1)
-function _capture(f)
-    logger = Test.TestLogger(min_level = Logging.LogLevel(-1))
-    res = Logging.with_logger(f, logger)
-    return res, _progress_records(logger.logs), logger.logs
-end
+    _is_progress(r) = any(((k, v),) -> k === :progress, r.kwargs)
 
-_lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-# suprathreshold input so there is real spiking dynamics; 50 neurons
-_prob(; tend) = DewdropNetwork(_lif(), 50; input = 0.25, tspan = (0.0, tend))
+    # run `f` (a `solve` call) capturing progress log records at the ProgressLogging level (-1)
+    function _capture(f)
+        logger = Test.TestLogger(min_level = Logging.LogLevel(-1))
+        res = Logging.with_logger(f, logger)
+        return res, _progress_records(logger.logs), logger.logs
+    end
 
-@testset "progress bar" begin
+    _lif() = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+
+    # suprathreshold input so there is real spiking dynamics; 50 neurons
+    _prob(; tend) = DewdropNetwork(_lif(), 50; input = 0.25, tspan = (0.0, tend))
+
     @testset "progress=true emits a monotone, single-id bar that completes" begin
         prob = _prob(tend = 2000.0)            # 20000 steps at dt=0.1
         _, recs, _ = _capture() do

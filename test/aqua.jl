@@ -1,10 +1,9 @@
-using Aqua
-using Dewdrop
-
 # Package-quality checks (Aqua), in their OWN file with a clean `using`, not nested
 # in the GPU-readiness testset (which loads JLArrays/GPUArrays and toggles allowscalar,
 # needlessly widening the method tables the ambiguity subprocess sees).
-@testset "Aqua quality" begin
+@testitem "Aqua quality" begin
+    using Aqua
+
     Aqua.test_all(
         Dewdrop;
         # persistent_tasks precompiles a wrapper package in a subprocess; the 5 s default
