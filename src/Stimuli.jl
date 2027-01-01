@@ -165,13 +165,6 @@ function stim_validate(c::ConstantCurrent, N, nsteps, dt)
 end
 export ConstantCurrent
 
-# * WhiteNoise gains the :noise point (struct in Noise.jl)
-stim_point(::Type{<:WhiteNoise}) = Val(:noise)
-@inline function stim_noise(w::WhiteNoise, x)
-    s = _noise_scale(w, x.m, x.dt)                       # exact-OU scale (Noise.jl)
-    return s * draw_normal(typeof(x.dt), w.seed, x.n, x.i, x.stream)
-end
-
 # * init-time hooks: device upload + shape validation
 # Two optional per-stimulus hooks the engine applies once (upload at network construction, validate at init),
 # defaulting to no-ops (`drive`/`noise` and any isbits stimulus need neither): `stim_upload` moves a
@@ -187,10 +180,10 @@ _check_single(c::ConstantCurrent) = size(c.input, 2) == 1 || throw(
     ArgumentError("input is a $(size(c.input)) matrix, one column per batch member: pass `batch = $(size(c.input, 2))`")
 )
 
-# Membership is `stim_point`, not the abstract type: `WhiteNoise` and `PoissonDrive` are defined before
-# `AbstractStimulus` and take part through the trait alone, so hooks keyed on the abstract type would
-# miss them. Checked
-# once, where the tuple is built, so a wrong object says so there rather than deep inside a kernel.
+# Membership is `stim_point`, so a stimulus need not be an `AbstractStimulus`. Checked once, where the tuple is built,
+# so a wrong object says so there rather than deep inside a kernel. The sums skip a point they do not know, which would
+# drop a stimulus with a misspelled one.
+const _STIM_POINTS = (Val(:current), Val(:conductance), Val(:kick), Val(:noise))
 function _check_stimulus(s)
     applicable(stim_point, typeof(s)) || throw(
         ArgumentError(
@@ -199,6 +192,9 @@ function _check_stimulus(s)
                 "FunctionalCurrent, TimedArray, InhomogeneousPoisson, …), a WhiteNoise, or a PoissonDrive; " *
                 "a SpikeSourceArray or PoissonSource is the synapse of a Projection."
         )
+    )
+    stim_point(typeof(s)) in _STIM_POINTS || throw(
+        ArgumentError("`stim_point` of $(nameof(typeof(s))) is $(stim_point(typeof(s))), but must be one of $(join(_STIM_POINTS, ", ", ", or "))")
     )
     _check_live(s)
     return s
@@ -529,6 +525,6 @@ export ramp, step_input, sinusoid, pulses
 @inline _stimtuple(::Nothing) = ()
 @inline _stimtuple(s::AbstractStimulus) = (s,)
 @inline _stimtuple(t::Tuple) = t
-@inline _stimtuple(t) = applicable(iterate, t) ? Tuple(t) : (t,)   # a lone `WhiteNoise` or `PoissonDrive`
+@inline _stimtuple(t) = applicable(iterate, t) ? Tuple(t) : (t,)   # a lone stimulus that is not an `AbstractStimulus`
 
 export AbstractStimulus, stim_point

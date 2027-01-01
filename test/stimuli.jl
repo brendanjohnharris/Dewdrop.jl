@@ -338,9 +338,8 @@ end
     end
 end
 
-# The seam's membership is the `stim_point` trait, not the `AbstractStimulus` subtype: `WhiteNoise` and
-# `PoissonDrive` are defined before the abstract type and take part through the trait alone. Init hooks
-# keyed on the abstract type missed them, so passing either through `stimuli =` was a MethodError.
+# `WhiteNoise` and `PoissonDrive` have keywords of their own, but are stimuli like any other. Passing either through
+# `stimuli =` was a MethodError.
 @testitem "WhiteNoise / PoissonDrive compose through `stimuli =`" tags = [:fast] setup = [Stimuli] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     mk(; kw...) = DewdropNetwork(m, 32; input = 15.0, tspan = (0.0, 200.0), kw...)
@@ -1026,4 +1025,25 @@ end
     x = [draw_normal(Float16, 1, 0, i) for i in 1:10_000]
     @test extrema(u) == (0, 1 - eps(Float16)) && isapprox(sum(Float64, u) / 10_000, 0.5; atol = 0.02)
     @test isapprox(sum(abs2 ∘ Float64, x) / 10_000, 1; atol = 0.06) && maximum(abs, x) > 3.5
+end
+
+# The sums over stimuli skip the points they do not know, so a misspelled one left its stimulus out without an error.
+@testitem "a stimulus with an unknown point is refused" tags = [:fast] begin
+    struct AtPoint{P} end                                           # a stimulus need not be an `AbstractStimulus`
+    Dewdrop.stim_point(::Type{AtPoint{P}}) where {P} = Val(P)
+    Dewdrop.stim_current(::AtPoint, x) = 1000.0
+    Dewdrop.stim_noise(::AtPoint, x) = 1000.0
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    make(; kw...) = DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 10.0), kw...)
+    @test only(solve(make(stimuli = AtPoint{:current}()), FixedStep(0.1)).spike_count) > 0
+    @test only(solve(make(noise = AtPoint{:noise}()), FixedStep(0.1)).spike_count) > 0
+    for kw in ((; stimuli = AtPoint{:curent}()), (; stimuli = (WhiteNoise(1.0), AtPoint{:curent}())), (; noise = AtPoint{:nosie}()))
+        @test_throws "Val{:" make(; kw...)
+        @test_throws ArgumentError make(; kw...)
+    end
+    @test_throws ArgumentError SynapticInput(CurrentSynapse(; τ = 5.0), AtPoint{:kik}(), 1:1)
+    nb = network(m, 1, 1; tspan = (0.0, 10.0))
+    stimulate!(nb, AtPoint{:curent}())
+    @test_throws ArgumentError build(nb)
+    @test PoissonDrive <: AbstractStimulus && WhiteNoise <: AbstractStimulus
 end

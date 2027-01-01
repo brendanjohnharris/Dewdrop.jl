@@ -27,8 +27,8 @@ include("MultiModel.jl")
 include("Synapses.jl")
 include("Monitors.jl")
 include("TemporalReducers.jl")  # streaming on-device temporal statistics (madev / Welch); fused into recording
-include("Noise.jl")
 include("Stimuli.jl")           # unified AbstractStimulus seam (input/drive/noise + time-varying/functional)
+include("Noise.jl")
 include("Backends.jl")          # execution backends (Auto/Serial/Fused/Turbo); types before the integrator
 include("Progress.jl")          # host-side progress reporting (ProgressLogging convention) for solve!
 include("Engine.jl")
