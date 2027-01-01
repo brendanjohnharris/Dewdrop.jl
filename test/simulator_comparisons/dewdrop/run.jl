@@ -37,11 +37,11 @@ function _gpu_proc_mem_mb()
         for line in split(out, '\n')
             parts = strip.(split(line, ','))
             length(parts) == 2 && tryparse(Int, parts[1]) == getpid() &&
-                return something(tryparse(Float64, parts[2]), 0.0)
+                return something(tryparse(Float64, parts[2]), NaN)
         end
     catch
     end
-    return 0.0
+    return NaN
 end
 
 # a single throughput config: build, warm up, time, measure → one RESULT line

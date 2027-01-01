@@ -77,7 +77,7 @@ Run all simulators or name a subset. Both commands finish with the same checks a
 ```
 
 `run_all.sh` continues past failed configurations. Check the log for missing sizes. The
-plotter skips empty sweeps, and includes earlier outputs of the other simulators. Each simulator
+plotter skips empty sweeps, and includes earlier outputs of simulators that were not named. Each simulator
 runs in its own environment:
 
 ```bash

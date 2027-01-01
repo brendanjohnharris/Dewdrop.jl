@@ -31,7 +31,7 @@ def peak_mb(base):
 
 
 def gpu_proc_mem_mb():
-    """Device memory for this process. Disable preallocation in JAX."""
+    """Device memory for this process, or NaN if it is not known. Disable preallocation in JAX."""
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
@@ -42,7 +42,7 @@ def gpu_proc_mem_mb():
                 return float(memory)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return 0.0
+    return float("nan")
 
 
 def spike_trains(senders, times):

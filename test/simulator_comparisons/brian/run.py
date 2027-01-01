@@ -72,7 +72,7 @@ def _gpu_total_used_mb():  # total GPU 0 device memory in use (MB)
                              capture_output=True, text=True, timeout=15).stdout
         return float(out.strip().split("\n")[0])
     except Exception:
-        return 0.0
+        return float("nan")
 
 
 def run_single(device, N):
