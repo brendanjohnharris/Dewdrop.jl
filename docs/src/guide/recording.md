@@ -102,7 +102,7 @@ times, ids = raster(sol; of = :E)   # restricted to :E, ids rebased into 1:|E|
 ```
 
 [`duration`](@ref) is the simulated time and [`firing_rate`](@ref) is per-unit rate in inverse units
-of `dt`. [`raster`](@ref) flattens a recorded [`Spikes`](@ref) monitor into parallel event vectors;
+of `dt`. [`raster`](@ref) flattens a recorded [`Spikes`](@ref) monitor into the parallel vectors `times` and `ids`;
 with no `name` it uses the first spike monitor, `name` picks a specific one, and `of` restricts to a
 subpopulation. [`with_units`](@ref) attaches `Unitful` units to a solution and so to what these functions return
 (see [units](units.md)).

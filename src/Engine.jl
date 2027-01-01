@@ -806,7 +806,7 @@ Per-unit firing rate of named subpopulation `name` (e.g. `firing_rate(sol, :E)`)
 firing_rate(sol::DewdropSolution, name::Symbol) = view(sol.spike_count, _subrange(sol.subpops, name)) ./ duration(sol)
 
 """
-    raster(sol; name=nothing, of=nothing) -> (times, ids)
+    raster(sol; name=nothing, of=nothing) -> (; times, ids)
 
 Extract spike events from a solution recorded with a `Spikes()` monitor: `times[k]` and `ids[k]`
 are the time and neuron index of the k-th spike (host-side analysis helper). `name` picks a
@@ -820,10 +820,10 @@ function raster(sol::DewdropSolution; name = nothing, of = nothing)
     idx = findall(res.data)                          # CartesianIndex(recorded-row, column)
     times = [_coltime(res, I[2], sol.dt, sol.tspan[1]) for I in idx]
     ids = [_neuronid(res.idx, I[1]) for I in idx]
-    of === nothing && return times, ids
+    of === nothing && return (; times, ids)
     r = _subrange(sol.subpops, of)                   # restrict to subpop `of`, rebasing ids into 1:|of|
     keep = findall(in(r), ids)
-    return times[keep], [ids[k] - first(r) + 1 for k in keep]
+    return (; times = times[keep], ids = [ids[k] - first(r) + 1 for k in keep])
 end
 export raster
 
