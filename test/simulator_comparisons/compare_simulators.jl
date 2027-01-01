@@ -74,12 +74,13 @@ const SIMS = (
     (sim = "brainpy", label = "BrainPy", color = Fathom.qinghai), (sim = "genn", label = "GeNN", color = Fathom.baikal),
     (sim = "brian", label = "Brian2", color = Fathom.bermejo), (sim = "dewdrop", label = "Dewdrop", color = Fathom.ianthina),
 )
+const NAME_GLOW = (glowcolor = :white, glowwidth = 8)    # keeps names readable over the grid
 const DEWDROP = "fused"                         # the default backend stands for Dewdrop
 const TICKS = ([0.01, 0.1, 1, 10, 100], ["0.01", "0.1", "1", "10", "100"])
 size_ticks(Ns) = (Ns[1:2:end], ["$(N ÷ 1000)k" for N in Ns[1:2:end]])
 
 function scaling_axis(position, Ns; kw...)
-    ax = Axis(position; xscale = log10, yscale = log10, xticks = size_ticks(Ns), yticks = TICKS, kw...)
+    ax = Axis(position; xscale = log10, yscale = log10, xticks = size_ticks(Ns), yticks = TICKS, xgridvisible = true, ygridvisible = true, kw...)
     xlims!(ax, Ns[1] / 1.2, 8Ns[end])           # room for the names
     return ax
 end
@@ -100,10 +101,10 @@ function draw_named!(ax, curves, gap; bold, above = true)      # `above`: where 
     full = filter(c -> c.x[end] == last_N, curves)
     for c in curves
         lines!(ax, c.x, c.y; c.color, linewidth = 3)
-        c.x[end] == last_N || text!(ax, c.x[end], c.y[end]; text = c.label, c.color, fontsize = 13, align = (:center, above ? :bottom : :top), offset = (0, above ? 6 : -6))
+        c.x[end] == last_N || text!(ax, c.x[end], c.y[end]; text = c.label, c.color, fontsize = 13, NAME_GLOW..., align = (:center, above ? :bottom : :top), offset = (0, above ? 6 : -6))
     end
     for (c, y) in zip(full, spread([c.y[end] for c in full], gap))
-        text!(ax, last_N, y; text = c.label, c.color, fontsize = 13, align = (:left, :center), offset = (7, 0), font = c.label == bold ? :bold : :regular)
+        text!(ax, last_N, y; text = c.label, c.color, fontsize = 13, NAME_GLOW..., align = (:left, :center), offset = (7, 0), font = c.label == bold ? :bold : :regular)
     end
     return ax
 end
