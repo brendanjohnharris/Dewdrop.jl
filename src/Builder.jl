@@ -493,13 +493,6 @@ end
 _apply_adjust(adj, conn, sources, targets) =
     applicable(adj, conn, (; sources, targets)) ? adj(conn, (; sources, targets)) : adj(conn)
 
-"""
-    build(nb; input=nothing, schedule=default_schedule()) -> DewdropNetwork
-
-Assemble the builder into a [`DewdropNetwork`](@ref): concatenate the populations into one flat SoA
-(recording their ranges in the subpop registry), merge the per-group models and inputs, and
-materialise the projections. `input` overrides the per-population inputs with a single global value.
-"""
 # The single assembly path, shared by `build(::NetworkBuilder)` and `materialize(::FrozenBuilder)` (the
 # deferred spec; see NetworkSpec.jl). Concatenates the populations, merges models/inputs, materialises the
 # projections, and records the named-projection labels: parameterised by `tspan` (so a frozen spec can
@@ -525,6 +518,13 @@ function _build_network(
     )
 end
 
+"""
+    build(nb; input=nothing, schedule=default_schedule()) -> DewdropNetwork
+
+Assemble the builder into a [`DewdropNetwork`](@ref): concatenate the populations into one flat SoA
+(recording their ranges in the subpop registry), merge the per-group models and inputs, and
+materialise the projections. `input` overrides the per-population inputs with a single global value.
+"""
 build(nb::NetworkBuilder; input = nothing, schedule::Schedule = default_schedule()) =
     _build_network(
     nb.arch, nb.tspan, nb.names, nb.models, nb.sizes, nb.inputs, nb.positions, nb.projspecs,
