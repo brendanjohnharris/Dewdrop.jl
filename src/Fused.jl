@@ -48,24 +48,28 @@ end
     return reads ? (integ.itot, integ.gtot) : (nothing, nothing)
 end
 
-# A spike rule says how a cell reaches the threshold (`_step_V`) and what happens there (`_reset`, with the tick of the
-# refractory timer). The rules of training are in Differentiable.jl.
+# The rules for training are in Differentiable.jl.
 struct ThresholdSpikes end
 
-@inline function _hard_reset(m, v, w, r, dt, test_v, tref)
+# The step of a custom model can return other number types than the columns hold, as with a literal. Test the threshold on
+# what they will hold. Built-in models do so only in `Float16`, beside a wider stimulus, and keep that precision.
+@inline _rounded(rule, m, cell, next) = map(oftype, cell, next)
+@inline _rounded(::ThresholdSpikes, ::Union{LIF, AdaptLIF, AdEx, FNSNeuron}, cell, next) = next
+
+@inline function _hard_reset(m, r, dt, test_v, tref)
     r = _refrac_tick(r, dt)
     free = r ≤ zero(r)
     fired = free & threshold(m, test_v)
-    v = ifelse(fired, reset_value(m), v)
-    w = _spike_aux(m, w, fired)
     r = fired ? _refrac_arm(tref, dt) : r     # only spiking neurons need the division
-    return v, w, r, fired, free
+    return r, fired, free
 end
-@inline function _reset(::ThresholdSpikes, m, v, w, r, dt)
-    v, w, r, fired, _ = _hard_reset(m, v, w, r, dt, v, refractory(m))
-    return v, w, r, fired
+@inline function _reset(::ThresholdSpikes, m, cell, r, dt)
+    r, fired, _ = _hard_reset(m, r, dt, cell.V, refractory(m))
+    return _spike(m, cell, fired), r, fired
 end
 
+@inline _write_cell!(::Nothing, val, x) = nothing
+@inline _write_cell!(a, val, x) = (@inbounds a[x.index...] = val; nothing)
 @inline _stream(::Nothing, b) = 0
 @inline _stream(streams, b) = @inbounds streams[b]
 
@@ -75,10 +79,11 @@ end
         m = _resolve(model, index...)
         b = get(index, 2, 1)
         dt = clock.dt
-        x = stim_ctx(m, state.V[index...], index, b, clock.n, clock.t, dt, _stream(inputs.streams, b))
+        cell = state.cells[index...]
+        x = stim_ctx(m, cell.V, index, b, clock.n, clock.t, dt, _stream(inputs.streams, b))
         stimuli = inputs.stimuli
         # currents and conductances, at the voltage of the start of the step
-        gtot = zero(eltype(state.V))
+        gtot = zero(cell.V)
         itot = oftype(gtot, _stim_itot(stimuli, gtot, x))
         jump, gtot, itot = _syn_contribute(inputs.syns, x, false, gtot, itot)
         Δg, Δi = _stim_gtot(stimuli, x)
@@ -89,15 +94,13 @@ end
 
         # voltage jumps, then the membrane
         v = (x.v + jump) + _stim_kick(stimuli, x)
-        v, w = _advance_unit(rule, m, v, _read_cell(state.aux, x), gtot, itot, dt)
-        noise = _stim_noise(stimuli, merge(x, (; v)))          # drawn by refractory neurons too
-        r = _read_cell(state.refrac, x)
-        v = ifelse(r > zero(r), reset_value(m), v + noise)
-        v, w, r, s = _reset(rule, m, v, w, r, dt)
-        _write_cell!(state.V, v, x)
-        _write_cell!(state.refrac, r, x)
-        _write_cell!(state.aux, w, x)
-        _write_cell!(state.spiked, s, x)
+        cell = _rounded(rule, m, cell, _advance_unit(rule, m, merge(cell, (; V = v)), gtot, itot, dt))
+        noise = _stim_noise(stimuli, merge(x, (; v = cell.V)))          # drawn by refractory neurons too
+        r = state.refrac[index...]
+        cell, r, s = _reset(rule, m, _hold(m, cell, r, noise), r, dt)
+        state.cells[index...] = cell
+        state.refrac[index...] = r
+        state.spiked[index...] = s
         state.spike_count[x.index...] += s
     end
     return nothing
@@ -117,7 +120,7 @@ end
 end
 @inline function _launch_group!((m, rows), integ, rule, (itot, gtot))
     st = integ.state.state
-    state = (; st.V, st.refrac, aux = _aux_col(st, m), integ.spiked, integ.spike_count, itot, gtot)
+    state = (; cells = _cells(st, m), st.refrac, integ.spiked, integ.spike_count, itot, gtot)
     inputs = (; integ.syns, integ.stimuli, streams = _streams(integ))
     clock = (; integ.n, integ.dt, t = _step_time(integ))
     return _step_group!(get_backend(st.V), rule, m, state, inputs, clock, rows, _threaded(integ, rule))
@@ -129,7 +132,7 @@ end
     _step_cell!(rule, m, state, inputs, clock, index)
 end
 function _step_group!(backend, rule, m, state, inputs, clock, rows, threaded)
-    ndrange = (length(rows), Base.tail(size(state.V))...)
+    ndrange = (length(rows), Base.tail(size(state.cells))...)
     any(iszero, ndrange) && return nothing        # CUDA cannot launch zero threads
     _fused_kernel!(backend)(rule, m, state, inputs, clock, first(rows) - 1; ndrange)
     return nothing
@@ -152,7 +155,7 @@ end
     return nothing
 end
 function _step_group!(::_KA.CPU, rule, m, state, inputs, clock, rows, threaded)
-    members = CartesianIndices(Base.tail(axes(state.V)))
+    members = CartesianIndices(Base.tail(axes(state.cells)))
     cells = length(rows) * length(members)
     nt = Threads.nthreads()
     if threaded && nt > 1 && _threads_pay(m, inputs.syns, inputs.stimuli, cells, nt)

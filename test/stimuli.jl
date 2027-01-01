@@ -933,11 +933,11 @@ end
     @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0, smooth = true)).spike_count) ≈ 1 / (1 + exp(-0.5))
 end
 
-@testitem "turning noise off keeps the whole voltage until the threshold check" tags = [:fast] setup = [Stimuli] begin
-    m = _Whole(Float32(2^24), 2.0^24 + 1)
-    for stimuli in (nothing, _Given(:noise, false))
-        net = DewdropNetwork(m, 1; input = 1.0f0, tspan = (0, 1), stimuli)
-        @test solve(net, FixedStep(1.0f0); backend = Fused(), progress = false).spike_count == [1]
+@testitem "a whole voltage is rounded before the threshold check, also with noise turned off" tags = [:fast] setup = [Stimuli] begin
+    # the step returns the integer 2^24 + 1, which a Float32 rounds down
+    for (Vθ, fires) in ((2.0^24, 1), (2.0^24 + 1, 0)), stimuli in (nothing, _Given(:noise, false)), backend in (Serial(), Fused())
+        net = DewdropNetwork(_Whole(Float32(2^24), Vθ), 1; input = 1.0f0, tspan = (0, 1), stimuli)
+        @test solve(net, FixedStep(1.0f0); backend, progress = false).spike_count == [fires]
     end
 end
 

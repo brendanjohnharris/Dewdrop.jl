@@ -99,6 +99,9 @@ asymptote
 propagator_decay
 subthreshold_step
 membrane_step
+step_state
+spike_state
+state_unit
 threshold
 reset_value
 refractory

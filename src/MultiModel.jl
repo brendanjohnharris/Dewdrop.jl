@@ -4,7 +4,7 @@
 # declaration order.
 #
 # The state holds the union of the groups' columns. Each group reads only its own
-# columns. For example, _aux_col selects w for an adaptation group and nothing for LIF.
+# columns.
 # Fused.jl runs one CPU loop or device kernel per group with its concrete model.
 
 """
@@ -53,6 +53,7 @@ function statevars(::Type{MM}) where {MM <: MultiModel}
     return Tuple(syms)
 end
 float_type(mm::MultiModel) = float_type(first(mm.models))
+_check_state(mm::MultiModel) = foreach(_check_state, mm.models)
 @inline _is_hetero(::MultiModel) = true                       # → init routes it through the fused per-group launch
 @inline _resting(mm::MultiModel) = _resting(first(mm.models)) # generic fallback; init fills V per group (see below)
 

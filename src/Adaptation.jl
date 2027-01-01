@@ -4,11 +4,6 @@
 # old `V` (exact exponential relaxation), then `V` from the old V and the new `w` (the exact
 # COBA propagator, with `-w` and AdEx's `Iexp` folded into the current). This split needs no
 # refractory special case for `w` (a refractory unit's old V is already clamped to Vr).
-#
-# The whole multi-state machinery is dispatched on whether the model carries `w` (`_has_w`), so
-# LIF and every linear `@neuron` model take the V-only fast path (the empty-aux methods below compile
-# away entirely). The spike-triggered `w += b` lives in the `:reset`
-# phase (broadcast) / inline after reset (kernels), as Schedule.jl's `:reset` doc reserves.
 
 # AdEx's exp term is capped before evaluation so a unit between VT and Vpeak cannot overflow to
 # Inf/NaN in the single step before the Vpeak cutoff fires (kept well inside Float32 range).
@@ -126,11 +121,11 @@ float_type(::FNSNeuron{T}) where {T} = T
 @inline _step_V(m::FNSNeuron, V, w, gtot, itot, dt) =
     _coba_step(V, m.VL, inv(m.gL), _tau(m), gtot + w, itot + w * m.VK, dt)
 
-# Models with adaptation carry a `w` column.
-# `_has_w` is a compile-time bool from the model's statevars; the `st.w` accesses below appear only
-# in the carries-`w` methods, so a V-only model (LIF / @neuron) never instantiates them. The
-# carries-`w` value is `nothing` for V-only, a scalar otherwise.
-@inline _has_w(::Type{M}) where {M} = (:w in statevars(M))
+@inline function step_state(m::Union{AdaptLIF, AdEx, FNSNeuron}, s, gtot, itot, dt)
+    w = _step_w(m, s.V, s.w, dt)
+    return (; V = _step_V(m, s.V, w, gtot, itot, dt), w)
+end
+@inline spike_state(m::Union{AdaptLIF, AdEx, FNSNeuron}, s) = (; V = reset_value(m), w = s.w + spike_increment(m))
 
 # per-neuron heterogeneity hooks (see Heterogeneous.jl). A scalar model resolves to
 # itself per-neuron (bit-identical, zero-cost), is not heterogeneous, and rests at its leak reversal `EL`,
@@ -140,51 +135,3 @@ float_type(::FNSNeuron{T}) where {T} = T
 @inline _resting(m::AbstractNeuronModel) = _resting(m, Val(hasproperty(m, :EL)))
 @inline _resting(m, ::Val{true}) = m.EL
 @inline _resting(m, ::Val{false}) = reset_value(m)
-
-# Select the adaptation column once per group. The access to `st.w` never compiles
-# for a V-only model.
-@inline _aux_col(st, m::AbstractNeuronModel) = _aux_col(st, Val(_has_w(typeof(m))))
-@inline _aux_col(st, ::Val{false}) = nothing
-@inline _aux_col(st, ::Val{true}) = st.w
-
-# Read or write the cell of context `x` in a column, which is `nothing` where a model or run does without it.
-@inline _read_cell(::Nothing, x) = nothing
-@inline _read_cell(a, x) = @inbounds a[x.index...]
-@inline _write_cell!(::Nothing, val, x) = nothing
-@inline _write_cell!(a, val, x) = (@inbounds a[x.index...] = val; nothing)
-
-# Advance adaptation before voltage. A spike rule can change how the voltage approaches threshold.
-@inline _advance_unit(rule, m, v, ::Nothing, gtot, itot, dt) = (membrane_step(m, v, gtot, itot, dt), nothing)
-@inline function _advance_unit(rule, m, v, w, gtot, itot, dt)
-    w = _step_w(m, v, w, dt)
-    return _step_V(rule, m, v, w, gtot, itot, dt), w
-end
-@inline _step_V(rule, m, v, w, gtot, itot, dt) = _step_V(m, v, w, gtot, itot, dt)
-
-# spike-triggered increment on the auxiliary state (no-op for V-only)
-@inline _spike_aux(m, ::Nothing, spiked) = nothing
-@inline _spike_aux(m, w, spiked) = ifelse(spiked, w + spike_increment(m), w)
-
-# Separate :integrate and :reset phases for Serial and nondefault schedules.
-@inline function _integrate_membrane!(::Val{false}, m, st, gtot, itot, dt, refrac, Vr, z)
-    V = st.V
-    @. V = ifelse(refrac > z, Vr, membrane_step(m, V, gtot, itot, dt))
-    return nothing
-end
-@inline function _integrate_membrane!(::Val{true}, m, st, gtot, itot, dt, refrac, Vr, z)
-    cells = StructArray((; st.V, st.w))
-    cells .= _advance_held.(m, cells, gtot, itot, dt, refrac, Vr, z)
-    return nothing
-end
-@inline function _advance_held(m, cell, gtot, itot, dt, r, Vr, z)
-    v, w = _advance_unit(ThresholdSpikes(), m, cell.V, cell.w, gtot, itot, dt)
-    return (; V = ifelse(r > z, Vr, v), w)
-end
-
-# spike-triggered increment in the :reset phase (no-op for V-only models)
-@inline _reset_aux!(m, st, spiked) = _reset_aux!(Val(_has_w(typeof(m))), m, st, spiked)
-@inline _reset_aux!(::Val{false}, m, st, spiked) = nothing
-@inline function _reset_aux!(::Val{true}, m, st, spiked)
-    @. st.w = ifelse(spiked, st.w + spike_increment(m), st.w)
-    return nothing
-end
