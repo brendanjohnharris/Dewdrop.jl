@@ -163,6 +163,22 @@ end
     @test cv_isi(sol) == reference
 end
 
+@testitem "sums of recorded counts do not overflow" tags = [:fast] begin
+    counts = UInt16[40000 40000 1; 65535 65535 65535]
+    @test Dewdrop.coarsegrain(counts, 2) == [80000; 131070;;]
+    @test Dewdrop.coarsegrain(permutedims(counts), 2; dims = 1) == [80000 131070]
+    @test Dewdrop.coarsegrain(Int8[100 100], 2) == [200;;]
+    @test eltype(Dewdrop.coarsegrain(Float32[1 2], 2)) === Float32
+    @test Dewdrop.coarsegrain(fill(typemax(UInt32), 1, 2), 2) == [2 * Int(typemax(UInt32));;]
+    # the largest count of a record in `UInt16`: one spike per step
+    eager = LIF(; τ = 1.0, EL = 0.0, Vθ = 0.5, Vr = 0.0, R = 1.0, tref = 0.0)
+    bin = 65535
+    sol = solve(DewdropNetwork(eager, 2; input = 5.0, tspan = (0.0, 2.0 * bin)), FixedStep(1.0); record = (s = Spikes(; bin),))
+    record = sol.record.s.data
+    @test eltype(record) === UInt16 && all(==(bin), record)
+    @test Dewdrop.coarsegrain(record, 2) == reshape(sol.spike_count, :, 1) == fill(2bin, 2, 1)
+end
+
 @testitem "coarsegrain is unchanged by the traversal order" tags = [:fast] setup = [Stats] begin
     S = reshape(collect(1.0:60.0), 5, 12)
     reference = let bs = 4, nb = 3, out = zeros(5, 3)      # the original neuron-outer form

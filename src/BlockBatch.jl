@@ -99,11 +99,11 @@ function _respec(net::DewdropNetwork; kw...)
     model === net.model || (model = _upload_model(keep(:arch), model))
     new = _network(
         model, net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
-        schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
+        schedule = keep(:schedule), drive = keep(:drive), noise = get(over, :noise, nothing), subpops = keep(:subpops),
         positions = keep(:positions), projlabels = keep(:projlabels), stimuli = get(over, :stimuli, nothing),
     )
     # the projections and stimuli of a network are uploaded already, and a second upload could change them
-    uploaded(f) = f === :projections || (f === :stimuli && !haskey(over, f))
+    uploaded(f) = f === :projections || (f in (:stimuli, :noise) && !haskey(over, f))
     return DewdropNetwork((uploaded(f) ? keep(f) : getfield(new, f) for f in fieldnames(DewdropNetwork))...)
 end
 
@@ -352,6 +352,13 @@ function _same(a, b)
     return all(i -> _same(getfield(a, i), getfield(b, i)), 1:fieldcount(typeof(a)))
 end
 
+# What counts is the run: the key of a seed, given or not, and the samples of a series, whose times `_check_member_input` checks.
+_same(a::D, b::D) where {D <: Union{PoissonDrive, InhomogeneousPoisson}} =
+    _same((a.rate, a.weight, a.seed), (b.rate, b.weight, b.seed))
+_same(a::WhiteNoise, b::WhiteNoise) = _same((a.σ, a.seed), (b.σ, b.seed))
+_same(a::TimedArray{P}, b::TimedArray{P}) where {P} = _same(a.data, b.data)
+_same(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(_same, a, b))
+
 # Every execution mode keys these off member 1, and none of them is expressible per member, so a
 # member that differs is refused rather than silently replaced. Per-member external input belongs in
 # `input` (which is per member), or in a per-member projection via `drive!` / `PoissonSource`.
@@ -402,6 +409,7 @@ function _check_member_input(net, alg, B)
     _check_drive(net.drive, dt)
     extras = (_opt_stim(net.noise)..., net.stimuli...)
     _validate_stimuli((ConstantCurrent(net.input), extras...), net.n, nsteps, dt)
+    _check_clocks(extras, net.projections, net.tspan[1], alg.dt, nsteps)
     foreach(p -> _check_synapse(p.synapse, net.n, nsteps, dt), net.projections)
     for s in extras
         s isa ConstantCurrent && s.input isa AbstractMatrix && size(s.input, 2) != B &&
@@ -559,7 +567,16 @@ end
 
 # A monitor names projection `j` of a member; that of the block network names the one that holds `j` of all it records.
 _stacked_spec(spec, net, place) = spec
-_stacked_spec(a::Aggregate, net, place) = Aggregate(_stacked_spec(a.inner, net, place), a.reducer, a.every, a.bin)
+# An aggregate over all neurons reduces each member on its own, as in the other modes.
+function _stacked_spec(a::Aggregate, net, place)
+    inner = _stacked_spec(a.inner, net, place)
+    if inner.of === :all || inner.of isa Colon
+        inner = _select_units(inner, _Members([net.subpops[Symbol(:member, b)] for b in axes(place, 1)]))
+    end
+    return Aggregate(inner, a.reducer, a.every, a.bin)
+end
+_select_units(t::Trace, of) = Trace(t.var, of, t.projection, t.every, t.bin)
+_select_units(s::Spikes, of) = Spikes(of, s.every, s.bin)
 function _stacked_spec(t::Trace, net, place)
     j = t.projection
     j === nothing && return t

@@ -59,7 +59,7 @@ mutable struct NetworkBuilder{A <: AbstractArchitecture, T}
     const positions::Vector{Any}      # per-population positions vector or `nothing`
     const projspecs::Vector{_ProjSpec}
     drive::Any
-    const stimuli::Vector{Any}        # extra AbstractStimulus inputs added by `stimulate!` (whole-network)
+    const stimuli::Vector{Any}        # stimuli added by `stimulate!` or `drive!`
 end
 
 # Each builder grows its own lists, even when the elements need no conversion.
@@ -249,17 +249,26 @@ end
     drive!(nb, drive) -> nb
     drive!(nb, target, drive) -> nb
 
-Set the external [`PoissonDrive`](@ref) for the network. The 3-argument form names a `target`
-subpopulation; only `:all` (the whole network) is accepted.
+Add a [`PoissonDrive`](@ref) or [`WhiteNoise`](@ref) to population `target` or to the
+whole network (`:all`, the default). Repeated calls add their inputs. See [`stimulate!`](@ref).
 """
-function drive!(nb::NetworkBuilder, drive)
-    nb.drive = drive
-    return nb
-end
+drive!(nb::NetworkBuilder, drive) = drive!(nb, :all, drive)
 function drive!(nb::NetworkBuilder, target::Symbol, drive)
-    target === :all || throw(ArgumentError("targeted drive (:$target) is not supported; use :all (the whole network)"))
-    nb.drive = drive
-    return nb
+    before = Any[nb.drive, nb.stimuli...]
+    if drive === nothing
+        any(s -> _untargeted(s) isa Union{WhiteNoise, PoissonDrive}, before) &&
+            throw(ArgumentError("drive!(nb, nothing) cannot take back an input, since repeated calls add up. Leave out the call that added it."))
+        return nb
+    end
+    # The draws of an input without a seed depend on those before it, and `nb.drive` counts as the first.
+    if target === :all && nb.drive === nothing && drive isa PoissonDrive && (drive.seeded || !any(s -> _untargeted(s) isa PoissonDrive, before))
+        nb.drive = drive
+        return nb
+    end
+    drive isa Union{WhiteNoise, PoissonDrive} || throw(
+        ArgumentError("drive!(nb, :$target, …) takes WhiteNoise or PoissonDrive. Use stimulate!(nb, stimulus) for other stimuli.")
+    )
+    return stimulate!(nb, target, drive)
 end
 
 """
@@ -344,12 +353,12 @@ Deliver `stimulus` to the `target` sub-population through any `synapse` model: a
 every neuron, and every member of a batch, draws its own events. `stimulus` is a [`PoissonDrive`](@ref), an
 [`InhomogeneousPoisson`](@ref), a [`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`, with values in the
 unit of the synapse's weights and rates in events per unit of time (per ms, not Hz as for the virtual sources of the
-form with `rate`, `n_ext`, and `p`). As for [`stimulate!`](@ref), its arrays and functions are indexed by the neuron
+form with `rate`, `n_ext`, and `p`). The arrays and functions of a synaptic input are indexed by the neuron
 in the whole network.
 
-A [`PoissonDrive`](@ref) or [`InhomogeneousPoisson`](@ref) left at seed 0 gets a seed from the position of its
-input among those of `nb`, so the inputs are independent. Two inputs whose stimuli have the same type and the same
-seed other than 0 draw from one stream (see [`SynapticInput`](@ref)).
+A [`PoissonDrive`](@ref) or [`InhomogeneousPoisson`](@ref) without a `seed` gets one from the position of its
+input among those of `nb`, so the inputs are independent. Two inputs whose stimuli have the same type and were given
+the same seed draw from one stream (see [`SynapticInput`](@ref)).
 """
 function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, stimulus)
     stimulus = _own_seed(_check_input_stimulus(stimulus), count(s -> s isa _InputSpec, nb.projspecs))
@@ -358,12 +367,13 @@ function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseMode
 end
 export drive!
 
-# The stimulus of the input that follows `k` others: one left at seed 0 gets its own, as a drive of virtual sources does.
+# The stimulus of the input that follows `k` others: one without a seed gets its own, as a drive of virtual sources does.
 _own_seed(stimulus, k) = stimulus
+_own_seed(w::WhiteNoise, k) = w.seeded ? w : WhiteNoise(w.σ, domain_seed(_drive_seed(k), DOMAIN_NOISE), true)
 _own_seed(d::PoissonDrive, k) =
-    d.seed == domain_seed(0, DOMAIN_DRIVE) ? PoissonDrive(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_DRIVE), d.given) : d
-_own_seed(d::InhomogeneousPoisson, k) = d.seed == domain_seed(0, DOMAIN_INHOMPOISSON) ?
-    InhomogeneousPoisson(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_INHOMPOISSON), d.given) : d
+    d.seeded ? d : PoissonDrive(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_DRIVE), d.given)
+_own_seed(d::InhomogeneousPoisson, k) =
+    d.seeded ? d : InhomogeneousPoisson(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_INHOMPOISSON), d.given)
 
 # The default `seed` of a drive that follows `k` others. Mixed by Philox: `_rng_key` folds the source index in
 # with `⊻`, so simply related seeds would give some sources of one drive the spikes of another's.
@@ -372,18 +382,79 @@ function _drive_seed(k::Integer)
     return k == 0 ? seed : first(philox((seed,), (k % UInt64, zero(UInt64)), Val(10)))
 end
 
+# A population name until build, then its range in the network.
+struct _Targeted{S, R} <: AbstractStimulus
+    stimulus::S
+    targets::R
+end
+Adapt.@adapt_structure _Targeted
+_stim_label(s::_Targeted) = "$(_stim_label(s.stimulus)) → $(s.targets)"
+stim_point(::Type{<:_Targeted{S}}) where {S} = stim_point(S)
+_given(s::_Targeted) = _given(s.stimulus)
+_check_live(s::_Targeted) = _check_live(s.stimulus)
+stim_upload(s::_Targeted, arch) = _Targeted(stim_upload(s.stimulus, arch), s.targets)
+function stim_validate(s::_Targeted, N, nsteps, dt)
+    issubset(s.targets, 1:N) || throw(ArgumentError("$(_stim_label(s)) names neurons of another network, which this one of $N does not have."))
+    return stim_validate(s.stimulus, length(s.targets), nsteps, dt)
+end
+@inline stim_kick(s::_Targeted, x) = x.i in s.targets ? stim_kick(s.stimulus, x) : -zero(x.dt)
+@inline function stim_noise(s::_Targeted, x)
+    x.i in s.targets || return -zero(x.dt)
+    i = x.i - first(s.targets) + 1     # local strength, network-wide random draw
+    return stim_noise(s.stimulus, merge(x, (; i)), x.i)
+end
+
+# Direct inputs of one kind without a seed draw apart, and apart from those with a seed. The first keeps the draws that it
+# has on its own, unless another was given its seed. The others count down, away from the inputs through synapses.
+function _seed_direct(drive, stimuli)
+    inputs = Any[drive, stimuli...]
+    taken = Set((nameof(typeof(d)), d.seed) for d in map(_untargeted, inputs) if d isa _Random && d.seeded)
+    others = Dict{Symbol, Int}()
+    for (j, s) in pairs(inputs)
+        d = _untargeted(s)
+        _unseeded(d) || continue
+        kind = nameof(typeof(d))
+        k = get(others, kind, 0)
+        own = k == 0 ? d : _own_seed(d, -k)
+        while (kind, own.seed) in taken
+            k += 1
+            own = _own_seed(d, -k)
+        end
+        others[kind] = k + 1
+        inputs[j] = s isa _Targeted ? _Targeted(own, s.targets) : own
+    end
+    return first(inputs), inputs[2:end]
+end
+const _Random = Union{WhiteNoise, PoissonDrive, InhomogeneousPoisson}
+_untargeted(s) = s
+_untargeted(s::_Targeted) = s.stimulus
+_unseeded(s) = s isa _Random && !s.seeded
+# The range of a population. A stimulus of another network has one already.
+_resolve_targets(reg, s) = s
+_resolve_targets(reg, s::_Targeted{<:Any, Symbol}) = _Targeted(s.stimulus, _subrange(reg, s.targets))
+
 """
     stimulate!(nb, stimulus) -> nb
+    stimulate!(nb, target, stimulus) -> nb
 
 Attach an external stimulus (a [`FunctionalCurrent`](@ref), [`TimedArray`](@ref),
 [`InhomogeneousPoisson`](@ref), analytic shape, …) to the whole network. Repeatable; the stimuli compose
-with each other and with the populations' `input`, and are folded in at [`build`](@ref). Target a
-subpopulation by using a per-neuron form that is zero elsewhere (e.g. an `InhomogeneousPoisson` vector rate).
+with each other and with the populations' `input`, and are folded in at [`build`](@ref).
+For [`WhiteNoise`](@ref) and [`PoissonDrive`](@ref), name a population as `target` to drive
+only those neurons. A vector or function of noise strengths counts from 1 in that population.
+An input without a `seed` draws independently of all others of its kind.
 See the [Inputs & stimuli](@ref) guide.
 """
 function stimulate!(nb::NetworkBuilder, stimulus)
     push!(nb.stimuli, stimulus)
     return nb
+end
+function stimulate!(nb::NetworkBuilder, target::Symbol, stimulus)
+    target === :all && return stimulate!(nb, stimulus)
+    stimulus isa Union{WhiteNoise, PoissonDrive} || throw(
+        ArgumentError("stimulate!(nb, :$target, …) takes WhiteNoise or PoissonDrive. Use :all and set other neurons' inputs to zero.")
+    )
+    return stimulate!(nb, _Targeted(stimulus, target))
 end
 export stimulate!
 
@@ -557,6 +628,8 @@ function _build_network(
     isempty(names) && throw(ArgumentError("network has no populations: add them with `population!`"))
     N = sum(sizes)
     reg = merge((all = 1:N,), _registry(names, sizes))   # include the implicit :all so projections can target it
+    drive, stimuli = _seed_direct(drive, stimuli)
+    stimuli = map(s -> _resolve_targets(reg, s), stimuli)
     model = _combine_models(models, sizes, arch)
     T = float_type(model)
     in_ = input === nothing ? _combine_inputs(inputs, sizes, T) : input

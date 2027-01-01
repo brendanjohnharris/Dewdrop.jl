@@ -394,3 +394,28 @@ end
         @test a == b && any(a)                                    # one release that opens two kinds of receptor
     end
 end
+
+@testitem "a builder keeps a seed of 0, and gives one to an input without a seed" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    poisson(; kw...) = PoissonDrive(; rate = 1.0, weight = 1.0, kw...)
+    varying(; kw...) = InhomogeneousPoisson(1.0; weight = 1.0, kw...)
+    function currents(inputs...)
+        nb = network(m, 2, 1; tspan = (0.0, 50.0))
+        foreach(input -> drive!(nb, :E, CurrentSynapse(; τ = 5.0), input), inputs)
+        record = (a = Trace(:Isyn; projection = 1), b = Trace(:Isyn; projection = 2))
+        sol = solve(build(nb), FixedStep(0.1); record)
+        return sol.record.a.data, sol.record.b.data
+    end
+    for input in (poisson, varying)
+        for seed in (0, 1, UInt8(0))
+            a, b = currents(input(; seed), input(; seed))
+            @test a == b && any(!iszero, a)
+        end
+        a, b = currents(input(), input())
+        @test a != b && a != first(currents(input(; seed = 0), input()))
+        @test (a, b) == currents(input(; seed = nothing), input(; seed = nothing))
+        # by hand there is nobody to choose a seed, and the draws are those of seed 0
+        alone(stimulus) = solve(DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 50.0), stimuli = stimulus), FixedStep(0.1); record = (V = Trace(:V),)).record.V.data
+        @test alone(input()) == alone(input(; seed = 0)) != alone(input(; seed = 1))
+    end
+end

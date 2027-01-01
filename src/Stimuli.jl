@@ -167,7 +167,7 @@ export ConstantCurrent
 
 # * init-time hooks: device upload + shape validation
 # Two optional per-stimulus hooks the engine applies once (upload at network construction, validate at init),
-# defaulting to no-ops (`drive`/`noise` and any isbits stimulus need neither): `stim_upload` moves a
+# defaulting to no-ops: `stim_upload` moves a
 # stimulus's backing arrays to the run architecture (mirrors `on_architecture(arch, input)`); `stim_validate`
 # checks its shapes against the run's `(N, nsteps, dt)`. Applied across a stimulus tuple by the `_*_stimuli`.
 stim_upload(s, arch) = s
@@ -346,14 +346,19 @@ export FunctionalConductance
 
 A precomputed, time-varying input read live by step index: `data` is a length-`nsteps` vector (space-uniform)
 or an `N × nsteps` matrix (per neuron), applied at the `as` point (`:current` → `itot`, `:kick` → `v`). Use
-for recorded / tabulated signals; for closed-form signals prefer [`FunctionalCurrent`](@ref). A TimeseriesBase
-`RegularTimeseries` (with `samplingperiod == dt`) can be passed directly, via the TimeseriesBase extension.
+for recorded / tabulated signals; for closed-form signals prefer [`FunctionalCurrent`](@ref).
+
+A time series of TimeseriesBase can be passed directly, with time as either dimension. One with irregular times is
+refused, and `init` refuses one whose sampling period is not the `dt` of the run, or that starts at another time. The
+first sample may lie one step after the start of the run, as in a recording. A plain array plays one sample per step.
 """
-struct TimedArray{P, A} <: AbstractStimulus
+struct TimedArray{P, A, C} <: AbstractStimulus
     data::A
     given::WeightKind     # of kicks, whose unit depends on the synapse that they pass through, if any
+    clock::C              # the start and the sampling period of a time series (ms), or `nothing`
+    TimedArray{P}(data, given, clock) where {P} = new{P, typeof(data), typeof(clock)}(data, given, clock)
 end
-TimedArray{P, A}(data) where {P, A} = TimedArray{P, A}(data, any_weight)
+TimedArray{P}(data) where {P} = TimedArray(data; as = P)
 _given(ta::TimedArray) = ta.given
 function TimedArray(data; as::Symbol = :current)
     # unchecked, `as` becomes a type parameter matching no application point, so the stimulus is a
@@ -361,15 +366,15 @@ function TimedArray(data; as::Symbol = :current)
     as in (:current, :kick) ||
         throw(ArgumentError("TimedArray `as` must be :current or :kick (got :$as)"))
     plain = as === :kick ? to_weight(data) : to_current(data)
-    return TimedArray{as, typeof(plain)}(plain, as === :kick ? _weight_kind(data) : any_weight)
+    return TimedArray{as}(plain, as === :kick ? _weight_kind(data) : any_weight, nothing)
 end
-Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d, ta.given))
+Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = TimedArray{P}(adapt(to, ta.data), ta.given, ta.clock)
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline _timed_read(data::AbstractVector, i, n) = @inbounds data[n + 1]     # step n (0-based) → 1-based slot
 @inline _timed_read(data::AbstractMatrix, i, n) = @inbounds data[i, n + 1]
 @inline stim_current(ta::TimedArray{:current}, x) = _timed_read(ta.data, x.i, x.n)
 @inline stim_kick(ta::TimedArray{:kick}, x) = _timed_read(ta.data, x.i, x.n)
-stim_upload(ta::TimedArray{P}, arch) where {P} = (d = on_architecture(arch, ta.data); TimedArray{P, typeof(d)}(d, ta.given))
+stim_upload(ta::TimedArray{P}, arch) where {P} = TimedArray{P}(on_architecture(arch, ta.data), ta.given, ta.clock)
 _check_table(what, table) = ndims(table) ≤ 2 || throw(
     ArgumentError(
         "$what is an array of size $(size(table)), but a table has at most one row per neuron and one column per step; " *
@@ -385,6 +390,26 @@ function stim_validate(ta::TimedArray, N, nsteps, dt)
     return nothing
 end
 _step_limit(ta::TimedArray, nsteps) = size(ta.data)[end]
+# A table is read one column per step, so a time series has to keep time with the run from `t0`, but for rounding.
+_check_clock(s, t0, dt, nsteps) = nothing
+function _check_clock(ta::TimedArray{<:Any, <:Any, <:Tuple}, t0, dt, nsteps)
+    start, period = ta.clock
+    advice = "or pass a plain array, with a row per neuron and a column per step, to play one sample per step"
+    isapprox(period, dt; rtol = clamp(0.5 / nsteps, 5.0e-7, 1.0e-5)) || throw(
+        ArgumentError("the time series of a TimedArray has a sample every $period ms, but the run a step every $dt ms. Resample the series, $advice")
+    )
+    late = start - t0
+    min(abs(late), abs(late - dt)) ≤ dt / 100 + 2 * eps(Float32(start)) || throw(
+        ArgumentError(
+            "the time series of a TimedArray starts at $start ms, but the run at $t0 ms. Cut the series to the window of the run, $advice"
+        )
+    )
+    return nothing
+end
+_check_clocks(stimuli, projections, run...) =
+    (foreach(s -> _check_clock(s, run...), stimuli); foreach(p -> _check_clock(p.synapse, run...), projections))
+# A table of a stimulus that keeps no times. The TimeseriesBase extension refuses a time series.
+_untimed(what, table) = table
 export TimedArray
 
 # * InhomogeneousPoisson (:kick, per-neuron / time-varying rate)
@@ -397,14 +422,15 @@ export TimedArray
 @inline _rate_at(r, x) = to_rate(_call_it(r, x))                          # a lifted rate function
 
 """
-    InhomogeneousPoisson(rate; weight, seed = 0)
+    InhomogeneousPoisson(rate; weight, seed = nothing)
 
 A Poisson voltage drive whose rate varies in space and/or time (the generalisation of [`PoissonDrive`](@ref)).
 `rate` is in events per unit time, in the same units as `dt` (the canonical kHz, so 20 Hz is `0.02`), and
 may be a shared scalar, a per-neuron vector `rate[i]`, an `N × nsteps` matrix `rate[i, n]`, or a
 live function `rate(t)` / `rate(i, t)` / `rate(i, t, b)`, with `b` the member of a batch (see
 [`FunctionalCurrent`](@ref)); each step every neuron draws `weight · Poisson(rate · dt)` from the
-counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). A per-neuron vector
+counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). Without a `seed`, it draws
+as with `seed = 0`, unless a builder gives it a seed of its own (see [`drive!`](@ref)). A per-neuron vector
 that is zero outside a subpopulation targets the drive to that subpopulation.
 
 `init` refuses a scalar or an array whose largest mean in the run, `rate · dt`, is 700 or more events per step. The
@@ -415,11 +441,13 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     weight::W
     seed::UInt64
     given::WeightKind
+    seeded::Bool          # as in `PoissonDrive`
 end
-InhomogeneousPoisson(rate, weight, seed) = InhomogeneousPoisson(rate, weight, seed, any_weight)
-function InhomogeneousPoisson(rate; weight, seed = 0)
-    r = rate isa Number ? float(to_rate(rate)) : rate isa AbstractArray ? to_rate(rate) : _lift_it(rate)
-    return InhomogeneousPoisson(r, float(to_weight(weight)), domain_seed(seed, DOMAIN_INHOMPOISSON), _weight_kind(weight))
+InhomogeneousPoisson(rate, weight, seed, given = any_weight) = InhomogeneousPoisson(rate, weight, seed, given, true)
+function InhomogeneousPoisson(rate; weight, seed = nothing)
+    r = rate isa Number ? float(to_rate(rate)) : rate isa AbstractArray ? to_rate(_untimed("InhomogeneousPoisson", rate)) : _lift_it(rate)
+    key = domain_seed(something(seed, 0), DOMAIN_INHOMPOISSON)
+    return InhomogeneousPoisson(r, float(to_weight(weight)), key, _weight_kind(weight), seed !== nothing)
 end
 _given(d::InhomogeneousPoisson) = d.given
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
@@ -448,12 +476,59 @@ _columns(
 ) = view(parent(a), js, :)
 _step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
+
+"""
+    WhiteNoise(σ; seed = nothing)
+
+Add an independent Gaussian increment to each neuron's membrane potential at each step.
+Give the strength `σ` in mV/√ms, as a number, a vector with one entry per neuron, or a function
+`σ(t)`, `σ(i, t)`, or `σ(i, t, b)` as in [`FunctionalCurrent`](@ref). With `Unitful`, write
+`WhiteNoise([0.67, 0.95] .* u"mV/ms^(1//2)")`. For a constant strength, the stationary variance of a
+subthreshold [`LIF`](@ref) neuron that receives a constant current alone is `σ²τ/2` at any step size.
+
+The seed, step, neuron index in the network, and batch stream determine the draw. Two noises with the
+same seed share their draws on the neurons they have in common. Without a `seed`, a noise draws as with
+`seed = 0`, unless a builder gives it a seed of its own (see [`stimulate!`](@ref)). A [`PoissonDrive`](@ref)
+with the same seed stays independent.
+"""
+struct WhiteNoise{T} <: AbstractStimulus
+    σ::T
+    seed::UInt64
+    seeded::Bool          # as in `PoissonDrive`
+end
+_white_noise(σ, seed) = WhiteNoise(σ, domain_seed(something(seed, 0), DOMAIN_NOISE), seed !== nothing)
+WhiteNoise(σ::Number; seed = nothing) = _white_noise(float(to_noise(σ)), seed)
+function WhiteNoise(σ::AbstractVector; seed = nothing)
+    values = to_noise(σ)
+    eltype(values) <: Real || all(x -> x isa Real, values) ||
+        throw(ArgumentError("WhiteNoise(σ) needs a number in mV/√ms for each neuron. Use 0 for a neuron without noise."))
+    isconcretetype(eltype(values)) ||                                 # a step cannot mix types
+        (values = convert(AbstractVector{mapreduce(typeof, promote_type, values; init = Bool)}, values))
+    return _white_noise(eltype(values) <: AbstractFloat ? values : float.(values), seed)
+end
+function WhiteNoise(σ; seed = nothing)
+    f = _lift_it(σ)
+    f isa _PerMember || !isempty(methods(f, Tuple{Int, Real})) || throw(
+        ArgumentError("WhiteNoise(σ) got $(typeof(σ)). Give a number, a vector of strengths, or a function σ(t), σ(i, t), or σ(i, t, b).")
+    )
+    return _white_noise(f, seed)
+end
+stim_point(::Type{<:WhiteNoise}) = Val(:noise)
+function stim_validate(w::WhiteNoise{<:AbstractVector}, N, nsteps, dt)
+    axes(w.σ, 1) == Base.OneTo(N) || throw(
+        DimensionMismatch("WhiteNoise(σ) got $(length(w.σ)) strengths for $N neurons. Give one number or a vector of length $N indexed from 1.")
+    )
+    return nothing
+end
+export WhiteNoise
+
 _check_live(s::Union{FunctionalCurrent, FunctionalKick, FunctionalConductance}) = _check_time(s.f)
 _check_live(d::InhomogeneousPoisson) = _check_time(d.rate)
+_check_live(w::WhiteNoise) = _check_time(w.σ)
 
 # Every move of a live input, to a device or another number type. It can change the type of the function and so
 # the methods it has; only then is the call form settled again.
-const _LiveInput = Union{_Uniform, FunctionalCurrent, FunctionalKick, FunctionalConductance, InhomogeneousPoisson}
+const _LiveInput = Union{_Uniform, FunctionalCurrent, FunctionalKick, FunctionalConductance, InhomogeneousPoisson, WhiteNoise}
 _settled(old, new) = typeof(new) === typeof(old) || new isa Union{Number, AbstractArray} ? new : _lift_it(new)
 _move_input(move, s, operation) = _move_fields(s, map(x -> _settled(x, move(x)), _fields(s)), operation)
 _move_input(move, u::_Uniform, operation) = (f = move(u.f); typeof(f) === typeof(u.f) ? _Uniform(f) : _lift_it(f))

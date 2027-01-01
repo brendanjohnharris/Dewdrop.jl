@@ -43,9 +43,12 @@ All notable changes to Dewdrop.jl are documented here.
   `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
   a function `f(i, t, b)` of the member `b` of a batch (1 in a single run).
+- `WhiteNoise(σ)` takes a vector of strengths or a function `σ(t)`, `σ(i, t)`, or `σ(i, t, b)`.
+  `drive!` and `stimulate!` can target a population with `WhiteNoise` or `PoissonDrive`, as in
+  `drive!(nb, :E, WhiteNoise(0.67))`. Strengths count from 1 in the population (#58).
 - `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
   kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
-  `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus left at seed 0 gets a seed of its own, so that
+  `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus without a `seed` gets a seed of its own, so that
   inputs are independent unless they are given the same seed.
 - A `SynapticInput`, `PoissonSource`, or `SpikeSourceArray` is a `projection` of a `DewdropNetwork` by itself, without
   an empty connectome around it.
@@ -79,6 +82,16 @@ All notable changes to Dewdrop.jl are documented here.
 - `@neuron` refuses a line that it does not know, such as `@rest`. It left the line out without an error (#28).
 - The connection builders reject a nonnumeric constant `weight`. A vector was stored whole on each connection.
   Use `weight = i -> weights[i]` for one weight per source (#30).
+- An `Aggregate` over a batch gives one row per member in the `:block` mode too. It added up all members (#74).
+- `TimedArray` of a time series is refused if its times are irregular, if its sampling period is not the `dt` of the run,
+  or if it starts at another time. It played one sample per step, whatever its times, as a plain array still does.
+  `InhomogeneousPoisson` and `SpikeSourceArray` refuse a time series, since they do not read its times (#75).
+- `Dewdrop.coarsegrain` widens small integers as `sum` does. Sums of binned spike counts overflowed (#76).
+- `backend` beside the deprecated `step` is refused. `step` won, and the options of `backend` were dropped. `step` alone
+  gives a deprecation warning, and is removed in 0.2 (#77).
+- `drive!` keeps a `seed` of 0 that was given to a `PoissonDrive` or an `InhomogeneousPoisson`, and gives a seed of its
+  own only to an input without one. Such a network draws other events than before. The default is now
+  `seed = nothing`, with the same draws (#78).
 - A stimulus whose `stim_point` is not one of the four points is refused. A misspelled one, such as `Val(:curent)`, left
   the stimulus out of the run without an error.
 - `?build` and `?Dewdrop.draw_uniform` show the docstrings of their main forms, which Julia dropped.
@@ -90,6 +103,10 @@ All notable changes to Dewdrop.jl are documented here.
 - `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).
+- Repeated calls to `drive!` for the whole network add their inputs. Only the last drive used to run. In a
+  builder, a `WhiteNoise`, `PoissonDrive`, or `InhomogeneousPoisson` without a `seed` draws independently of the
+  others of its kind. Several used to draw alike. The first keeps its draws, unless another was given `seed = 0`.
+  `drive!(nb, nothing)` after an input is refused, since it can no longer replace the input (#58).
 - A `SynapticInput` evaluates its stimulus once per neuron and step, and no longer twice for a dual-exponential
   synapse on `Serial` and `Turbo` (#22).
 - `@neuron` defines `Dewdrop.threshold_voltage` for a threshold such as `V ≥ Vθ`, so these models train without a

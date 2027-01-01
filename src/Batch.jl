@@ -173,6 +173,7 @@ statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
 _state_unit(bm::BatchedModel, var, neurons = Colon()) = _state_unit(bm.base, var, neurons)
 _check_state(bm::BatchedModel) = _check_state(bm.base)
+_plain_model(bm::BatchedModel) = _plain_model(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
 
 # Member values take precedence over per-neuron values, including at the initial voltage.
@@ -495,6 +496,8 @@ Base.@constprop :aggressive function _batched_init(
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
     _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
+    _check_clocks(extras, prob.projections, prob.tspan[1], alg.dt, nsteps)
+    _check_noise(prob)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(

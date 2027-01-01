@@ -9,7 +9,7 @@ module TimeseriesBaseExt
 # `import` (not `using`) Dewdrop so the local `Population` dimension below does not collide with
 # Dewdrop's exported SoA-state `Population` struct; the ext refers to Dewdrop names qualified.
 import Dewdrop
-import TimeseriesBase: Timeseries, spiketrain, ToolsArray, ToolsDim, 𝑡, Var, RegularTimeseries
+import TimeseriesBase: Timeseries, spiketrain, ToolsArray, ToolsDim, 𝑡, Var
 import DimensionalData
 
 # Custom Dewdrop dimensions
@@ -20,20 +20,49 @@ DimensionalData.@dim Synapse SynapseDim "Synapse"
 abstract type PopulationDim{T} <: ToolsDim{T} end
 DimensionalData.@dim Population PopulationDim "Population"
 
-# * input side: TimedArray from a regularly-sampled series
-"""
-    TimedArray(ts::RegularTimeseries; as = :current)
+abstract type MemberDim{T} <: ToolsDim{T} end
+DimensionalData.@dim Member MemberDim "Member"
 
-Build a [`TimedArray`](@ref Dewdrop.TimedArray) input stimulus from a regularly-sampled TimeseriesBase series
-(available once `TimeseriesBase` is loaded): a 1-D `Time` series → a shared per-step signal; a 2-D
-`Time × Neuron` series → a per-neuron `N × nsteps` signal. The series' `samplingperiod` must equal the run
-`dt` (the values are read one per step, in order); attach it via `DewdropNetwork(...; stimuli = TimedArray(ts))`.
+# * input side: TimedArray from a time series
+const _Labeled = DimensionalData.AbstractDimArray
+_time_axis(x::_Labeled) = DimensionalData.dimnum(x, DimensionalData.TimeDim)
+
 """
-function Dewdrop.TimedArray(ts::RegularTimeseries; as::Symbol = :current)
-    d = collect(ts)                                   # materialise in (Time) / (Time, Neuron) order
-    data = ndims(ts) == 1 ? d : permutedims(d)        # → (nsteps,) shared, or (N, nsteps) per-neuron
-    return Dewdrop.TimedArray(data; as = as)
+    TimedArray(ts; as = :current)
+
+Build a [`TimedArray`](@ref Dewdrop.TimedArray) from a time series of TimeseriesBase (available once `TimeseriesBase` is
+loaded): one with a `Time` dimension alone is shared by all neurons, and one with `Time` and a further dimension, in
+either order, has a signal for each neuron. The values are read one per step, in order, so a series with irregular times
+is refused, and `init` refuses one whose sampling period is not the run `dt`, or that starts at another time than the
+run. Times without a unit are in ms. Attach it via `DewdropNetwork(...; stimuli = TimedArray(ts))`.
+"""
+function Dewdrop.TimedArray(ts::_Labeled; as::Symbol = :current)
+    plain = Array(parent(ts))
+    DimensionalData.hasdim(ts, DimensionalData.TimeDim) || return Dewdrop.TimedArray(plain; as)
+    ta = Dewdrop.TimedArray(ndims(ts) == 2 && _time_axis(ts) == 1 ? permutedims(plain) : plain; as)
+    return Dewdrop.TimedArray{as}(ta.data, ta.given, _clock(parent(DimensionalData.lookup(ts, DimensionalData.TimeDim))))
 end
+
+# The start and the sampling period in ms.
+function _clock(times)
+    first(times) isa Number ||
+        throw(ArgumentError("a TimedArray needs times in ms or with a unit of time, but this series has $(typeof(first(times))). Subtract the start of the run from them."))
+    times isa AbstractRange && return Float64.(Dewdrop.to_time.((first(times), step(times))))
+    t = Float64.(Dewdrop.to_time.(times))
+    length(t) > 1 || return nothing                                  # a single sample has no period
+    period = (last(t) - first(t)) / (length(t) - 1)
+    regular = range(first(t); step = period, length = length(t))
+    all(((a, b),) -> abs(a - b) ≤ period / 100 + 2 * eps(Float32(b)), zip(t, regular)) ||
+        throw(ArgumentError("the times of this series are irregular, but a TimedArray plays one sample per step. Resample the series."))
+    return first(t), period
+end
+
+Dewdrop._untimed(what, x::_Labeled) = DimensionalData.hasdim(x, DimensionalData.TimeDim) ? throw(
+        ArgumentError(
+            "$what does not read the times of a time series. Resample the series to the `dt` of the run, and pass a plain array " *
+            "with one row per $(what == "SpikeSourceArray" ? "source" : "neuron") and one column per step, such as `$(_time_axis(x) == 1 ? "permutedims(collect(series))" : "collect(series)")`."
+        )
+    ) : x
 
 _times(res, sol) = Dewdrop._coltimes(res, sol.dt, sol.tspan[1])
 _neurons(res) = res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1)) : collect(res.idx)
@@ -53,14 +82,16 @@ end
 
 The named recorded monitor as a labeled `Timeseries`: a per-unit `Trace`/`Probe` → `Time × Neuron`
 (the `Neuron` axis carries the actual recorded indices); an `Aggregate` → a univariate `Time`
-series. `of` (a subpopulation symbol, e.g. `:E`) restricts the `Neuron` axis to that subpopulation.
-Use [`spiketrain`](@ref) for a `Spikes` monitor.
+series, or `Time × Member` for a batch. `of` (a subpopulation symbol, e.g. `:E`) restricts the
+`Neuron` axis to that subpopulation. Use [`spiketrain`](@ref) for a `Spikes` monitor.
 """
 function Timeseries(sol::Dewdrop.DewdropSolution, name::Symbol = :V; of = :all, lazy::Bool = false)
     res = sol.record[name]
     if res.kind === :aggregate
         of === :all || throw(ArgumentError("aggregate monitors have no neuron axis to restrict with `of`"))
-        return ToolsArray(vec(res.data), 𝑡(_times(res, sol)); name = name)
+        time = 𝑡(_times(res, sol))
+        size(res.data, 1) == 1 && return ToolsArray(vec(res.data), time; name)
+        return ToolsArray(permutedims(res.data), (time, Member(axes(res.data, 1))); name)
     end
     rows, neurons = _sub_rows(sol, res, of)
     data = rows === Colon() ? res.data : (lazy ? view(res.data, rows, :) : res.data[rows, :])
