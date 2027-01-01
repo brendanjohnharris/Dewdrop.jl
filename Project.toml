@@ -10,7 +10,9 @@ CUDA = "5, 6"
 CUDA_Runtime_jll = "0.21, 0.22, 0.23, 0.24, 0.25"
 CommonSolve = "0.2"
 DimensionalData = "0.30"
+EnzymeCore = "0.8.31"
 FFTW = "1"
+ForwardDiff = "1"
 KernelAbstractions = "0.9"
 LinearAlgebra = "1.11"
 Logging = "1.11"
@@ -38,6 +40,8 @@ UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
 [extensions]
 CUDAExt = "CUDA"
+EnzymeCoreExt = "EnzymeCore"
+ForwardDiffExt = "ForwardDiff"
 DewdropLoopVectorizationExt = "LoopVectorization"
 TimeseriesBaseExt = ["TimeseriesBase", "DimensionalData"]
 TimeseriesMakieExt = ["TimeseriesMakie", "Makie"]
@@ -49,6 +53,8 @@ CUDA_Runtime_jll = "76a88914-d11a-5bdc-97e0-2f5a05c973a2"
 [weakdeps]
 CUDA = "052768ef-5323-5732-b1bb-66c8b64840ba"
 DimensionalData = "0703355e-b756-11e9-17c0-8b28908087d0"
+EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
+ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 LoopVectorization = "bdcacae8-1622-11e9-2a5c-532679323890"
 Makie = "ee78f7c6-11fb-53f2-987a-cfe4a2b5a57a"
 TimeseriesBase = "c2aba7f5-82a4-4c45-a741-402bb41ee238"

@@ -43,7 +43,6 @@ function MultiModel(models::AbstractVector, sizes::AbstractVector)
     return MultiModel(Tuple(models), Tuple(ranges))
 end
 export MultiModel
-Adapt.@adapt_structure MultiModel                              # moves each group model (isbits) + the ranges
 _upload_model(arch::CPU, mm::MultiModel) = MultiModel(map(m -> _upload_model(arch, m), mm.models), mm.ranges)
 Base.Broadcast.broadcastable(m::MultiModel) = Ref(m)
 

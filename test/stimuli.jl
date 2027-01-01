@@ -403,6 +403,45 @@ end
     )
 end
 
+@testitem "a Serial step with every kind of stimulus allocates nothing" setup = [Stimuli] begin
+    let
+        stimuli = (
+            ConstantCurrent(ones(64)), FunctionalCurrent(t -> t), FunctionalKick((i, t) -> 0.01 * i),
+            FunctionalConductance((i, t) -> 0.002 * i; Erev = 60.0), WhiteNoise(0.1),
+            TimedArray(ones(10)), TimedArray(ones(64, 10); as = :kick),
+            PoissonDrive(; rate = 1.0, weight = 0.1), InhomogeneousPoisson(t -> 1 + t; weight = 0.1),
+            FunctionalConductance(t -> 0.1; Erev = -70.0),
+        )
+        net = DewdropNetwork(_slif(), 64; input = 0.0, tspan = (0, 1), stimuli)
+        g = init(net, FixedStep(0.1); backend = Serial())
+        step!(g)
+        @test @allocated(step!(g)) == 0
+    end
+end
+
+@testitem "phase by phase, conductances add in order on the CPU and the device" setup = [Stimuli] begin
+    schedule = Schedule(:integrate, :record)
+    GPUArrays.allowscalar(false)
+    try
+        for T in (Float32, Float64)
+            a = T(2)^precision(T)                         # a + 1 rounds to a
+            large = FunctionalConductance(t -> a; Erev = -one(T))
+            small = FunctionalConductance(t -> one(T); Erev = one(T))
+            for (stimuli, g, I) in (((large, small, small), a, 2), ((small, small, large), a + 2, 0))
+                net = DewdropNetwork(convertfloat(T, _slif()), 3; input = a, tspan = (0, 1), schedule, stimuli)
+                cpu = init(net, FixedStep(0.1))
+                for integ in (cpu, adapt(JLArray, cpu))
+                    step!(integ)
+                    @test Array(integ.gtot) == fill(g, 3)
+                    @test Array(integ.itot) == fill(I, 3)
+                end
+            end
+        end
+    finally
+        GPUArrays.allowscalar(true)
+    end
+end
+
 # Under a constant current `I` and conductance `g`, the LIF membrane is linear with constant coefficients: `V`
 # relaxes to `V∞ = (EL + R·(I + g·Erev)) / (1 + R·g)` with time constant `τ / (1 + R·g)`. The oracle here is that
 # solution, on the two scalar backends and on each column of a batched run.
@@ -696,6 +735,30 @@ end
     end
 end
 
+@testitem "a function of time alone receives the network's time type" setup = [Stimuli] begin
+    m = LIF(10.0f0, 0.0f0, 100.0f0, 0.0f0, 1.0f0, 0.0f0)
+    function voltage(stimuli; kw...)
+        net = DewdropNetwork(m, 2; input = 0.0f0, tspan = (0, 1), stimuli)
+        return solve(net, FixedStep(0.1); progress = false, kw...).state.state.V
+    end
+    signal(::Type{T}) where {T} = (t::T) -> 4 + t
+    @testset "$name" for (name, input) in (
+            "current" => FunctionalCurrent, "kick" => FunctionalKick,
+            "conductance" => f -> FunctionalConductance(f; Erev = 30.0f0),
+            "Poisson rate" => f -> InhomogeneousPoisson(f; weight = 0.2f0, seed = 3),
+        )
+        ref = voltage(input(t -> 4 + t); backend = Serial())
+        @test !iszero(ref)
+        @test convertfloat(Float32, input(Gain(4.0))) === input(Gain(4.0f0))  # gains a two-argument method
+        for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2, streams = [0, 0]))
+            for T in (Float32, AbstractFloat, Real)
+                @test voltage(input(signal(T)); kw...) == (haskey(kw, :batch) ? [ref ref] : ref)
+            end
+            @test_throws MethodError voltage(input(signal(Float64)); kw...)
+        end
+    end
+end
+
 @testitem "the call form of an input function" setup = [Stimuli] begin
     m = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
     net(s; arch = SARCH) = DewdropNetwork(m, 2; input = 0.0f0, tspan = (0.0f0, 1.0f0), stimuli = s, arch)
@@ -708,12 +771,21 @@ end
         @test V(GROWING[1]; arch) == V(FunctionalCurrent((i, t) -> 4.0f0))
         @test V(GROWING[2]; arch) == V(FunctionalKick((i, t) -> 4.0f0))
     end
-    for S in (FunctionalCurrent, FunctionalKick)
+    for S in (FunctionalCurrent, FunctionalKick, f -> FunctionalConductance(f; Erev = 30.0f0), f -> InhomogeneousPoisson(f; weight = 0.2f0))
         s = S(Stored([4.0f0]))
         moved = solve!(adapt(JLArray, init(net(s), FixedStep(0.5f0))))
         @test V(s) == V(S((i, t) -> 4.0f0)) == V(s; arch = StimDevice()) == Array(moved.state.state.V)
     end
     @test itot(Dewdrop.convertfloat(Float32, FunctionalCurrent(Gain(4.0))))[:, 1] == [4, 8]
+    @test itot(FunctionalCurrent(Gain(4.0)))[:, 1] == [4, 4]
+    @test all(==(1), itot(FunctionalCurrent(abs ∘ ((t::Float32) -> -1.0f0))))
+    optional(i, t::Float32, b = 1) = b
+    several(t::Float32) = 0
+    several(i, t, b) = b
+    @test itot(FunctionalCurrent(optional); batch = 2)[1, :, 1] == [1, 1]
+    @test itot(FunctionalCurrent(several); batch = 2)[1, :, 1] == [1, 2]
+    @test all(==(2), itot(FunctionalCurrent((args...) -> length(args))))
+    @test FunctionalCurrent(t -> nothing).f(1, 0.0f0) === nothing
     # a composition accepts any arguments, so its innermost function decides; it was always called with two
     @test itot(FunctionalCurrent(abs ∘ mixedform))[:, 1] == [2, 4] && all(==(9), itot(FunctionalCurrent(mixedform)))
     @test all(==(1), itot(FunctionalCurrent(abs ∘ (t -> -1.0f0))))
@@ -786,7 +858,7 @@ end
     for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 1))
         @test vec(solve(net, FixedStep(0.125); progress = false, kw...).spike_count) == [1]
     end
-    @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0)).spike_count) ≈ 1 / (1 + exp(-0.5))
+    @test only(solve(net, FixedStep(0.125); backend = Differentiable(; β = 10.0, smooth = true)).spike_count) ≈ 1 / (1 + exp(-0.5))
 end
 
 @testitem "turning noise off keeps the whole voltage until the threshold check" tags = [:fast] setup = [Stimuli] begin
@@ -845,7 +917,7 @@ end
         function count(stimuli; input = 0.0f0, EL = 0.0f0, v0 = EL, Vθ = 0.0f0, β = 1.0f0)
             m = LIF(1.0f0, EL, Vθ, 0.0f0, 1.0f0, 0.0f0)
             net = DewdropNetwork(m, 1; input, stimuli, tspan = (0, 1))
-            return only(solve(net, FixedStep(1.0f0); backend = Differentiable(; β), v0, progress = false).spike_count)
+            return only(solve(net, FixedStep(1.0f0); backend = Differentiable(; β, smooth = true), v0, progress = false).spike_count)
         end
         @test count(ConstantCurrent(x); input = -a) == 0.5f0
         @test count(FunctionalKick(t -> x); v0 = -a) == 0.5f0
@@ -869,4 +941,16 @@ end
         )
         @test V(Float64, parts) != 0 && isapprox(V(Float16, parts), V(Float64, parts); rtol = 0.01)
     end
+end
+
+@testitem "a `Float16` network takes noise and random initial voltages" tags = [:fast] begin
+    using Dewdrop: draw_normal, draw_uniform
+    m = LIF(Float16(10), Float16(0), Float16(5), Float16(0), Float16(1), Float16(0))
+    net = DewdropNetwork(m, 200; input = Float16(1), noise = WhiteNoise(0.5; seed = 1), tspan = (0, 20))
+    V(backend) = solve(net, FixedStep(0.1); backend, v0 = (0, 1)).state.state.V
+    @test eltype(V(Serial())) == Float16 && V(Serial()) == V(Fused()) && allunique(V(Serial())[1:10])
+    u = [draw_uniform(Float16, 1, 0, i) for i in 1:10_000]
+    x = [draw_normal(Float16, 1, 0, i) for i in 1:10_000]
+    @test extrema(u) == (0, 1 - eps(Float16)) && isapprox(sum(Float64, u) / 10_000, 0.5; atol = 0.02)
+    @test isapprox(sum(abs2 ∘ Float64, x) / 10_000, 1; atol = 0.06) && maximum(abs, x) > 3.5
 end

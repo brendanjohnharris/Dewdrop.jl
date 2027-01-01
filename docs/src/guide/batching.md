@@ -131,9 +131,12 @@ firing_rate(bs)       # Vector of per-member per-cell rates
 firing_rate(bs, 2)    # member 2's rates
 ```
 
-A sweep over a built network sets `input` or a parameter of its neuron model, for every neuron. To
-vary one population of several, a frozen builder, or a model whose constructor changes its arguments, use
-a generator.
+A sweep over a built network sets `input` or a parameter of its neuron model for every neuron.
+An input sweep keeps the model already on the device. A parameter sweep uses the values
+stored in the fields. If a constructor changes its arguments or derives a field, define
+[`Dewdrop.rebuild`](@ref) as in [changing fields of a custom model](models.md#Changing-fields-of-a-custom-model),
+or build each member with a generator. Use a generator to vary one population of several or
+a frozen builder.
 
 `solve(::NetworkBatch, …; mode = :auto)` routes by what varies (force a mode with `mode = …`):
 
@@ -154,12 +157,15 @@ random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensem
 equals its own [`solve`](@ref), and `streams = zeros(Int, B)` gives all members the same draws. Besides
 the forms above, `v0` may be one vector over the neurons of all members in a row.
 
+Members may have inputs of different number types. In a sweep, keep the types in a tuple, as in
+`input = (0.0f0, 16777217)`: Julia itself rounds the integer in the vector `[0.0f0, 16777217]`.
+
 The members must have the same drive, noise, stimuli, schedule, and time window (`tspan` sets it for all
 of them). A forced mode refuses members that it cannot hold, such as different connectomes in `:shared`.
 
-In the block network, equal neuron models stay one model, and models of one type merge into one
-[`Heterogeneous`](@ref), so the neurons of all members advance in one kernel launch. If the types differ, as
-in a [`MultiModel`](@ref), each group keeps its own launch.
+In the block network, equal neuron models stay one model. Models of one type can share
+a [`Heterogeneous`](@ref) with their stored fields. Groups that need different types or their
+own parameter updates keep separate launches in a [`MultiModel`](@ref).
 
 ## When to use which
 

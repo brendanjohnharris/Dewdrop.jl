@@ -78,6 +78,8 @@ end
 const _SCATTER_MIN_PER_THREAD = 625
 # `size(spiked, 1)` is the presynaptic count for both a scalar `(N,)` mask and a batched `(N, B)` one,
 # so the batched scatters (which thread over the member axis) use the same estimate and threshold.
+# Only counts add up alike in any order, and atomically. Threads leave other rings (of dual numbers, or in Enzyme) alone.
+@inline _adds_in_parallel(buf) = eltype(buf.slots) <: Integer
 @inline _scatter_work(conn, spiked) = count(spiked) * (nedges(conn) ÷ max(size(spiked, 1), 1))
 
 function _scatter!(
@@ -88,7 +90,7 @@ function _scatter!(
     slots, L, scale = buf.slots, buf.L, buf.scale
     rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
     n = Int(now)
-    if !threaded || Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
+    if !threaded || !_adds_in_parallel(buf) || Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
         # serial: no contention, so no atomics needed.
         @inbounds for pre in eachindex(spiked)
             spiked[pre] || continue

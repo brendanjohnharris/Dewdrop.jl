@@ -127,76 +127,120 @@ The whole sweep is one launch: slower excitatory synapses integrate more input, 
 
 ## 4. Training a connected network
 
-The [`Differentiable`](@ref) backend makes a run automatically differentiable: it replaces the hard
-spike with a smooth surrogate and deposits `weight · s` through a surrogate-weighted scatter, so
-gradients flow to the **synaptic weights of a connected network** (and to neuron parameters other than the
-refractory period, which lasts a whole number of steps). Pair it with any autodiff tool: `ForwardDiff` for a
-few parameters, `Enzyme` for many.
+[`Differentiable`](@ref) uses the model's own spikes. It takes their derivatives from a logistic curve
+centered at the threshold. Each synapse transmits `weight * spike`, so even when a presynaptic neuron
+falls just short of threshold, its voltage can affect the gradient. The refractory timer counts whole
+steps and has no derivative. Use `spike_count` or `Aggregate(Spikes(), sum)` for a loss that depends on
+spikes. Individual spike rasters store only the events.
 
-Here we train a recurrent network's synaptic weight, by gradient descent, to *raise* its population rate
-to a target. Building the network inside the loss at the differentiated element type lets a
-`ForwardDiff.Dual` flow through the whole time loop and reach the weight:
+The voltage resets exactly to `Vr`, with the derivative of `v - s * (v - Vr)` for spike `s`.
+Including the spike derivative gave weight gradients closer to finite differences of population
+counts in a test of 1,024 feedforward pairs over 100 steps (199.5 versus 180, compared with 2,493
+when the reset ignored the spike derivative).
+
+Here we fit a shared weight in a recurrent network of 40 neurons. Build the network inside the loss
+at the number type of `w` so that ForwardDiff can carry derivatives through the state and the delays.
+The steepness `β` affects the gradient alone. We use a shallow curve because gradients can grow very
+large over many recurrent steps.
 
 ```@example tour
-function netrate(; w, N = 40, β = 25.0, T = typeof(w))
-    m = LIF(; τ = T(20.0), EL = T(0.0), Vθ = T(20.0), Vr = T(0.0), R = T(1.0), tref = T(0.0))
-    conn = fixed_prob(CPU(), N, N, 0.3; weight = T(w), delay = steps(1), seed = UInt64(1), allow_self = false)
-    p = DewdropNetwork(m, N; input = T(22.0), tspan = (0.0, 250.0),
-                        projections = (Projection(DeltaSynapse(), conn),))
-    s = solve(p, FixedStep(0.1); backend = Differentiable(; β = β))
-    return 1000 * sum(s.spike_count) / (N * Dewdrop.duration(s))     # rate in Hz
+function training_net(w::T) where {T}
+    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(0))
+    conn = fixed_prob(CPU(), 40, 40, 0.3; weight = w, delay = steps(1), seed = 1, allow_self = false)
+    return DewdropNetwork(m, 40; input = T(22), tspan = (0.0, 250.0),
+                          projection = Projection(DeltaSynapse(), conn))
 end
 
-target = 18.0                       # raise the rate to this target
-w, η = 0.5, 3.0e-4
-hist, whist = Float64[], Float64[]
-for _ in 1:40
-    push!(hist, netrate(; w = w)); push!(whist, w)   # record rate and weight each step
-    g = ForwardDiff.derivative(ww -> (netrate(; w = ww) - target)^2, w)
-    global w = clamp(w - η * g, 0.0, 1.4)
+function netrate(w, backend = Differentiable(; β = 0.3))
+    s = solve(training_net(w), FixedStep(0.1); backend)
+    return 1000 * mean(firing_rate(s))     # Hz
 end
-push!(hist, netrate(; w = w)); push!(whist, w)
 
+target = 28.0
+w, η = 0.25, 3.0e-5
+hist, whist = [netrate(w)], [w]
+for _ in 1:30
+    g = ForwardDiff.derivative(ww -> (netrate(ww) - target)^2, w)
+    global w = w - η * g
+    push!(hist, netrate(w))
+    push!(whist, w)
+end
+netrate(w, Dewdrop.Serial())
+```
+
+```@example tour
 fig = OnePanel()
-ax = Axis(fig[1, 1]; xlabel = "Gradient-descent step", ylabel = "Population rate (Hz)")
+ax = Axis(fig[1, 1]; xlabel = "Gradient descent step", ylabel = "Population rate (Hz)")
 lines!(ax, 0:(length(hist) - 1), hist; color = Fathom.seohae, label = "rate")
 hlines!(ax, [target]; color = Fathom.chernoe, linestyle = :dash, label = "target")
-axislegend(ax; position = :rt)
+axislegend(ax; position = :rb)
 fig
 ```
 
-The rate climbs from ≈ 7 Hz to the 18 Hz target as the recurrent weight is tuned from 0.5 to ≈ 1.3 (a
-full surrogate-gradient training loop on a connected spiking network, in a few lines). For many trainable
-weights, swap `ForwardDiff` for `Enzyme` reverse-mode. See [choosing a backend](backends.md) for the
-backend family and its guarantees.
-
-The change is visible in the spiking itself. Solving the same network with a real (non-surrogate) spike
-at three weights along the trajectory shows the recurrent activity growing as training proceeds:
+The rate rises from 20 Hz to 28 Hz as the weight increases from 0.25 to about 0.59.
+The flat stretches are expected. The weight can change for several updates before the network
+adds a spike. At updates 0, 12 and 25, the rasters from `Serial` contain 200, 240 and 280 spikes.
 
 ```@example tour
-function netraster(w)                       # the same network, solved for its real spikes
-    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0)
-    conn = fixed_prob(CPU(), 40, 40, 0.3; weight = w, delay = steps(1), seed = UInt64(1), allow_self = false)
-    p = DewdropNetwork(m, 40; input = 22.0, tspan = (0.0, 250.0),
-                        projections = (Projection(DeltaSynapse(), conn),))
-    return raster(solve(p, FixedStep(0.1); record = (spikes = Spikes(),)))
+function netraster(w)
+    return raster(solve(training_net(w), FixedStep(0.1); backend = Dewdrop.Serial(), record = (spikes = Spikes(),)))
 end
 
 picks = [argmin(abs.(whist .- w)) for w in range(whist[1], whist[end]; length = 3)]   # steps spanning the weight's rise
 fig = Figure(size = (900, 280))
 for (k, s) in enumerate(picks)
-    t, id = netraster(whist[s])
-    ax = Axis(fig[1, k]; xlabel = "Time (ms)", ylabel = k == 1 ? "Neuron" : "",
+    local t, id = netraster(whist[s])
+    local ax = Axis(fig[1, k]; xlabel = "Time (ms)", ylabel = k == 1 ? "Neuron" : "",
               title = "step $(s - 1),  w = $(round(whist[s]; digits = 2))")
     scatter!(ax, t, id; color = Fathom.baikal, markersize = 5)
+    xlims!(ax, 0, 250)
     k > 1 && hideydecorations!(ax; grid = false)
 end
 addlabels!(fig)
 fig
 ```
 
-Early on (a low weight) the network fires sparsely; as the weight grows the recurrent excitation lifts
-the whole population, and the raster fills in to match the rate trajectory above.
+Finite differences of a single run cannot check a surrogate gradient because the number of spikes
+changes in jumps. For a numerical check, use `Differentiable(; β = 0.3, smooth = true)` for both
+the derivative and the finite differences. This mode uses fractional spikes and a partial reset.
+Set `tref = 0` for this check because a fractional spike starts the refractory timer too.
+
+### One weight per connection
+
+Enzyme computes the gradient for all 479 weights in one reverse pass. Reuse the wiring and call
+`solve` inside the loss so the delay buffer carries derivatives. With Julia 1.13.1 and Enzyme
+0.13.236, pass `advise = false` to `solve` to avoid an LLVM debug location error in the advisor.
+
+```julia
+using Dewdrop, Enzyme, ForwardDiff
+
+const wiring = fixed_prob(CPU(), 40, 40, 0.3; weight = 0.25, delay = steps(1),
+                          seed = 1, allow_self = false)
+
+function rate(w, backend = Differentiable(; β = 0.3))
+    T = eltype(w)
+    m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(0))
+    c = wiring
+    conn = SparseCSR(c.rowptr, c.post, w, c.delay, c.src, c.maxdeg, c.npre, c.npost)
+    net = DewdropNetwork(m, 40; input = T(22), tspan = (0, 250),
+                         projection = Projection(DeltaSynapse(), conn))
+    sol = solve(net, FixedStep(0.1); backend, advise = false)
+    return 1000 * sum(sol.spike_count) / (40 * Dewdrop.duration(sol))
+end
+loss(w) = (rate(w) - 28)^2
+grad(w) = only(Enzyme.gradient(Enzyme.Reverse, loss, w))
+
+w = copy(wiring.weight)
+@assert grad(w) ≈ ForwardDiff.gradient(loss, w)
+for _ in 1:5
+    w .-= 0.075 .* grad(w)
+end
+@show rate(w, Serial())
+```
+
+Five updates raised the `Serial` rate from 20 to 28 Hz. On one CPU thread, a `Serial` run took
+3.0 ms and a gradient for all 479 weights took 80 ms with Enzyme or 1.58 s with ForwardDiff
+(medians of 11 calls after compilation).
 
 ## Where to go next
 
@@ -205,4 +249,3 @@ the whole population, and the raster fills in to match the rate trajectory above
 - [Batching & ensembles](batching.md): parameter sweeps, distinct-topology batches, and analysis.
 - [Recording & outputs](recording.md): monitors, on-device reducers, and labelled outputs.
 - [Running on the GPU](gpu.md): flip `arch = GPU()` and run the same code on the device.
-```

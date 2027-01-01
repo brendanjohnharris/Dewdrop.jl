@@ -200,3 +200,31 @@ end
     end
     @test_throws "shorter than the time between" mua(sol; name = :p10, bin = 0.1)
 end
+
+@testitem "mua counts a sum of spikes and refuses a mean or a sum of signals" setup = [Stats] begin
+    lif = LIF(; τ = 1.0, EL = 0.0, Vθ = 0.5, Vr = 0.0, R = 1.0, tref = 0.0)
+    net = DewdropNetwork(lif, 3; input = [0.25, 1.0, 0.0], tspan = (0, 4), subpops = (; E = 1:2))
+    alg = FixedStep(1.0)
+    record = (;
+        s = Spikes(), count = Aggregate(Spikes(; of = :E), sum), fraction = Aggregate(Spikes(), :mean),
+        voltage = Aggregate(Trace(:V), :sum), current = Aggregate(Trace(:itot), :mean),
+        binned = Aggregate(Spikes(), sum; bin = 2),
+    )
+    sol = solve(net, alg; record)
+    @test mua(sol; name = :count, bin = 2) == mua(sol; of = :E, bin = 2) == [2, 2]
+    @test_throws "full" mua(sol; name = :count, of = :E)
+    @test_throws "unbinned" mua(sol; name = :binned)
+    for name in (:fraction, :voltage, :current)
+        @test_throws "record.$name" mua(sol; name)
+        @test_throws "Aggregate(Spikes(), sum)" mua(sol; name)
+        @test_throws ArgumentError susceptibility(sol; name)
+        @test power_spectrum(sol; name) == power_spectrum(sol.record[name].data; dt = sol.dt)
+    end
+
+    members = batch([net, net])
+    block = solve(members, alg; mode = :block, record = (; a = Aggregate(Spikes(; of = :member2), sum), record.voltage)).raw
+    @test mua(block; name = :a) == mua(sol)
+    for run in (sol, block, solve(members, alg; mode = :multirun, record).raw...)
+        @test_throws ArgumentError mua(run; name = :voltage)
+    end
+end

@@ -11,14 +11,16 @@
 """
     AbstractNeuronModel
 
-A neuron model is an isbits struct of parameters with methods [`statevars`](@ref),
+A neuron model is a struct of parameters with methods [`statevars`](@ref),
 [`float_type`](@ref), [`threshold`](@ref), [`reset_value`](@ref), [`refractory`](@ref)
 and a subthreshold propagator. Models broadcast as scalars. By default a run starts at the field `EL`, or at
 the reset value of a model without one; [`FNSNeuron`](@ref) starts at `VL`, and an [`@neuron`](@ref) model at its
-asymptote for zero input.
+asymptote for zero input. See [`rebuild`](@ref) for models with derived fields or constructors that change arguments.
 """
 abstract type AbstractNeuronModel end
 Base.Broadcast.broadcastable(m::AbstractNeuronModel) = Ref(m)
+Adapt.adapt_structure(to, m::AbstractNeuronModel) =
+    _move_fields(m, adapt(to, _fields(m)), "Adapt.adapt_structure")
 
 """
     statevars(model) -> NTuple{K,Symbol}
@@ -71,19 +73,26 @@ structs, `Tuple`s, `NamedTuple`s and arrays. Integers, booleans, symbols, string
 unchanged. So a whole neuron/synapse model, a `NetworkBuilder`, or a frozen one switches precision in one call:
 `convertfloat(Float32, build(...))`. Of a spec from [`defer`](@ref), only the captured arguments are converted. Lets
 a model be written in convenient `Float64` literals and converted to `Float32` afterwards (halving the state /
-recorded-trace / connectome footprint), instead of wrapping every parameter by hand. Reconstructs each struct via
-its positional constructor (no extra deps), so a struct with a type parameter that none of its fields carries needs
-its own method.
+recorded-trace / connectome footprint), instead of wrapping every parameter by hand. Stored fields are converted individually, without calling
+constructors or recomputing derived values. An array of the requested float type is shared. Type parameters
+that do not occur in the converted fields stay the same. If the fields cannot hold the converted values
+(for example, `x::Float64`), define a method of `convertfloat` for that type.
 """
-convertfloat(::Type{T}, x::AbstractFloat) where {T <: AbstractFloat} = T(x)
+convertfloat(::Type{T}, x::AbstractFloat) where {T <: AbstractFloat} = convert(T, x)
 convertfloat(::Type{<:AbstractFloat}, x::Real) = x                      # Integer / Bool / Unsigned: unchanged
 convertfloat(::Type{<:AbstractFloat}, x::Union{Symbol, AbstractString, Function, Type, AbstractRange}) = x
 convertfloat(::Type{T}, x::Tuple) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
 convertfloat(::Type{T}, x::NamedTuple) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
-convertfloat(::Type{T}, x::AbstractArray) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
+function convertfloat(::Type{T}, x::AbstractArray) where {T <: AbstractFloat}
+    E = eltype(x)
+    E <: Union{T, Integer, Symbol, AbstractString} && return x
+    y = map(e -> convertfloat(T, e), x)
+    # Even a map that changes nothing can narrow a Vector{Real} to a Vector{Int}.
+    return x isa Array && !isempty(x) && all(i -> y[i] === x[i], eachindex(x)) ? x : y
+end
 function convertfloat(::Type{T}, x) where {T <: AbstractFloat}
-    (isstructtype(typeof(x)) && !isempty(fieldnames(typeof(x)))) || return x
-    return typeof(x).name.wrapper(map(f -> convertfloat(T, getfield(x, f)), fieldnames(typeof(x)))...)
+    (isstructtype(typeof(x)) && fieldcount(typeof(x)) > 0) || return x
+    return _move_fields(x, convertfloat(T, _fields(x)), "Dewdrop.convertfloat")
 end
 export convertfloat
 

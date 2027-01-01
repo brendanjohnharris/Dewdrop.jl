@@ -129,10 +129,14 @@ _step_limit(m::Union{PerUnitMonitor, AggMonitor}, nsteps) = max(nsteps, size(m.b
 @inline _closebin!(w, ::SpikeSrc, bin) = nothing
 @inline _closebin!(w, src, bin) = (w ./= bin; nothing)
 
+# A spike raster holds events, even when the count and aggregates carry derivatives.
+@inline _samples(src, vals) = vals
+@inline _samples(m::PerUnitMonitor, integ) = _samples(m.src, _select(_read(m.src, integ), m.idx))
+
 @inline function record!(m::PerUnitMonitor, integ)
     m.bin > 1 && return _record_binned!(m, integ)
     _due(m, integ) || return nothing
-    @inbounds view(m.buf.window, :, _wcol(m.buf)) .= _select(_read(m.src, integ), m.idx)
+    @inbounds view(m.buf.window, :, _wcol(m.buf)) .= _samples(m, integ)
     _advance!(m.buf)
     return nothing
 end
@@ -143,7 +147,7 @@ end
     _room(m) || return nothing
     r = integ.n % m.bin
     w = @inbounds view(m.buf.window, :, _wcol(m.buf))
-    vals = _select(_read(m.src, integ), m.idx)
+    vals = _samples(m, integ)
     r == 0 ? (w .= vals) : (w .+= vals)
     if r == m.bin - 1
         _closebin!(w, m.src, m.bin)
@@ -453,9 +457,9 @@ struct RecordResult{D}
     kind::Symbol         # :trace | :spikes | :aggregate | :probe
     bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
     var::Symbol          # the recorded variable (:V, :g, :gtot, …), so a result can be looked up by it
+    spike_reducer::Union{Nothing, Symbol}   # only for aggregates of SpikeSrc, even if a state variable is named :spikes
 end
-RecordResult(data, idx, every, kind) = RecordResult(data, idx, every, kind, 1, kind)
-RecordResult(data, idx, every, kind, bin) = RecordResult(data, idx, every, kind, bin, kind)
+RecordResult(data, idx, every, kind, bin = 1, var = kind) = RecordResult(data, idx, every, kind, bin, var, nothing)
 
 # The recorded variable, read off the source descriptor's type parameter.
 @inline _srcvar(::StateSrc{V}) where {V} = V
@@ -477,7 +481,10 @@ _coltimes(res::RecordResult, dt, t0) =
 _result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
 _result(m::PerUnitMonitor{<:ProbeSrc}) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :probe, m.bin, :probe)
 _result(m::PerUnitMonitor) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
-_result(m::AggMonitor) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src))
+_result(m::AggMonitor{S, I, B, R}) where {S, I, B, R} = _aggregate_result(m, R)
+function _aggregate_result(m, reducer)
+    return RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src), m.src isa SpikeSrc ? reducer : nothing)
+end
 
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned
 # record rather than quantising ISIs onto the bin grid.

@@ -50,45 +50,21 @@ batch(f, base; n::Integer) = NetworkBatch([f(base, i) for i in 1:Int(n)])
 export batch, nmembers
 
 # parameter sweep
-# rebuild an isbits model/struct with the named fields overridden (positional reconstruction; no extra dep).
-# On a per-neuron model a value applies to every neuron, so a swept field loses its array.
-function _setparams(x, nt::NamedTuple)
-    T = typeof(x)
-    for k in keys(nt)
-        hasfield(T, k) ||
-            throw(ArgumentError("sweep parameter `$k` is not a field of $T (its fields: $(join(fieldnames(T), ", ")))"))
-    end
-    vals = ntuple(fieldcount(T)) do i
-        f = fieldname(T, i)
-        haskey(nt, f) ? convert(fieldtype(T, i), nt[f]) : getfield(x, i)
-    end
-    _check_keeps(T, vals)
-    return T(vals...)
-end
-# The fields of a model reach its constructor again, which may convert or derive them. It gets copies, since it may
-# also change an array.
-function _check_keeps(T, vals, advice = "make each member with a generator, `batch(f, base; n)`")
-    new = T(deepcopy(vals)...)
-    all(i -> _same(getfield(new, i), vals[i]), eachindex(vals)) || throw(
-        ArgumentError(
-            "a sweep makes each $(nameof(T)) from the fields of another, but its constructor changes them; $advice"
-        )
-    )
-    return nothing
-end
-# The fields of the wrapper itself (`params`, `models`, …) are replaced whole.
-function _setparams(m::Union{Heterogeneous, MultiModel}, nt::NamedTuple)
-    own = filter(k -> hasfield(typeof(m), k), keys(nt))
-    isempty(own) || (m = invoke(_setparams, Tuple{Any, NamedTuple}, m, NamedTuple{own}(nt)))
-    rest = _without(nt, own)
-    return isempty(rest) ? m : _setleaves(m, rest)
-end
-function _setleaves(h::Heterogeneous, nt::NamedTuple)
-    base = _setparams(h.base, nt)
-    kept = _without(h.params, keys(nt))
+# Replace whole groups or override arrays first, then apply the scalar changes to each group.
+function _setparams(h::Heterogeneous, nt::NamedTuple)
+    params = get(nt, :params, h.params)
+    rest = _without(nt, (:params, :base))
+    base = _setparams(get(nt, :base, h.base), rest)
+    kept = _without(params, keys(rest))
+    base === h.base && kept === h.params && return h
     return isempty(kept) ? base : Heterogeneous(base, kept)
 end
-_setleaves(mm::MultiModel, nt::NamedTuple) = MultiModel(map(m -> _setparams(m, nt), mm.models), mm.ranges)
+function _setparams(mm::MultiModel, nt::NamedTuple)
+    models = get(nt, :models, mm.models)
+    rest = _without(nt, (:models, :ranges))
+    groups = isempty(rest) ? models : map(m -> _setparams(m, rest), models)
+    return MultiModel(groups, get(nt, :ranges, mm.ranges))
+end
 
 _without(nt::NamedTuple, ks) = NamedTuple{Tuple(filter(!in(ks), keys(nt)))}(nt)
 
@@ -119,8 +95,10 @@ _apply_sweep(base, nt::NamedTuple) = throw(
 function _respec(net::DewdropNetwork; kw...)
     over = NamedTuple(kw)
     keep(f) = haskey(over, f) ? over[f] : getfield(net, f)
-    new = DewdropNetwork(
-        keep(:model), net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
+    model = keep(:model)
+    model === net.model || (model = _upload_model(keep(:arch), model))
+    new = _network(
+        model, net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
         schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
         positions = keep(:positions), projlabels = keep(:projlabels), stimuli = get(over, :stimuli, nothing),
     )
@@ -146,9 +124,17 @@ end
 
 # block-diagonal assembly
 _expand_input(x::Number, n::Int) = fill(x, n)
-_expand_input(x::AbstractVector, n::Int) =
-    (length(x) == n || error("input length $(length(x)) ≠ N = $n"); collect(x))
-_expand_input(x::AbstractMatrix, n::Int) = _expand_input(vec(x), n)      # N × 1
+function _expand_input(x::AbstractVecOrMat, n::Int)
+    length(x) == n || error("input length $(length(x)) ≠ N = $n")
+    return vec(on_architecture(CPU(), x))
+end
+
+# A common type of all members, such as `Float32` for `Float32` and `Int`, could round some of them.
+function _join_inputs(cat, nets, ::Type{T}) where {T}
+    xs = [_expand_input(net.input, net.n) for net in nets]
+    allequal(eltype.(xs)) && return reduce(cat, xs)
+    return reduce(cat, [convert(Vector{T}, x) for x in xs])
+end
 
 # a member projection's edges shifted into its block (src/post offset by `off`); the delays pass through as
 # they are, so members that mix ms and steps must be resolved first (`_resolve_members`).
@@ -265,8 +251,8 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
     offs = [0; cumsum(Ns)[1:(end - 1)]]   # exclusive prefix sum of member sizes (member b's base offset)
     Ntot = sum(Ns)
     foreach(_check_member_sizes, nets)
-    model = _combine_models([net.model for net in nets], Ns, arch)
-    input = reduce(vcat, [_expand_input(net.input, net.n) for net in nets])
+    model = _combine_models([net.model for net in nets], Ns, arch; stacked = true)
+    input = _join_inputs(vcat, nets, float_type(model))
     # Stacked projections: members share one projection over their concatenated, offset edges when they agree in
     # everything the projection holds once. That is the synapse and the learning rule (otherwise members
     # differing in a constant would all run member 1's), and the weight type, scale and weight limits of the
@@ -309,7 +295,7 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
     subpops = NamedTuple(Symbol("member", b) => (offs[b] + 1):(offs[b] + Ns[b]) for b in 1:B)
     # The members have the same drive, noise and stimuli (`_check_uniform_members`), so member 1's serve all of
     # them, evaluated per neuron at the member's own index and stream.
-    net = DewdropNetwork(
+    net = _network(
         model, Ntot; input = input, tspan = first(nets).tspan, arch = arch,
         schedule = first(nets).schedule, projections = projs, subpops = subpops,
         stimuli = _member_stimuli(first(nets), cells)
@@ -435,11 +421,19 @@ function _choose_mode(nets)
     all(n -> n.subpops == nets[1].subpops && !(n.model isa MultiModel), nets) || return :multirun
     all(n -> n.model === nets[1].model, nets) && return :shared   # same model too → fused Mode-0 ensemble
     # shared connectome, per-member model: prefer fused Mode A (one launch, O(edges)) if the model type is
-    # uniform and can be rebuilt with the members' values; else the shared-connectome multi-run.
+    # uniform and its values can be stored per member; else the shared-connectome multi-run.
     M = typeof(nets[1].model)
-    fuses = _fusable_model(M) && all(n -> typeof(n.model) === M, nets) &&
-        (isempty(_swept_fields(nets)) || all(n -> _rebuilds(n.model), nets))
+    fuses = !(nets[1].model isa Heterogeneous) && all(n -> typeof(n.model) === M, nets) &&
+        isnothing(_fusion_error(nets, _swept_fields(nets)))
     return fuses ? :fused : :multirun
+end
+
+function _fusion_error(nets, fields)
+    isempty(fields) && return nothing
+    nets[1].model isa MultiModel && return ArgumentError(":fused cannot sweep a MultiModel. Use mode = :multirun.")
+    nets[1].arch isa CPU || all(f -> all(n -> isbits(getfield(n.model, f)), nets), fields) ||
+        return ArgumentError(":fused needs isbits values in the per-member arrays on a device. Use mode = :multirun.")
+    return nothing
 end
 
 # The fields in which the models of the members differ, all of one type.
@@ -447,12 +441,6 @@ function _swept_fields(nets)
     model = nets[1].model
     return filter(f -> !all(n -> _same(getfield(n.model, f), getfield(model, f)), nets), fieldnames(typeof(model)))
 end
-
-# `:fused` diffs the model's own fields, while `_resolve_member` (src/Batch.jl) matches those override keys
-# against the underlying scalar model's fields. The two agree only for a model that is its own leaf; a
-# wrapper (`Heterogeneous`) would contribute keys like `:base`/`:params` that match nothing, leaving every
-# member silently running member 1's parameters. Those go to the multi-run instead.
-_fusable_model(::Type{M}) where {M} = _leaf_model(M) === M
 
 # Each member with its delays in steps at its own `dt`, as `init` resolves them for the member alone. A
 # connectome that members share is resolved once and stays shared.
@@ -497,12 +485,13 @@ function _member_v0(v0::AbstractVecOrMat, nets, streams, seed)
     return [Vector{float_type(net.model)}(c) for (net, c) in zip(nets, cols)]
 end
 
-# Mode 0, fused shared-CSR ensemble: one network broadcast over B `(N,B)` state columns; per-column input.
-function _solve_shared(nets, alg; input = nothing, kwargs...)
+# The two tensor modes share a connectome and carry one input column per member.
+function _solve_tensor(nets, alg, mode; input = nothing, kwargs...)
     B = length(nets)
-    inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
-    bsol = solve(nets[1], alg; batch = B, input = inputmat, kwargs...)
-    return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, :shared, bsol)
+    prob = mode === :shared ? first(nets) : _fused_network(nets)
+    inputmat = input === nothing ? _join_inputs(hcat, nets, float_type(prob.model)) : input
+    bsol = solve(prob, alg; batch = B, input = inputmat, kwargs...)
+    return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, mode, bsol)
 end
 
 # Mode A-lite (multi-run): B separate scalar solves, each with its own model and projections. Members that
@@ -537,28 +526,18 @@ end
 # Fused Mode A, per-member params in the (N,B) megakernel: one shared connectome, a `BatchedModel` with
 # per-member override arrays, one fused launch. Best of both (fused throughput + O(edges) memory); needs a
 # uniform model type across members.
-function _solve_fused(nets, alg; input = nothing, kwargs...)
-    B = length(nets)
+function _fused_network(nets)
     base = first(nets)
     M = typeof(base.model)
     all(net -> typeof(net.model) === M, nets) ||
         error(":fused needs a uniform neuron-model type across members (got $(unique([typeof(net.model) for net in nets])))")
-    _fusable_model(M) ||
-        error(
-        ":fused cannot sweep a $(nameof(M)) model: its per-member overrides are matched against the " *
-            "underlying $(nameof(_leaf_model(M))) fields, so the wrapper's own fields would be silently " *
-            "ignored and every member would run member 1's parameters. Use mode = :multirun."
-    )
+    base.model isa Heterogeneous && error(":fused cannot sweep a Heterogeneous model. Use mode = :multirun.")
     fields = _swept_fields(nets)
-    model_overrides = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
-    isempty(fields) || all(net -> _rebuilds(net.model), nets) ||
-        error(":fused rebuilds the model of each member from its fields, but the constructor of $M changes them. Use mode = :multirun.")
-    inputmat = input === nothing ? reduce(hcat, [_expand_input(net.input, net.n) for net in nets]) : input
-    prob = _respec(base)
-    # Hand the overrides to `solve` rather than wrapping the model here: it uploads them to `arch`,
-    # which a `BatchedModel` built from host vectors would not survive on a GPU.
-    bsol = solve(prob, alg; batch = B, input = inputmat, model_overrides, kwargs...)
-    return BatchSolution([collect(view(bsol.spike_count, :, b)) for b in 1:B], bsol.nsteps * bsol.dt, :fused, bsol)
+    err = _fusion_error(nets, fields)
+    isnothing(err) || throw(err)
+    isempty(fields) && return base
+    params = NamedTuple{fields}(map(f -> [getfield(net.model, f) for net in nets], fields))
+    return _respec(base; model = BatchedModel(base.model, params, _complete))
 end
 
 # Mode B, block-diagonal: stack the B members into one network, one scalar solve.
@@ -649,8 +628,7 @@ function CommonSolve.solve(
         # the tensor batch reads every other form of `v0` itself
         split = v0 isa AbstractVector && length(v0) != nets[1].n
         v = split ? reduce(hcat, _member_v0(v0, nets, str, v0_seed)) : v0
-        run = m === :shared ? _solve_shared : _solve_fused
-        return run(nets, alg; streams = str, v0 = v, v0_seed, kwargs...)
+        return _solve_tensor(nets, alg, m; streams = str, v0 = v, v0_seed, kwargs...)
     end
     m === :multirun && return _solve_multirun(nets, alg; streams = str, v0, v0_seed, threads, kwargs...)
     m === :block && return _solve_block(nets, alg; streams = str, v0, v0_seed, kwargs...)

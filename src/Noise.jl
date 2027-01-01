@@ -32,6 +32,6 @@ export WhiteNoise
 # scale `σ√dt` is correct only as dt → 0). `-expm1(-2dt/τ) = 1 − e^{−2dt/τ}`, accurate at small dt.
 @inline function _noise_scale(noise::WhiteNoise, m, dt)
     τ = _tau(m)
-    σ = oftype(dt, noise.σ)
+    σ = _narrow(typeof(dt), noise.σ)
     return σ * sqrt((τ / 2) * (-expm1(-2 * dt / τ)))
 end

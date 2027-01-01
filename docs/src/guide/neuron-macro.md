@@ -83,9 +83,15 @@ sol = solve(net, FixedStep(0.1))
 firing_rate(sol)                                                     # about 0.05 spikes per ms in each neuron
 ```
 
-`@neuron` models run on every backend except [`Turbo`](@ref), which needs a per-model SIMD kernel
-(see [adding a Turbo specialization](#Turbo-for-a-custom-model)), and [`Differentiable`](@ref), which needs a
-method of `Dewdrop.threshold_voltage`.
+For [`Differentiable`](@ref), give the voltage where the logistic derivative peaks.
+
+```julia
+Dewdrop.threshold_voltage(m::BiasLIF) = m.Vθ
+```
+
+The `@threshold` predicate still decides whether the neuron fires, including at equality. A model
+written by hand supplies the same two methods, `threshold` and `threshold_voltage`. [`Turbo`](@ref)
+needs a [per-model SIMD kernel](#Turbo-for-a-custom-model).
 
 ## The hand-written path
 
@@ -130,6 +136,9 @@ for a pure current-based model).
 Two further methods are optional. `Dewdrop._resting(m)` returns the voltage at which a run starts: by default
 the field `EL`, or `reset_value(m)` for a model without one, such as `QuadIF` (`v0 = …` in [`solve`](@ref)
 overrides both). `Dewdrop._tau(m)` returns the membrane time constant, which [`WhiteNoise`](@ref) requires.
+
+If the constructor derives a field or rescales an argument, define [`Dewdrop.rebuild`](@ref)
+to support per-neuron values and parameter sweeps. See [changing fields of a custom model](models.md#Changing-fields-of-a-custom-model).
 
 Models that carry an auxiliary state variable (a spike-triggered adaptation current or conductance,
 like the built-in [`AdaptLIF`](@ref), [`AdEx`](@ref) and [`FNSNeuron`](@ref)) add a third state column

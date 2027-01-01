@@ -14,8 +14,8 @@ Dewdrop separates two orthogonal choices:
 solve(prob, FixedStep(0.1); backend = Fused())
 ```
 
-All backends compute the **same dynamics**; they differ in speed and in whether the result is
-bit-reproducible. The default, `Auto`, picks a good one for you.
+The backends differ in speed and in whether the result is bit-reproducible. For training, choose
+`Differentiable()` to keep real spikes, or `Differentiable(; smooth = true)` for fractional spikes.
 
 `Auto` is the one backend that is not exported, because Makie exports a layout type of the same name
 and `using Dewdrop, CairoMakie` is the documented plotting setup. Write `Dewdrop.Auto()` on the rare
@@ -26,9 +26,10 @@ occasion you need to name it; being the default, you usually do not.
 | backend | what it does | bit-reproducible? | needs | use when |
 |---|---|---|---|---|
 | [`Auto`](@ref) | picks the best available (see below) | inherits the chosen one | none | the default; almost always |
-| [`Serial`](@ref) | per-phase broadcasts, single-threaded dense phases | **yes**, allocation-free | none | small nets, exact reproducibility, debugging |
+| [`Serial`](@ref) | one phase at a time, single-threaded dense phases | **yes**, allocation-free | none | small nets, exact reproducibility, debugging |
 | [`Fused`](@ref) | one fused pass/step: a tight threaded CPU loop, or the GPU megakernel | **yes** (bit-identical to `Serial`) | none | large CPU nets; **required** on GPU and for `Heterogeneous`/`MultiModel` |
 | [`Turbo`](@ref) | SIMD-vectorised dense step | no (spike-identical) | `using LoopVectorization` + a model with a Turbo specialization | maximum CPU throughput on supported, dense-dominated models |
+| [`Differentiable`](@ref) | real spikes with a logistic derivative | same as `Serial` on plain numbers | CPU, canonical schedule, one model, static synapses | [training](@ref "4. Training a connected network") |
 
 ## How `Auto` chooses
 
@@ -68,6 +69,12 @@ the per-neuron compute dominates the sparse scatter.
   for a CPU without fused multiply-add (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
 - A `Float32` network computes its steps in `Float32`, whatever the number type of its parameters: `Float64`
   coefficients of a synapse and values of a stimulus are rounded before they enter the step.
+- `Differentiable()` uses the order of `Serial` even for several jumps or noises. With ForwardDiff dual numbers,
+  the delay ring sums weights directly to retain their derivatives. The ordinary ring sums integer counts.
+  In 200 ms runs of 60 recurrent LIF neurons with current synapses, 1 ms delays, a 0.1 ms step and either
+  0 or 2 ms of refractory time, every spike matched. The largest absolute voltage difference over all neurons
+  and steps was 3.82e-6 mV in `Float32` and 1.43e-14 mV in `Float64` (rounded up). These are measurements.
+  A rounding difference near threshold can change a spike and the rest of a recurrent run.
 - `Turbo` is **spike-identical** but not bit-identical: SIMD `exp` (SLEEF) differs from scalar `libm`
   `exp` at the ULP level (`max|ΔV|` ~ 1e-5 to 1e-1 over a run).
 
@@ -91,8 +98,9 @@ the device L2 (the measured crossover), keeping the GPU step on the lower envelo
 `:compacted` also takes over beyond 1e7 visits per step plus 1e6 per projection: with 5e5 edges in one
 projection, from 23 members. A projection in which one neuron reaches more than 10 times the mean number of
 targets does not count, since the compacted scatter is then the slower of the two at high firing rates (from about
-5% of the neurons in a step). On the CPU the scatter already walks only spiking rows, so `:auto` is always `:edge`
-there. Force a mode with `solve(...; scatter = :edge | :compacted)`; plastic (STDP, STD) projections always use `:edge`.
+5% of the neurons in a step). On the CPU `:auto` always selects `:edge`. Use `scatter = :edge` or
+`scatter = :compacted` to force a mode. Plastic projections (STDP, STD) and `Differentiable` require
+`:edge`. During training even a silent neuron can contribute to the gradient.
 
 ## Guidance (the advisor)
 

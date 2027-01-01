@@ -6,6 +6,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
+  and per-member parameters. The same method serves synapse parameters and learning rules.
+
 - `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
   `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
@@ -37,6 +40,25 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- `FunctionalConductance` no longer allocates a vector of pairs at every step on `Serial` and `Turbo` (#19).
+- `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of `InhomogeneousPoisson` recognize
+  functions of time alone that accept only `Float32` or another specific real type (#13). All four check the form of a
+  function again when a move to a device or another number type changes its type.
+- `convertfloat` and the default device upload preserve stored model fields. Applying the constructor
+  twice could divide a gain by 100 again and silence a neuron. A parameter change that would leave
+  inconsistent fields now raises an `ArgumentError` before the run (#38).
+- Rebuilding a network for a batch keeps the model on its device. An input sweep could upload it
+  again and change an array of the original network (#12).
+- `batch(…)` fuses members that differ in the parameters of a model whose constructor changes its arguments.
+- Members of a batch with inputs of different number types keep their values. Beside a `Float32`, an integer above
+  2^24 was rounded, also in a `Float64` network (#15).
+
+- `init` has one return type for `Differentiable`, so Enzyme no longer needs `strictAliasing!(false)` or runtime
+  activity (#20). `Differentiable` refuses `scatter = :compacted`, which it ignored.
+- The logistic derivative stays finite at voltages far from threshold in `Float32` (#18).
+- Gradients pass through delayed connections in Enzyme reverse mode, including from silent neurons.
+- `Float16` networks take `WhiteNoise` and random initial voltages.
+- With ForwardDiff, training accepts `WhiteNoise`, random initial voltages and spike rasters.
 - `scatter = :compacted` serves networks with hubs: a step in which its launch, the largest out-degree times the
   number of spikes, would exceed the number of edges scatters by edge. Such a launch could exceed the limit of the GPU.
 - A `MultiModel` with an empty group runs on the GPU.
@@ -65,8 +87,8 @@ All notable changes to Dewdrop.jl are documented here.
 - `SpikeRate` and `Fano` refuse `every > 1`, as `Spikes` does. A stride drops spikes: `every = 5` returned about a
   fifth of the firing rate.
 - `raster` and the spike statistics refuse a `name` that belongs to a record without spikes; `mua(sol; name = :V)`
-  returned a sum of voltages. `mua` and `susceptibility` still take a `Probe`, `mua` an `Aggregate`, and
-  `power_spectrum` any signal.
+  returned a sum of voltages. `mua` and `susceptibility` still take a `Probe`, `mua` an `Aggregate(Spikes(), sum)`
+  but no mean and no sum of another signal (#14), and `power_spectrum` any signal.
 - `MADev` returns its values in the order in which `lags` were given. It sorted the lags, so the values for
   unsorted `lags` were in the wrong place.
 - The delay ring of a projection with `STDP` holds the largest weights that the rule allows. Weights that grew
@@ -163,6 +185,12 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- `Differentiable()` now fires, resets, adapts and counts refractory steps as `Serial()` does. The logistic
+  curve supplies the spike derivative alone. A refractory period no longer nearly silences the network.
+  Use `smooth = true` for the previous fractional spikes and finite difference checks (#47, #17).
+- `Differentiable()` records `:itot` and `:gtot`, also with `smooth = true`, which refuses `Spikes()` with a message. Its
+  spikes are fractions, so the raster failed at the first step.
+- Training passes the time to an input function as a plain number, so `f(t::Float64)` serves there too.
 - Each `drive!` without a `seed` that follows another gets its own wiring and spikes, from its position among the
   drives. They all shared one default seed, so drives with the same parameters had the same wiring and fired on
   the same steps. The first drive, and drives with a given `seed`, are unchanged.

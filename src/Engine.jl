@@ -4,8 +4,7 @@
 # init/step!/solve!/solve over our own concrete types and SoA state, never a flat
 # `u`-vector + `f(du,u,p,t)`. The within-step schedule is compiled to compile-time
 # `Val(::Symbol)` dispatch (no runtime Symbol comparison in the step loop). The dense
-# per-step phases are written as fused, allocation-free broadcasts over the SoA so the
-# same code is GPU-ready (the sparse synaptic scatter is a separate kernel).
+# phases use broadcasts over the SoA and a CPU loop for prescribed conductances.
 
 import CommonSolve: init, step!, solve!, solve
 export init, step!, solve!, solve
@@ -101,7 +100,7 @@ export PoissonDrive
 
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
-@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_narrow(typeof(x.dt), d.rate) * x.dt, d.seed, x.n, x.i, x.stream)
+@inline stim_kick(d::PoissonDrive, x) = d.weight * draw_poisson(_poisson_mean(d.rate, x.dt), d.seed, x.n, x.i, x.stream)
 stim_validate(d::PoissonDrive, N, nsteps, dt) = _check_drive(d, dt)
 
 """
@@ -142,7 +141,12 @@ _as_projection(s::AbstractSynapseModel, arch, N) = is_source_synapse(s) ? Projec
 _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
 _normalize_subpops(nt::NamedTuple, N::Int) = merge((all = 1:N,), nt)
 _upload_projection(p, arch) = p        # its connectome is built on `arch`; a stimulus inside its synapse is not (SynapticInput)
-function DewdropNetwork(
+function DewdropNetwork(model::AbstractNeuronModel, N::Integer; arch::AbstractArchitecture = CPU(), kw...)
+    return _network(_upload_model(arch, model), N; arch, kw...)
+end
+
+# A model already on this architecture must not be uploaded again.
+function _network(
         model::AbstractNeuronModel, N::Integer; input, tspan,
         arch::AbstractArchitecture = CPU(), schedule::Schedule = default_schedule(),
         projection = nothing, projections = nothing, drive = nothing, noise = nothing,
@@ -153,7 +157,6 @@ function DewdropNetwork(
     )
     T = float_type(model)
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
-    model = _upload_model(arch, model)                 # and so do the arrays of a Heterogeneous model or group
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
@@ -248,8 +251,9 @@ end
 Build the integrator cache for `prob` under fixed-step `alg` without running it: allocate state on the
 problem's architecture, resolve the scatter mode and backend, and wire the `record = (...)` monitors.
 Advance it with [`step!`](@ref) or run to completion with [`solve!`](@ref); [`solve`](@ref) is
-`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. `advise` is accepted, so
-that `init` takes every keyword of `solve`, but has no effect: the advisor runs after a `solve`.
+`solve! ∘ init`. Keywords include `record`, `v0`, `batch`, `backend` and `scatter`. With [`Differentiable`](@ref),
+use `scatter = :auto` or `:edge` because silent neurons can contribute to the gradient. `advise` is
+accepted but has no effect here. The advisor runs after a `solve`.
 """
 CommonSolve.init(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _init(prob, alg, true; kwargs...)
 
@@ -277,11 +281,11 @@ Base.@constprop :aggressive function _init(
     # available for this problem; the deprecated `step::Symbol` (:auto/:fused/…) maps onto a backend.
     bk = _resolve_backend(step === nothing ? backend : _step_to_backend(step), prob)
     _check_backend(bk, prob)
-    _check_accum_record(bk, record)        # :gtot/:itot recording needs a backend that materialises them
     arch = prob.arch
     T = float_type(prob.model)
     N = prob.n
-    dt = T(alg.dt)
+    dt = _primal(T(alg.dt))                                 # nobody differentiates by time
+    tspan = map(_primal, prob.tspan)
     _check_drive(prob.drive, dt)
     # a Heterogeneous / MultiModel model (per-neuron / per-group resolution) runs the fused per-neuron
     # path (`_resolve_backend` returned `Fused`) and needs the canonical schedule. Validate the
@@ -292,7 +296,7 @@ Base.@constprop :aggressive function _init(
     state = Population(arch, prob.model, N)                 # type-stable (names from model type)
     _init_voltage_model!(state.state.V, prob.model, v0, T, v0_seed)   # refrac stays 0; per-group EL via _resting
     # `spiked`/`spike_count` eltype is Bool/Int for every backend (bit-identical), except the
-    # `Differentiable` backend, which accumulates a real-valued surrogate spike (eltype = state float).
+    # `Differentiable` backend, which carries spike derivatives in the state float type.
     ST = _spiked_eltype(bk, T)
     CT = _count_eltype(bk, T)
     spiked = fill!(allocate(arch, ST, N), zero(ST))
@@ -308,17 +312,18 @@ Base.@constprop :aggressive function _init(
     syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
-    nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
+    nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
     monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
     foreach(m -> _check_source(m, syns), monitors)
-    compaction = _make_compaction(scatter, arch, N)
+    foreach(m -> _check_record(bk, m), monitors)
+    compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
     foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(
         prob.model, state, stimuli, dt,
-        0, prob.tspan[1], prob.tspan[1], _window_end(prob.tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
+        0, tspan[1], tspan[1], _window_end(tspan, nsteps, dt), nsteps, arch, prob.schedule, spiked, spike_count, syns,
         gtot, itot, monitors, Int(sync_every), compaction, bk, threaded,
         prob.subpops, prob.positions, progress,
     )
@@ -330,10 +335,14 @@ _check_hetero_schedule(schedule) = schedule == default_schedule() ||
 # `:edge` → the edge-parallel scatter (no per-step sync); `:compacted` → the compacted device fast path
 # (src/Compaction.jl), allocating the per-step active-neuron scratch. `:auto` is resolved to one of these
 # in `init` (see `_resolve_scatter`) before this is reached.
-_make_compaction(scatter::Symbol, arch, N) =
-    scatter === :compacted ? CompactionScratch(arch, N) :
-    scatter === :edge ? nothing :
-    throw(ArgumentError("scatter must be :edge, :compacted or :auto (got :$scatter)"))
+function _make_compaction(scatter::Symbol, arch, N, backend)
+    scatter === :edge && return nothing
+    scatter === :compacted || throw(ArgumentError("scatter must be :edge, :compacted or :auto (got :$scatter)"))
+    backend isa Differentiable && throw(
+        ArgumentError("scatter = :compacted skips silent neurons whose derivatives Differentiable needs. Use scatter = :auto or :edge.")
+    )
+    return CompactionScratch(arch, N)
+end
 
 # Default GPU L2 cache size (bytes) when the device can't be queried (CUDA unloaded / older driver); the
 # CUDA extension overrides `_l2_cache_bytes(::GPU)` with the real device attribute.
@@ -518,9 +527,7 @@ end
 # by providing its own method. LIF uses the COBA-capable exact propagator above.
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
 
-# Reset the accumulators to the external-input base (itot ← input, gtot ← 0) then fold in every
-# projection's conductance/current. Shared by the broadcast `:integrate` phase and the Turbo step
-# (Fused.jl) so the two paths can't drift; writes through to `integ.itot`/`integ.gtot`.
+# Serial, Turbo and training with real spikes add prescribed conductances after the projections.
 @inline function _accum_base!(integ, V)
     m = integ.model; n = integ.n; dt = integ.dt; t = _step_time(integ)
     _stim_itot!(integ.itot, integ.stimuli, V, m, n, t, dt)   # itot base: first :current assigns (reproduces `.= input`)
@@ -530,14 +537,15 @@ end
     return nothing
 end
 
-@inline function run_phase!(::Val{:integrate}, integ::DewdropIntegrator)
+@inline run_phase!(::Val{:integrate}, integ::DewdropIntegrator) = _integrate!(integ, _step_V, _refrac_tick)
+@inline function _integrate!(integ, step_V, tick)
     st = integ.state.state
     V, refrac = st.V, st.refrac
     m = integ.model
     dt = integ.dt
     gtot, itot = integ.gtot, integ.itot
     # per-neuron conductance + input current from external input and every projection
-    _accum_base!(integ, V)                                 # itot ← input, gtot ← 0, + per-projection accumulate
+    _accum_base!(integ, V)
     # Only now do the instantaneous V writes land, so the accumulate above saw the start-of-step V.
     _deliver_jump_all!(integ.syns, integ)                  # :jump synapses (delta) → V
     _apply_kicks!(integ.stimuli, V, m, integ.n, _step_time(integ), integ.dt)   # :kick stimuli → V
@@ -545,9 +553,9 @@ end
     z = zero(eltype(refrac))
     # subthreshold membrane step, dispatched on the model's state shape: V-only models (LIF, every
     # @neuron) take a single broadcast; adaptation models co-advance (V, w).
-    _integrate_membrane!(m, st, gtot, itot, dt, refrac, Vr, z)
+    _integrate_membrane!(Val(_has_w(typeof(m))), step_V, m, st, gtot, itot, dt, refrac, Vr, z)
     _apply_noises!(integ.stimuli, V, refrac, z, m, integ.n, _step_time(integ), dt)   # :noise stimuli (no-op if none)
-    @. refrac = _refrac_tick(refrac, dt)
+    @. refrac = tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
 end

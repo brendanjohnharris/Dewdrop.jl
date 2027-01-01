@@ -77,7 +77,7 @@ end
 # exceeds the one thread per edge of the edge-parallel scatter, which then serves the projection for this step.
 _compacts(conn::SparseCSR, na::Integer) = conn.maxdeg * na ≤ nedges(conn)
 @inline function _compacted_propagate!(syn::AbstractSynapseState, active, na, integ)
-    _compacts(syn.conn, na) || return _propagate_nosync!(syn, integ)
+    _adds_in_parallel(syn.buf) && _compacts(syn.conn, na) || return _propagate_nosync!(syn, integ)
     compacted_scatter!(syn.buf, syn.conn, active, na, integ.n; sync = false)
     return nothing
 end

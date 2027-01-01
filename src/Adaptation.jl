@@ -83,11 +83,12 @@ float_type(::AdEx{T}) where {T} = T
     w∞ = m.a * (V - m.EL)
     return w∞ + (w - w∞) * exp(-dt / m.τw)
 end
-@inline function _step_V(m::AdEx, V, w, gtot, itot, dt)
+@inline function _adex_voltage(m, V, w, gtot, itot, dt)
     Iexp = m.gL * m.ΔT * exp(min((V - m.VT) / m.ΔT, oftype(V, _ADEX_EXP_CAP)))   # exp term as a forcing current
-    Vn = _coba_step(V, m.EL, inv(m.gL), m.C / m.gL, gtot, itot + Iexp - w, dt)
-    return ifelse(Vn ≥ m.Vpeak, m.Vpeak, Vn)                                     # clamp at the cutoff (no Inf)
+    return _coba_step(V, m.EL, inv(m.gL), m.C / m.gL, gtot, itot + Iexp - w, dt)
 end
+@inline _adex_cutoff(m, v) = ifelse(v ≥ m.Vpeak, m.Vpeak, v)  # clamp at the cutoff (no Inf)
+@inline _step_V(m::AdEx, V, w, gtot, itot, dt) = _adex_cutoff(m, _adex_voltage(m, V, w, gtot, itot, dt))
 
 # FNSNeuron: conductance-adaptation LIF (Treves-style)
 """
@@ -174,16 +175,14 @@ end
 
 # Broadcast-path helpers (called from Engine.jl's :integrate / :reset phases)
 # V-only: the exact prior single broadcast (byte-identical). Carries-w: the two-pass w-first split.
-@inline _integrate_membrane!(m, st, gtot, itot, dt, refrac, Vr, z) =
-    _integrate_membrane!(Val(_has_w(typeof(m))), m, st, gtot, itot, dt, refrac, Vr, z)
-@inline function _integrate_membrane!(::Val{false}, m, st, gtot, itot, dt, refrac, Vr, z)
+@inline function _integrate_membrane!(::Val{false}, step_V, m, st, gtot, itot, dt, refrac, Vr, z)
     V = st.V
     @. V = ifelse(refrac > z, Vr, membrane_step(m, V, gtot, itot, dt))
     return nothing
 end
-@inline function _integrate_membrane!(::Val{true}, m, st, gtot, itot, dt, refrac, Vr, z)
+@inline function _integrate_membrane!(::Val{true}, step_V, m, st, gtot, itot, dt, refrac, Vr, z)
     @. st.w = _step_w(m, st.V, st.w, dt)                                        # w from old V
-    @. st.V = ifelse(refrac > z, Vr, _step_V(m, st.V, st.w, gtot, itot, dt))    # V from old V, new w
+    @. st.V = ifelse(refrac > z, Vr, step_V(m, st.V, st.w, gtot, itot, dt))    # V from old V, new w
     return nothing
 end
 

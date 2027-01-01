@@ -26,9 +26,7 @@ function _fftfreq(n::Integer, d::Real = 1.0)
     return f
 end
 
-# extract a Neuron×Time spike raster (Bool) from the solution's Spikes monitor, restricted to subpop
-# `of`. Requires a full `Spikes()` recording (idx = Colon) when slicing a named subpop. A probe asked for by
-# `name` may hold spikes too, and an aggregate their sum.
+# A named probe can supply a raster. Only its caller knows what the function returns.
 _spike_raster(sol::DewdropSolution; kw...) = first(_sampled_raster(sol; kw...))
 # The raster, and the time between its columns, which `every` makes longer than a step.
 function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
@@ -88,11 +86,12 @@ end
 
 """
     susceptibility(S) -> χ
-    susceptibility(sol; bin=nothing, of=:all) -> χ
+    susceptibility(sol; bin=nothing, of=:all, name=nothing) -> χ
 
 Population susceptibility `χ = ⟨ρ²⟩_t − ⟨ρ⟩_t²`, where `ρ(t)` is the fraction of active neurons at
 time `t` of a Neuron×Time raster `S` (the variance of the population activity fraction: large in a
 synchronous regime, small in an asynchronous one). `bin` (in time units) coarse-grains time first.
+Use unbinned `Spikes()` or name a `Probe` that records spikes per neuron. An aggregate loses the neuron axis.
 """
 function susceptibility(S::AbstractMatrix)
     nN, nt = size(S)
@@ -115,14 +114,19 @@ export susceptibility
 
 """
     mua(S) -> Vector
-    mua(sol; bin=nothing, of=:all) -> Vector
+    mua(sol; bin=nothing, of=:all, name=nothing) -> Vector
 
 Multi-unit activity: the population spike count per time bin (sum over neurons of a Neuron×Time
-raster). `bin` (in time units) coarse-grains time first.
+raster). `bin` (in time units) coarse-grains time first. The default recording is the first `Spikes()`.
+Use `name` to select a spike raster, `Aggregate(Spikes(), sum)`, or a `Probe` that returns spike counts.
+Record with `bin = 1`. For a sum over a subpopulation, set `of` on the inner `Spikes`.
 """
 mua(S::AbstractMatrix) = vec(sum(S; dims = 1))
 function mua(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    S, interval = _sampled_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate))
+    name === nothing || sol.record[name].kind !== :aggregate || sol.record[name].spike_reducer === :sum || throw(
+        ArgumentError("`record.$name` does not hold spike counts. For `mua`, record `Spikes()` or `Aggregate(Spikes(), sum)`.")
+    )
+    S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate))
     bin === nothing || (S = _bin_samples(S, interval, bin))
     return mua(S)
 end
@@ -216,12 +220,13 @@ export cv_isi
 
 """
     power_spectrum(S; n_segments=1, dt=1.0) -> (psd, freqs)
-    power_spectrum(sol; n_segments=1, of=:all) -> (psd, freqs)
+    power_spectrum(sol; n_segments=1, of=:all, name=nothing) -> (psd, freqs)
 
 Bartlett-averaged power spectral density of a Neuron×Time raster: split time into `n_segments`
 segments, form the periodogram `|FFT|²/seg` of each, average over segments and neurons. Returns the
 PSD and the `fftfreq` frequency axis (from the segment length and `dt`). The `sol` form takes `dt` from the record,
-so a stride (`every`) lowers the highest frequency but moves no peak.
+so a stride (`every`) lowers the highest frequency but moves no peak. Use `name` to select an unbinned
+`Trace`, `Spikes`, `Probe`, or `Aggregate` of any signal.
 
 `dt` sets the frequency axis only; the periodogram is not scaled by it, so the values are per-bin
 power rather than a density per unit frequency. This follows the reference `stats.py` (see
@@ -242,7 +247,7 @@ function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt::Real = 1
     return psd, _fftfreq(seg, dt)
 end
 function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
-    S, interval = _sampled_raster(sol; of = of, name = name, kinds = (:spikes, :probe, :aggregate, :trace))
+    S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate, :trace))
     return power_spectrum(S; n_segments = n_segments, dt = interval)
 end
 export power_spectrum
@@ -293,13 +298,14 @@ export efficiency
 
 """
     radial_autocorrelation(S, positions; dr=0.05) -> (g_r, r_bins)
-    radial_autocorrelation(sol; dr=0.05, of=:all) -> (g_r, r_bins)
+    radial_autocorrelation(sol; dr=0.05, of=:all, name=nothing) -> (g_r, r_bins)
 
 Radially-averaged spatial autocorrelation of a Neuron×Time raster on a rectangular lattice
 (`positions` a flat list of `(x, y)` site coordinates). Each time frame is reshaped to the grid, its
 2-D autocorrelation computed by FFT (`C = ifft2(|fft2(f₀)|²)/(XY)`, normalised to `C(0)=1`),
 radially averaged into shells of width `dr`, then averaged over the variance-nonzero frames. Returns
 the radial profile `g_r` (with `g_r[1] ≈ 1`) and the shell left-edges. Requires a full rectangular, evenly-spaced grid.
+Use unbinned `Spikes()` or name an unbinned `Probe` with one row per site in grid order.
 """
 function radial_autocorrelation(S::AbstractMatrix, positions; dr::Real = 0.05)
     xs = sort(unique(first.(positions)))

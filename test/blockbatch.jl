@@ -1056,12 +1056,11 @@ end
         nets = [net(low), net(80)]                                 # only zero survives a second division by 100
         own = [solve(n, alg; progress = false).spike_count for n in nets]
         @test own == [[1], [0]]
-        for mode in (:auto, :multirun, :block)
+        for mode in (:auto, :multirun, :fused, :block)
             bs = solve(batch(nets), alg; mode, progress = false)
             @test bs.spike_counts == own
-            mode === :auto && @test bs.mode === :multirun
+            mode === :auto && @test bs.mode === :fused          # stores the fields that the members have
         end
-        @test_throws "mode = :multirun" solve(batch(nets), alg; mode = :fused, progress = false)
         nb = network(; tspan = (0.0, 1.0))
         foreach(percent -> population!(nb, Symbol(:p, percent), M(0.6, percent), 1), (low, 80))
         @test solve(build(nb), alg; progress = false).spike_count == [1, 0]
@@ -1080,14 +1079,13 @@ end
     table(target) = net(_InPlace(target, [80.0]))
     alone(net) = solve(net, alg; progress = false).spike_count
     for (nets, modes) in (
-                [table(0.6), table(0.6)] => (:auto, _MODES...), [table(0.6), table(0.9)] => (:auto, :multirun, :block),
+                [table(0.6), table(0.6)] => (:auto, _MODES...), [table(0.6), table(0.9)] => (:auto, :multirun, :fused, :block),
                 [table(0.6), net(_Percent(0.6, 80))] => (:auto, :multirun, :block),
             ), mode in modes
         own = alone.(nets)
         @test solve(batch(nets), alg; mode, progress = false).spike_counts == own == alone.(nets)
         @test nets[1].model.levels == [0.8]
     end
-    @test_throws "mode = :multirun" solve(batch([table(0.6), table(0.9)]), alg; mode = :fused, progress = false)
     for mode in (:auto, _MODES...), targets in ((0.6, 0.6), (0.6, 0.9))
         mode === :shared && !allequal(targets) && continue
         models = [_InPlaceAdapted(target, [80.0]) for target in targets]
@@ -1166,7 +1164,8 @@ end
 
 @testitem "a group keeps the number type of its per-neuron values" setup = [Blockbatch] begin
     alg = FixedStep(1.0)
-    fine = Heterogeneous(_Either(1.5, 1.0f0, 50.0); cut = [1.00000001], fraction = [50.0])     # just above `target`
+    Dewdrop.rebuild(m::_Either, fields) = Dewdrop.rebuild(typeof(m), fields)
+    fine = Heterogeneous(_Either(1.5, 1.0f0, 50.0); cut = [1.00000001], fraction = [0.5])     # just above `target`
     plain = _Either(1.5, 1.0f0, 0.0)
     nets = [DewdropNetwork(model, 1; input = 0.0, tspan = (0.0, 1.0)) for model in (fine, plain)]
     own = [solve(net, alg; progress = false).spike_count for net in nets]
@@ -1257,4 +1256,68 @@ end
         @test [_member(bs, b, :i) for b in 1:3] == own
     end
     @test run(nets[1]; batch = 3, input = [1 0.0 1.5]).record.i.data == stack(own; dims = 2)
+end
+
+@testitem "joining member inputs preserves each step's rounding" setup = [Blockbatch] begin
+    GPUArrays.allowscalar(false)
+    alg = FixedStep(1.0)
+    record = (; i = Trace(:itot), v = Trace(:V))
+    for (T, inputs, extra) in (
+            (Float64, (0.0f0, 2^24 + 1), -2.0^24),
+            (Float32, (2^53 + 2^29 + 1, 0.0), 0.0),     # rounding through Float64 loses the last bit
+        )
+        lif = LIF(T(1), T(0), T(0.5), T(0), T(1), T(0))
+        net(input, arch) = DewdropNetwork(lif, 2; input, arch, tspan = (0, 2), stimuli = ConstantCurrent(extra))
+        own = [solve(net(x, Dewdrop.CPU()), alg; record) for x in inputs]
+        for arch in (Dewdrop.CPU(), BatchDevice()), form in (identity, x -> fill(x, 2))
+            nets = [net(form(x), arch) for x in inputs]
+            for mode in (:auto, _MODES...)
+                bs = solve(batch(nets), alg; mode, record, streams = [0, 0])
+                @test bs.spike_counts == [s.spike_count for s in own]
+                for b in 1:2, key in (:i, :v)
+                    @test isequal(_member(bs, b, key), own[b].record[key].data)
+                end
+            end
+        end
+    end
+end
+
+@testitem "input columns round once with or without a solve override" setup = [Blockbatch] begin
+    alg = FixedStep(0.1)
+    record = (; i = Trace(:itot))
+    for (T, x) in ((Float64, 2^24 + 1), (Float32, 2^53 + 2^29 + 1))
+        lif = LIF(T(1), T(0), T(1), T(0), T(1), T(0))
+        net(input) = DewdropNetwork(lif, 2; input, tspan = (0, 1))
+        inputs = ([x, 0], (T === Float64 ? Float32 : Float64)[0, 1], [-x, x])
+        nets = [net(input) for input in inputs]
+        own = [solve(n, alg; record).record.i.data for n in nets]
+        for mode in (:auto, _MODES...)
+            bs = solve(batch(nets), alg; mode, record)
+            @test [_member(bs, b, :i) for b in 1:3] == own
+        end
+        for mode in (:shared, :fused)
+            bs = solve(batch(fill(net(0), 2)), alg; mode, record, input = [x -x; 0 x])
+            @test [_member(bs, b, :i) for b in 1:2] == own[[1, 3]]
+        end
+    end
+end
+
+@testitem "joining member inputs keeps a dual current and its derivative" setup = [Blockbatch] begin
+    using ForwardDiff
+    x = ForwardDiff.Dual(0.25f0, 1.0f0)
+    T = typeof(ForwardDiff.Dual(0.0, 0.0))
+    lif = LIF(T(1), T(0), T(1.0e8), T(0), T(1), T(0))
+    nets = [DewdropNetwork(lif, 1; input, tspan = (0, 1)) for input in (x, 2^24 + 1)]
+    alg = FixedStep(1.0)
+    record = (; v = Trace(:V))
+    own = [solve(n, alg; record).record.v.data for n in nets]
+    @test only(ForwardDiff.partials(only(own[1]))) > 0
+    for mode in (:auto, _MODES...)
+        bs = solve(batch(nets), alg; mode, record)
+        for b in 1:2
+            v, ref = only(_member(bs, b, :v)), only(own[b])
+            @test ForwardDiff.value(v) === ForwardDiff.value(ref)
+            @test ForwardDiff.partials(v) === ForwardDiff.partials(ref)
+        end
+    end
 end

@@ -42,9 +42,13 @@ mutable struct NetworkBuilder{A <: AbstractArchitecture, T}
     const stimuli::Vector{Any}        # extra AbstractStimulus inputs added by `stimulate!` (whole-network)
 end
 
-# `map` narrows the `Vector{Any}` fields; the constructor with type parameters converts them back.
-convertfloat(::Type{T}, nb::NetworkBuilder{A}) where {T <: AbstractFloat, A} =
-    NetworkBuilder{A, T}(map(f -> convertfloat(T, getfield(nb, f)), fieldnames(NetworkBuilder))...)
+# Each builder grows its own lists, even when the elements need no conversion.
+function convertfloat(::Type{T}, nb::NetworkBuilder{A}) where {T <: AbstractFloat, A}
+    fields = map(_fields(nb)) do x
+        x isa Vector ? map(y -> convertfloat(T, y), x) : convertfloat(T, x)
+    end
+    return NetworkBuilder{A, T}(values(fields)...)
+end
 
 """
     network(; arch=CPU(), tspan) -> NetworkBuilder
@@ -282,24 +286,32 @@ export stimulate!
 # `Heterogeneous` whose overridden fields are block per-neuron arrays, hence one launch. Different model
 # types, and one type that cannot be rebuilt from its fields, become a `MultiModel` (per-group launches over the
 # union SoA).
-function _combine_models(models::Vector, sizes::Vector{Int}, arch::AbstractArchitecture)
+function _combine_models(models::Vector, sizes::Vector{Int}, arch::AbstractArchitecture; stacked = false)
     length(models) == 1 && return first(models)
     ends = cumsum(sizes)
     groups = reduce(vcat, [_model_groups(m, (e - n + 1):e, last(ends)) for (m, e, n) in zip(models, ends, sizes)])
     base = first(groups).base
     all(g -> typeof(g.base) === typeof(base), groups) || return _multi_model(groups, arch)
-    varies(f) = any(g -> haskey(g.params, f) || !isequal(getfield(g.base, f), getfield(base, f)), groups)     # tells -0.0 from 0.0
+    varies(f) = any(g -> haskey(g.params, f) || !_same(getfield(g.base, f), getfield(base, f)), groups)     # tells -0.0 from 0.0
     fields = filter(varies, fieldnames(typeof(base)))           # identical across groups → stays scalar
     isempty(fields) && return base                              # all fields identical → homogeneous
-    all(g -> _rebuilds(g.base), groups) || return _multi_model(groups, arch)
-    arrays = map(f -> reduce(vcat, [get(() -> fill(getfield(g.base, f), g.n), g.params, f) for g in groups]), fields)
-    arch isa CPU || all(a -> isbitstype(eltype(a)), arrays) || return _multi_model(groups, arch)      # no array of tables on a device
-    return Heterogeneous(base, NamedTuple{fields}(arrays))      # the network uploads the arrays
+    # A custom update may depend on its own base. Keep those groups separate.
+    any(g -> g.make === rebuild, groups) && return _multi_model(groups, arch)
+    stacked || all(g -> _can_update(g.base), groups) || return _multi_model(groups, arch)
+    columns = map(fields) do f
+        blocks = [get(() -> fill(getfield(g.base, f), g.n), g.params, f) for g in groups]
+        allequal(eltype.(blocks)) || return nothing    # concatenation would promote some entries
+        arch isa CPU || isbitstype(eltype(first(blocks))) || return nothing
+        return reduce(vcat, blocks)
+    end
+    any(isnothing, columns) && return _multi_model(groups, arch)
+    params = NamedTuple{fields}(columns)
+    return Heterogeneous(base, stacked ? on_architecture(arch, params) : params, _stored)
 end
 
 # The scalar models of the group at `r` of `1:N`, each with its per-neuron arrays cut to its own neurons:
 # one entry, or one per group of a `MultiModel`. The arrays are gathered on the host, in the field's type if it is one type.
-_model_groups(m::AbstractNeuronModel, r::UnitRange{Int}, N::Int) = [(; base = m, params = (;), n = length(r))]
+_model_groups(m::AbstractNeuronModel, r::UnitRange{Int}, N::Int) = [(; base = m, params = (;), make = _stored, n = length(r))]
 function _model_groups(h::Heterogeneous{M}, r::UnitRange{Int}, N::Int) where {M}
     params = map(keys(h.params)) do k
         a = Array(h.params[k])
@@ -308,7 +320,7 @@ function _model_groups(h::Heterogeneous{M}, r::UnitRange{Int}, N::Int) where {M}
         own, T = length(a) == length(r) ? a : a[r], fieldtype(M, k)
         return isconcretetype(T) ? convert(Vector{T}, own) : own
     end
-    return [(; base = h.base, params = NamedTuple{keys(h.params)}(params), n = length(r))]
+    return [(; h.base, params = NamedTuple{keys(h.params)}(params), h.make, n = length(r))]
 end
 function _model_groups(mm::MultiModel, r::UnitRange{Int}, N::Int)
     _check_hetero(mm, length(r))
@@ -328,7 +340,7 @@ function _multi_model(groups, arch::AbstractArchitecture)
     full = Dict(k => on_architecture(arch, a) for (k, a) in full)
     models = map(groups) do g
         isempty(g.params) && return g.base
-        return Heterogeneous(g.base, NamedTuple{keys(g.params)}(map(k -> full[key(g, k)], keys(g.params))))
+        return Heterogeneous(g.base, NamedTuple{keys(g.params)}(map(k -> full[key(g, k)], keys(g.params))), g.make)
     end
     return MultiModel(models, sizes)
 end

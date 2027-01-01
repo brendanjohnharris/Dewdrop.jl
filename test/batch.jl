@@ -268,3 +268,14 @@ end
     @test_throws ArgumentError init(mk(Schedule(:deliver, :integrate, :threshold, :propagate, :record)), FixedStep(0.1); batch = 2)
     @test init(mk(Schedule(:deliver, :integrate, :threshold, :reset, :propagate, :record)), FixedStep(0.1); batch = 2).nsteps == 200
 end
+
+@testitem "batched aggregates distinguish spike counts from fractions and voltages" setup = [Batch] begin
+    net = DewdropNetwork(_lif(), 2; input = 0.0, tspan = (0, 2))
+    record = (; count = Aggregate(Spikes(), sum), fraction = Aggregate(Spikes(), :mean), voltage = Aggregate(Trace(:V), sum))
+    for mode in (:shared, :fused)
+        r = solve(batch([net, net]), FixedStep(1.0); mode, record).raw.record
+        @test r.count.spike_reducer === :sum
+        @test r.fraction.spike_reducer === :mean
+        @test isnothing(r.voltage.spike_reducer)
+    end
+end

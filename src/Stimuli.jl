@@ -100,92 +100,57 @@ if hasfield(Method, :recursion_relation)                    # internal to Julia:
     end
 end
 
-# * serial (broadcast) drivers
-# The Serial backend is CPU-only (GPU always uses the megakernel). Multiple same-point stimuli sum
-# left-to-right. `m` is the scalar
-# model (heterogeneous forces the fused path). Per-neuron contribution via a ctx built per broadcast element
-# (isbits → allocation-free).
+# * Phase by phase, stimuli at the same point add from left to right.
+# A nondefault schedule uses these phases even on a device. `(s,)` broadcasts as `Ref(s)` does, which allocates for an
+# argument in Julia 1.12.
 @inline _cur_bc(s, m, v, i, n, t, dt) = _current(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 @inline _kick_bc(s, m, v, i, n, t, dt) = _kick(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 @inline _noise_bc(s, m, v, i, n, t, dt) = _noise(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
-# itot base: first :current assigns, rest add; no :current → itot .= 0 (never happens: init always adds a
-# ConstantCurrent, so the assign path always runs and reproduces `itot .= input`).
-function _stim_itot!(itot, stimuli, V, m, n, t, dt)
-    _sitot!(itot, stimuli, V, m, n, t, dt) || fill!(itot, zero(eltype(itot)))
+# `init` puts the constant input first: it assigns, which keeps the sign of a zero, and the other currents add. A current
+# reads the voltage at the start of the step, as in the fused kernel.
+@inline function _stim_itot!(itot, stimuli::Tuple, V, m, n, t, dt)
+    itot .= _cur_bc.(Ref(first(stimuli)), Ref(m), V, eachindex(V), n, t, dt)
+    return _foreach_tuple!(_add_current!, Base.tail(stimuli), itot, V, m, n, t, dt)
+end
+@inline function _add_current!(s, itot, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:current) && (itot .+= _cur_bc.((s,), (m,), V, eachindex(V), n, t, dt))
     return nothing
-end
-@inline _sitot!(itot, ::Tuple{}, V, m, n, t, dt) = false
-@inline function _sitot!(itot, stims::Tuple, V, m, n, t, dt)
-    return _sit1(stim_point(typeof(first(stims))), itot, first(stims), Base.tail(stims), V, m, n, t, dt)
-end
-@inline _sit1(::Val, itot, s, r, V, m, n, t, dt) = _sitot!(itot, r, V, m, n, t, dt)   # skip non-current
-@inline function _sit1(::Val{:current}, itot, s, r, V, m, n, t, dt)
-    idx = eachindex(itot)
-    # `V`, not `itot`, in the ctx's membrane slot: the fused kernel builds its ctx from the frozen
-    # start-of-step V, so passing the accumulator here would make a V-dependent :current stimulus
-    # compute something different on this path.
-    itot .= _cur_bc.(Ref(s), Ref(m), V, idx, n, t, dt)                         # first :current assigns
-    _sitot_add!(itot, r, V, m, n, t, dt)                                       # subsequent :current add
-    return true
-end
-@inline _sitot_add!(itot, ::Tuple{}, V, m, n, t, dt) = nothing
-@inline function _sitot_add!(itot, stims::Tuple, V, m, n, t, dt)
-    if stim_point(typeof(first(stims))) === Val(:current)
-        idx = eachindex(itot)
-        itot .+= _cur_bc.(Ref(first(stims)), Ref(m), V, idx, n, t, dt)
-    end
-    return _sitot_add!(itot, Base.tail(stims), V, m, n, t, dt)
 end
 
-# conductance stims: append (Δg, Δi) into gtot/itot after synapse accumulation (no-op unless :conductance).
-function _stim_gtot!(gtot, itot, stimuli, V, m, n, t, dt)
-    _sgtot!(gtot, itot, stimuli, V, m, n, t, dt)
-    return nothing
-end
-@inline _sgtot!(gtot, itot, ::Tuple{}, V, m, n, t, dt) = nothing
-@inline function _sgtot!(gtot, itot, stims::Tuple, V, m, n, t, dt)
-    s = first(stims)
-    if stim_point(typeof(s)) === Val(:conductance)
-        idx = eachindex(gtot)
-        gi = _cond_bc.(Ref(s), Ref(m), V, idx, n, t, dt)                       # (Δg, Δi) per neuron
+# On the CPU update both accumulators together to avoid a vector of pairs.
+@inline _stim_gtot!(gtot, itot, stimuli, V, m, n, t, dt) =
+    _foreach_tuple!(_add_conductance!, stimuli, gtot, itot, V, m, n, t, dt)
+@inline function _add_conductance!(s, gtot, itot, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:conductance) || return nothing
+    if get_backend(V) isa _KA.CPU
+        @inbounds for i in eachindex(V)
+            Δg, Δi = _cond_bc(s, m, V[i], i, n, t, dt)
+            gtot[i] += Δg
+            itot[i] += Δi
+        end
+    else
+        gi = _cond_bc.(Ref(s), Ref(m), V, eachindex(V), n, t, dt)
         gtot .+= first.(gi)
         itot .+= last.(gi)
     end
-    return _sgtot!(gtot, itot, Base.tail(stims), V, m, n, t, dt)
+    return nothing
 end
 @inline _cond_bc(s, m, v, i, n, t, dt) = _conductance(s, stim_ctx(m, v, i, 1, n, t, dt, 0))
 
-# :kick broadcast into V at deliver (per :kick stimulus). Reproduces `_apply_drive!` for a single PoissonDrive.
-function _apply_kicks!(stimuli, V, m, n, t, dt)
-    _akicks!(stimuli, V, m, n, t, dt)
+@inline _apply_kicks!(stimuli, V, m, n, t, dt) = _foreach_tuple!(_add_kick!, stimuli, V, m, n, t, dt)
+@inline function _add_kick!(s, V, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:kick) && (V .+= _kick_bc.((s,), (m,), V, eachindex(V), n, t, dt))
     return nothing
-end
-@inline _akicks!(::Tuple{}, V, m, n, t, dt) = nothing
-@inline function _akicks!(stims::Tuple, V, m, n, t, dt)
-    s = first(stims)
-    if stim_point(typeof(s)) === Val(:kick)
-        idx = eachindex(V)
-        V .+= _kick_bc.(Ref(s), Ref(m), V, idx, n, t, dt)
-    end
-    return _akicks!(Base.tail(stims), V, m, n, t, dt)
 end
 
-# :noise broadcast into V at the membrane step (refractory-gated), per :noise stimulus. Reproduces
-# `_apply_noise!`: the increment is added only to non-refractory neurons; the draw itself is unconditional
-# (evaluated for every neuron every step) so the counter-RNG never desyncs.
-function _apply_noises!(stimuli, V, refrac, z, m, n, t, dt)
-    _anoises!(stimuli, V, refrac, z, m, n, t, dt)
+# Only neurons that are not refractory take the noise, but every neuron draws it, so that the random numbers of a step
+# do not depend on the spikes.
+@inline _apply_noises!(stimuli, V, refrac, z, m, n, t, dt) = _foreach_tuple!(_add_noise!, stimuli, V, refrac, z, m, n, t, dt)
+@inline function _add_noise!(s, V, refrac, z, m, n, t, dt)
+    stim_point(typeof(s)) === Val(:noise) &&
+        (V .= ifelse.(refrac .> z, V, V .+ _noise_bc.((s,), (m,), V, eachindex(V), n, t, dt)))
     return nothing
-end
-@inline _anoises!(::Tuple{}, V, refrac, z, m, n, t, dt) = nothing
-@inline function _anoises!(stims::Tuple, V, refrac, z, m, n, t, dt)
-    s = first(stims)
-    if stim_point(typeof(s)) === Val(:noise)
-        idx = eachindex(V)                                                     # Ref-wrap the (non-broadcast) stimulus + model
-        V .= ifelse.(refrac .> z, V, V .+ _noise_bc.(Ref(s), Ref(m), V, idx, n, t, dt))
-    end
-    return _anoises!(Base.tail(stims), V, refrac, z, m, n, t, dt)
 end
 
 # * ConstantCurrent (the `input=` default)
@@ -218,7 +183,7 @@ export ConstantCurrent
 stim_point(::Type{<:WhiteNoise}) = Val(:noise)
 @inline function stim_noise(w::WhiteNoise, x)
     s = _noise_scale(w, x.m, x.dt)                       # exact-OU scale (Noise.jl)
-    return s * draw_normal(typeof(s), w.seed, x.n, x.i, x.stream)
+    return s * draw_normal(typeof(x.dt), w.seed, x.n, x.i, x.stream)
 end
 
 # * init-time hooks: device upload + shape validation
@@ -253,14 +218,12 @@ function _check_stimulus(s)
 end
 
 # * FunctionalCurrent / FunctionalKick / FunctionalConductance (live f)
-# A user input function is called as `f(i, t)`, `f(t)`, or `f(i, t, b)`, the first of these it has a method for; the
-# last two are wrapped. That is settled host-side, when the user makes the stimulus, so the per-neuron call is a plain
-# static dispatch. The wrappers are structs (not closures) so `Adapt` moves them cleanly onto the device.
+# Settle the call form when the user makes the stimulus. The wrappers for f(t) and f(i, t, b)
+# keep the per-neuron call static and move to the device with Adapt.
 struct _Uniform{F}
     f::F
 end
 @inline (u::_Uniform)(i, t) = u.f(t)
-Adapt.@adapt_structure _Uniform
 struct _PerMember{F}
     f::F
 end
@@ -282,10 +245,10 @@ function _lift_it(f)
     applicable(g, 1, t) && return f
     f isa ComposedFunction || !applicable(g, t) || return _Uniform(f)     # the common case, before the slow `methods`
     takes(T...) = !isempty(methods(g, Tuple{T...}))                # at any time: a method may serve Float32 or dual numbers alone
-    pair = takes(Int, Real)
-    f isa ComposedFunction && pair && return f                     # it was always called as `f(i, t)`
+    takes(Int, Real) && return f                                  # a composition always preferred two arguments
     applicable(g, t) && return _Uniform(f)
-    return !pair && takes(Int, Real, Int) ? _PerMember(f) : f
+    takes(Int, Real, Int) && return _PerMember(f)
+    return takes(Real) ? _Uniform(f) : f                          # a narrower f(t) must not displace an existing call
 end
 @inline _call_it(f, x) = f(x.i, x.t)
 @inline _call_it(u::_PerMember, x) = u.f(x.i, x.t, x.b)
@@ -298,15 +261,17 @@ end
 # On the CPU a function keeps the arrays it holds, which the caller may change between steps; a device needs its own.
 _upload_f(arch, f) = on_architecture(arch, f)
 _upload_f(::CPU, f) = f
+_upload_f(arch::CPU, a::AbstractArray) = on_architecture(arch, a)
 
 """
     FunctionalCurrent(f)
 
 An external input current evaluated LIVE at every step from `f(t)` (space-uniform), `f(i, t)` (per neuron
 `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a batch; 1 in a single run), folded into
-`itot`. `f` is called in the first of the forms `f(i, t)`, `f(t)`, and `f(i, t, b)` that it has a method for, so a
-function with an optional third argument (`f(i, t, b = 1)`) or with any number of arguments (`f(args...)`) does not
-receive the member. Pure and stateless. `f` may use numbers and arrays; a network built for the GPU copies those that `f`
+`itot`. The time has the number type of the network. For example, `f(t::Float32)` works in a `Float32` network
+and `f(t::Float64)` alone raises a `MethodError` there. For untyped arguments Dewdrop picks the first available
+form in the order `f(i, t)`, `f(t)`, `f(i, t, b)`. An optional third argument or `f(args...)` gets no member.
+Keep `f` pure and stateless. It may use numbers and arrays. A network built for the GPU copies those that `f`
 captures to the device (write `f` in a `let` block or a function, since it does not capture global variables; a
 callable struct needs `Adapt.@adapt_structure`). For recorded / tabulated signals use [`TimedArray`](@ref); for common
 analytic shapes see [`ramp`](@ref) / [`step_input`](@ref) / [`sinusoid`](@ref) / [`pulses`](@ref).
@@ -317,12 +282,8 @@ struct FunctionalCurrent{F} <: AbstractStimulus
 end
 FunctionalCurrent(f) = _rewrap(FunctionalCurrent, _lift_it(f))
 _rewrap(::Type{S}, f) where {S} = S{typeof(f)}(f)
-# A move that changes the type of the function can change the methods it has; only then is the form settled again.
-_moved(::Type{S}, f, g) where {S} = typeof(f) === typeof(g) ? _rewrap(S, g) : S(g)
-Adapt.adapt_structure(to, c::FunctionalCurrent) = _moved(FunctionalCurrent, c.f, adapt(to, c.f))
 stim_point(::Type{<:FunctionalCurrent}) = Val(:current)
 @inline stim_current(c::FunctionalCurrent, x) = _call_it(c.f, x)
-stim_upload(c::FunctionalCurrent, arch) = _moved(FunctionalCurrent, c.f, _upload_f(arch, c.f))
 export FunctionalCurrent
 
 """
@@ -336,10 +297,8 @@ struct FunctionalKick{F} <: AbstractStimulus
     FunctionalKick{F}(f) where {F} = new{F}(f)
 end
 FunctionalKick(f) = _rewrap(FunctionalKick, _lift_it(f))
-Adapt.adapt_structure(to, c::FunctionalKick) = _moved(FunctionalKick, c.f, adapt(to, c.f))
 stim_point(::Type{<:FunctionalKick}) = Val(:kick)
 @inline stim_kick(c::FunctionalKick, x) = _call_it(c.f, x)
-stim_upload(c::FunctionalKick, arch) = _moved(FunctionalKick, c.f, _upload_f(arch, c.f))
 export FunctionalKick
 
 """
@@ -354,10 +313,8 @@ struct FunctionalConductance{F, T} <: AbstractStimulus
     Erev::T
 end
 FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(Erev))
-Adapt.@adapt_structure FunctionalConductance
 stim_point(::Type{<:FunctionalConductance}) = Val(:conductance)
 @inline stim_conductance(c::FunctionalConductance, x) = (g = _call_it(c.f, x); (g, g * c.Erev))
-stim_upload(c::FunctionalConductance, arch) = FunctionalConductance(_upload_f(arch, c.f), c.Erev)
 export FunctionalConductance
 
 # * TimedArray (tabulated, indexed by step)
@@ -380,8 +337,6 @@ function TimedArray(data; as::Symbol = :current)
     return TimedArray{as, typeof(data)}(data)
 end
 Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d))
-convertfloat(::Type{T}, ta::TimedArray{P}) where {T <: AbstractFloat, P} =
-    (d = convertfloat(T, ta.data); TimedArray{P, typeof(d)}(d))      # `P` is no field, so the generic method drops it
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline _timed_read(data::AbstractVector, i, n) = @inbounds data[n + 1]     # step n (0-based) → 1-based slot
 @inline _timed_read(data::AbstractMatrix, i, n) = @inbounds data[i, n + 1]
@@ -437,12 +392,10 @@ function InhomogeneousPoisson(rate; weight, seed = 0)
     r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)
     return InhomogeneousPoisson(r, float(weight), domain_seed(seed, DOMAIN_INHOMPOISSON))
 end
-Adapt.@adapt_structure InhomogeneousPoisson
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
+@inline _poisson_mean(rate, dt) = _narrow(typeof(dt), _primal(rate)) * dt
 @inline stim_kick(d::InhomogeneousPoisson, x) =
-    d.weight * draw_poisson(_narrow(typeof(x.dt), _rate_at(d.rate, x)) * x.dt, d.seed, x.n, x.i, x.stream)
-stim_upload(d::InhomogeneousPoisson, arch) =
-    InhomogeneousPoisson((d.rate isa AbstractArray ? on_architecture : _upload_f)(arch, d.rate), d.weight, d.seed)
+    d.weight * draw_poisson(_poisson_mean(_rate_at(d.rate, x), x.dt), d.seed, x.n, x.i, x.stream)
 function stim_validate(d::InhomogeneousPoisson, N, nsteps, dt)
     d.rate isa AbstractArray && _check_table("InhomogeneousPoisson rate", d.rate)
     d.rate isa AbstractVector && length(d.rate) != N &&
@@ -465,6 +418,16 @@ _columns(
 ) = view(parent(a), js, :)
 _step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
+
+# Every move of a live input, to a device or another number type. It can change the type of the function and so
+# the methods it has; only then is the call form settled again.
+const _LiveInput = Union{_Uniform, FunctionalCurrent, FunctionalKick, FunctionalConductance, InhomogeneousPoisson}
+_settled(old, new) = typeof(new) === typeof(old) || new isa Union{Number, AbstractArray} ? new : _lift_it(new)
+_move_input(move, s, operation) = _move_fields(s, map(x -> _settled(x, move(x)), _fields(s)), operation)
+_move_input(move, u::_Uniform, operation) = (f = move(u.f); typeof(f) === typeof(u.f) ? _Uniform(f) : _lift_it(f))
+Adapt.adapt_structure(to, s::_LiveInput) = _move_input(x -> adapt(to, x), s, "Adapt.adapt_structure")
+convertfloat(::Type{T}, s::_LiveInput) where {T <: AbstractFloat} = _move_input(x -> convertfloat(T, x), s, "Dewdrop.convertfloat")
+stim_upload(s::_LiveInput, arch) = _move_input(x -> _upload_f(arch, x), s, "Adapt.adapt_structure")
 
 # * analytic input shapes (live, → FunctionalCurrent)
 """
