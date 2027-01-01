@@ -646,10 +646,14 @@ end
 
 """
     step!(integ::DewdropIntegrator) -> integ
+    step!(integ, duration) -> integ
 
 Advance the integrator by one fixed time step: run the schedule's phases, then update the time and
-step count. Returns `integ`. A step past the end of the run throws if a per-step input or a monitor does not
+step count. With a `duration`, take the whole number of steps nearest to it: `step!(integ, 5)` advances 5 ms, and
+`step!(integ, steps(5))` 5 steps. A step past the end of the run throws if a per-step input or a monitor does not
 cover it.
+
+`for _ in integ` takes the steps that remain in the run. [`solve!`](@ref) then returns the solution.
 """
 function CommonSolve.step!(integ::DewdropIntegrator)
     integ.n < integ.nsteps || _check_extra_step(integ)
