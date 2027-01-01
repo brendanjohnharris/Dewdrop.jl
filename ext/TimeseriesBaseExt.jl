@@ -9,6 +9,7 @@ module TimeseriesBaseExt
 # `import` (not `using`) Dewdrop so the local `Population` dimension below does not collide with
 # Dewdrop's exported SoA-state `Population` struct; the ext refers to Dewdrop names qualified.
 import Dewdrop
+import Dewdrop: AnySolution, Record, RecordMatrix, Aggregate, Spikes
 import TimeseriesBase: Timeseries, spiketrain, ToolsArray, ToolsDim, 𝑡, Var, RegularTimeseries
 import DimensionalData
 
@@ -35,42 +36,28 @@ function Dewdrop.TimedArray(ts::RegularTimeseries; as::Symbol = :current)
     return Dewdrop.TimedArray(data; as = as)
 end
 
-_times(res, sol) = Dewdrop._coltimes(res, sol.dt, sol.tspan[1])
-_neurons(res) = res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1)) : collect(res.idx)
-
-# rows of a per-unit monitor restricted to subpopulation `of` (and the global neuron indices they
-# carry). `of = :all` keeps everything; a named subpop needs a full recording (idx = :all) so its
-# range maps to rows directly.
-function _sub_rows(sol, res, of)
-    of === :all && return (Colon(), _neurons(res))
-    r = Dewdrop._subrange(sol.subpops, of)
-    res.idx isa Colon || throw(ArgumentError("subpop labelling (`of = :$of`) needs a full recording (idx = :all)"))
-    return (r, collect(r))
-end
-
 """
-    Timeseries(sol::DewdropSolution, name=:V; of=:all)
+    Timeseries(record; lazy=false, kw...)
+    Timeseries(sol, name=:V; of=:all, lazy=false)
 
-The named recorded monitor as a labeled `Timeseries`: a per-unit `Trace`/`Probe` → `Time × Neuron`
-(the `Neuron` axis carries the actual recorded indices); an `Aggregate` → a univariate `Time`
-series. `of` (a subpopulation symbol, e.g. `:E`) restricts the `Neuron` axis to that subpopulation.
+A [`Record`](@ref Dewdrop.Record) as a labeled `Timeseries`: that of a per-unit `Trace`/`Probe` → `Time × Neuron`
+(the `Neuron` axis carries the actual recorded indices); of an `Aggregate` → a univariate `Time`
+series. A solution, or a subpopulation such as `sol[:E]`, gives its record `name`. `of` (a subpopulation symbol, e.g.
+`:E`) restricts the `Neuron` axis to that subpopulation. `lazy = true` copies no values. Other keywords go to the array.
 Use [`spiketrain`](@ref) for a `Spikes` monitor.
 """
-function Timeseries(sol::Dewdrop.DewdropSolution, name::Symbol = :V; of = :all, lazy::Bool = false)
-    res = sol.record[name]
-    if res.kind === :aggregate
-        of === :all || throw(ArgumentError("aggregate monitors have no neuron axis to restrict with `of`"))
-        return ToolsArray(vec(res.data), 𝑡(_times(res, sol)); name = name)
-    end
-    rows, neurons = _sub_rows(sol, res, of)
-    data = rows === Colon() ? res.data : (lazy ? view(res.data, rows, :) : res.data[rows, :])
-    # per-unit: stored (unit, time); transpose to time-first so it is a proper Timeseries. `lazy = true`
-    # keeps the transpose a `PermutedDimsArray` view (no copy of the whole trace): e.g. for `bpformat`
-    # over a large population × long run, where an eager `permutedims` would double the (already large)
-    # recorded data. The default stays an eager copy (a contiguous, standalone array).
-    mat = lazy ? PermutedDimsArray(data, (2, 1)) : permutedims(data)
-    return ToolsArray(mat, (𝑡(_times(res, sol)), Neuron(neurons)); name = name)
+function Timeseries(r::RecordMatrix; lazy::Bool = false, kw...)
+    times = Dewdrop._times(r)
+    # Stored as (unit, time); a proper Timeseries has time first. The lazy form serves `bpformat` over a large
+    # population and a long run, where a copy would double the recorded data.
+    data = lazy ? PermutedDimsArray(r.data, (2, 1)) : permutedims(r.data)
+    return ToolsArray(data, (𝑡(times), Neuron(collect(Dewdrop._ids(r)))); kw...)
 end
+Timeseries(r::Record; kw...) = Dewdrop._refuse(r, "the recording of one run")
+Timeseries(r::RecordMatrix{<:Aggregate}; lazy::Bool = false, kw...) =
+    ToolsArray(vec(Dewdrop._one_run(r).data), 𝑡(Dewdrop._times(r)); kw...)
+Timeseries(sol::AnySolution, name::Symbol = :V; of = :all, lazy::Bool = false) =
+    Timeseries(Dewdrop._recorded(Dewdrop._restrict(sol, of), name); lazy, name)
 
 """
     Timeseries(sol::DewdropSolution, populations; vars=[:V])
@@ -84,20 +71,19 @@ function Timeseries(sol::Dewdrop.DewdropSolution, populations::AbstractVector; v
     return ToolsArray(X, (Population(collect(Symbol.(populations))), Var(collect(Symbol.(vars)))))
 end
 
-# Extend TimeseriesBase's `spiketrain` (which builds a SpikeTrain from spike times) with a
-# DewdropSolution method: a `Spikes` monitor as a labeled, binary `Neuron × Time` timeseries.
+# Extend TimeseriesBase's `spiketrain`, which builds a SpikeTrain from spike times.
 """
-    spiketrain(sol::DewdropSolution, name=nothing; of=:all)
+    spiketrain(record)
+    spiketrain(sol, name=nothing; of=:all)
 
-A recorded `Spikes` monitor as a labeled binary `Neuron × Time` timeseries (`name` picks one;
-default: the first spike monitor). `of` restricts the `Neuron` axis to a named subpopulation.
+The [`Record`](@ref Dewdrop.Record) of a `Spikes` monitor as a labeled `Neuron × Time` timeseries, binary unless it was recorded with
+a `bin`. It shares the recorded array. In a solution,
+or a subpopulation such as `sol[:E]`, `name` picks one (default: the first spike monitor). `of` restricts the `Neuron`
+axis to a named subpopulation.
 """
-function spiketrain(sol::Dewdrop.DewdropSolution, name = nothing; of = :all)
-    res = Dewdrop._find_spikes(sol.record, name)
-    res === nothing && throw(ArgumentError("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`"))
-    rows, neurons = _sub_rows(sol, res, of)
-    data = rows === Colon() ? res.data : res.data[rows, :]
-    return ToolsArray(data, (Neuron(neurons), 𝑡(_times(res, sol))); name = :spikes)
-end
+spiketrain(r::RecordMatrix{Spikes}) =
+    ToolsArray(r.data, (Neuron(collect(r.neurons)), 𝑡(Dewdrop._times(r))); name = :spikes)
+spiketrain(r::Record) = Dewdrop._refuse(r, "the `Spikes()` of one run")
+spiketrain(sol::AnySolution, name = nothing; of = :all) = spiketrain(Dewdrop._recorded(Dewdrop._restrict(sol, of), name))
 
 end # module TimeseriesBaseExt

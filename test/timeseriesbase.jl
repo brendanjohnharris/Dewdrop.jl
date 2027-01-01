@@ -83,6 +83,24 @@
             @test size(X[2, 1]) == (nsteps, 4)                   # the (I, V) cell
         end
 
+        @testset "a record and a subpopulation are labelled as the solution is" begin
+            ei = DewdropNetwork(m, 8; input = 30.0, tspan = (0.0, 50.0), subpops = (E = 1:4, I = 5:8))
+            record = (spikes = Spikes(), V = Trace(:V; every = 5), some = Trace(:V; of = [7, 2]), mean = Aggregate(Trace(:V), :mean), rate = SpikeRate())
+            sol = solve(ei, FixedStep(0.1); record)
+            same(a, b) = a == b && all(val(x) == val(y) for (x, y) in zip(dims(a), dims(b)))
+            r = sol.record
+            @test same(Timeseries(r.V), Timeseries(sol, :V)) && same(Timeseries(r.mean), Timeseries(sol, :mean))
+            @test TimeseriesBase.name(Timeseries(r.V; name = :potential)) == :potential
+            @test same(Timeseries(sol[:I]), Timeseries(sol, :V; of = :I)) && same(Timeseries(sol[:I]; lazy = true), Timeseries(sol, :V; of = :I))
+            @test collect(val(dims(Timeseries(sol[:E], :some), :Neuron))) == [2]
+            @test same(spiketrain(r.spikes), spiketrain(sol)) && same(spiketrain(sol[:I]), spiketrain(sol; of = :I))
+            @test val(dims(Timeseries(r.V), 𝑡)) == r.V.times
+            batched = solve(ei, FixedStep(0.1); batch = 2, record).record
+            for refused in (() -> Timeseries(r.rate), () -> spiketrain(r.V), () -> Timeseries(batched.V), () -> Timeseries(batched.mean), () -> Timeseries(sol[:E], :mean))
+                @test_throws ArgumentError refused()
+            end
+        end
+
         @testset "input side: TimedArray from a RegularTimeseries" begin
             N = 6; dt = 0.1; nsteps2 = 300
             # a 1-D regular series → shared per-step current; must equal the same signal built from a plain vector
