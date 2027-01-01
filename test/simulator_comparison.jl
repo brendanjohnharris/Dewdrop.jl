@@ -1,14 +1,7 @@
 @testitem "Targets in the simulator comparison draw independent sources" tags = [:fast] begin
     include(joinpath(@__DIR__, "simulator_comparisons", "connectome.jl"))
 
-    function mean_shared(sources, lag)
-        n = size(sources, 1)
-        shared = 0
-        for j in 1:(n - lag), i in 1:n
-            shared += sources[i, j] & sources[i, j + lag]
-        end
-        return shared / (n - lag)
-    end
+    mean_shared(sources, lag) = sum(@views sources[:, 1:(end - lag)] .& sources[:, (1 + lag):end]) / (size(sources, 2) - lag)
 
     N = 1000
     K = SPEC["network"]["K"]
