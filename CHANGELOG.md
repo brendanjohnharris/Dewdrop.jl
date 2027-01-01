@@ -6,6 +6,11 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- A record, such as `sol.record.V`, is an array that knows its `times` and `neurons`, so `mean(sol.record.V; dims = 2)`
+  works. `.data` is still the plain array. The analysis functions, the plots, `Timeseries`, and `spiketrain` take a
+  record, and `efficiency` takes the time step from it (#80).
+- `sol[:E]` holds the records of its neurons, and those functions take it, so `mua(sol[:E])` is `mua(sol; of = :E)`. If
+  a monitor recorded some of the neurons, both use those of them that are in `:E`; most functions refused `of` there (#80).
 - `step!(integ, duration)` advances an integrator by a duration in ms, or by `steps(n)`, and `for _ in integ` takes the
   steps that remain in the run.
 - The first run of a session compiles less: a network with a projection and two monitors takes 0.7 s instead of 4.8 s.
@@ -61,6 +66,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 - The connection builders reject a nonnumeric constant `weight`. A vector was stored whole on each connection.
   Use `weight = i -> weights[i]` for one weight per source (#30).
+- `radial_autocorrelation(sol)` takes the positions of the recorded neurons, in their order. With `Spikes(of = [3, 1, 2])`
+  it paired the spikes with the positions of other neurons, or refused (#80).
+- `efficiency` refuses indices outside of the raster, which it read without a check (#80).
 - A stimulus whose `stim_point` is not one of the four points is refused. A misspelled one, such as `Val(:curent)`, left
   the stimulus out of the run without an error.
 - `?build` and `?Dewdrop.draw_uniform` show the docstrings of their main forms, which Julia dropped.
@@ -192,7 +200,7 @@ All notable changes to Dewdrop.jl are documented here.
   a frozen builder the error names the generator form, `batch(f, base; n)`.
 - `Trace(:Isyn; projection = i)`, and likewise `:g`, `:g_rise`, and `:g_decay`, reads the synapse of a projection
   added by `drive!`, in a scalar run and with `batch = B`. It threw a `FieldError`.
-- `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.idx` is now a host vector.
+- `raster` works on the GPU for a recording of some of the neurons; `sol.record.<name>.neurons` is a host vector.
 - `Adapt.adapt` of an integrator with a `PoissonSource` or `SpikeSourceArray` keeps the drive connected to its
   synapse.
 - `convertfloat` keeps the application point of a `TimedArray` (a `:kick` became a `:current`). It converts a
@@ -224,6 +232,10 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- **Breaking:** `RecordResult` is now `Record`. Its `idx` is `neurons`, which holds numbers in place of a `Colon`, and its
+  `monitor`, such as `Trace(:V)`, replaces `kind`, `every`, `bin`, `var`, and `spike_reducer` (#80).
+- `raster(sol; of = :E)` reads the first `Spikes()` that recorded a neuron of `:E`, and throws an error if there is none.
+  It read the first of all, and returned no spikes if that one held other neurons (#80).
 - **Breaking:** with TimeseriesBase, `Dewdrop.Neuron` and `Dewdrop.Synapse` are gone. Select these dimensions by name, as
   in `dims(V, :Neuron)` or `V[Neuron = At(3)]`.
 - About 50 checks of arguments throw an `ArgumentError`, as the others do, instead of an `ErrorException`.
