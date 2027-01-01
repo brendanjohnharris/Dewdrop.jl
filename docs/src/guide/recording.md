@@ -142,6 +142,4 @@ subpopulation names:
 Timeseries(sol, [:E, :I]; vars = [:V])   # Population × Var of Time × Neuron cells
 ```
 
-The `Population` dimension is referenced by its name symbol (e.g. `dims(X, :Population)`); its name
-clashes with Dewdrop's core SoA `Population` struct, so the extension does not inject it into the
-Dewdrop namespace.
+Select the dimensions `Neuron` and `Population` by name, as in `dims(X, :Population)` or `V[Neuron = At(3)]`.

@@ -1,6 +1,5 @@
 # The TimeseriesBase labeling extension: recorded monitors wrapped as ToolsArrays with
-# meaningful `Time`/`Neuron` dimensions. Loading TimeseriesBase activates the ext and injects the
-# custom `Neuron`/`Synapse` dims into Dewdrop's namespace.
+# meaningful `Time`/`Neuron` dimensions, which are selected by name. Loading TimeseriesBase activates the ext.
 @testitem "TimeseriesBase labeled outputs" begin
     using Statistics
 
@@ -18,20 +17,20 @@
             @test size(vts) == (nsteps, 8)
             @test parent(vts) == permutedims(sol.record.V.data)      # data, time-first
             @test step(dims(vts, 𝑡)) ≈ 0.1                           # Time axis matches dt
-            @test collect(val(dims(vts, Dewdrop.Neuron))) == collect(1:8)
+            @test collect(val(dims(vts, :Neuron))) == collect(1:8)
         end
 
         @testset "subset monitor → Neuron axis carries the actual indices" begin
             vts = Timeseries(solve(prob, FixedStep(0.1); record = (V = Trace(:V; of = [2, 5, 7]),)))
             @test size(vts) == (nsteps, 3)
-            @test collect(val(dims(vts, Dewdrop.Neuron))) == [2, 5, 7]
+            @test collect(val(dims(vts, :Neuron))) == [2, 5, 7]
         end
 
         @testset "probe → Time × unit" begin
             pr = solve(prob, FixedStep(0.1); record = (p = Probe(integ -> integ.state.state.V[2:4]; n = 3),))
             pts = Timeseries(pr, :p)
             @test parent(pts) == permutedims(sol.record.V.data[2:4, :])
-            @test collect(val(dims(pts, Dewdrop.Neuron))) == [1, 2, 3]
+            @test collect(val(dims(pts, :Neuron))) == [1, 2, 3]
         end
 
         @testset "aggregate → univariate Time series" begin
@@ -47,13 +46,11 @@
             @test st isa TimeseriesBase.AbstractToolsArray
             @test size(st) == (8, nsteps)
             @test sum(st) == sum(sol.record.spikes.data)             # same spikes, now labeled
-            @test collect(val(dims(st, Dewdrop.Neuron))) == collect(1:8)
+            @test collect(val(dims(st, :Neuron))) == collect(1:8)
             @test step(dims(st, 𝑡)) ≈ 0.1
         end
 
-        @testset "custom dims exposed + errors when unrecorded" begin
-            @test Dewdrop.Neuron isa UnionAll || Dewdrop.Neuron isa DataType
-            @test Dewdrop.Synapse isa UnionAll || Dewdrop.Synapse isa DataType
+        @testset "errors when unrecorded" begin
             sol0 = solve(prob, FixedStep(0.1))
             @test_throws Exception Timeseries(sol0)
             @test_throws Exception spiketrain(sol0)
@@ -66,13 +63,13 @@
             # a trace restricted to a subpop: Time × Neuron over that subpop's indices
             vE = Timeseries(sol, :V; of = :E)
             @test size(vE) == (nsteps, 4)
-            @test collect(val(dims(vE, Dewdrop.Neuron))) == [1, 2, 3, 4]
+            @test collect(val(dims(vE, :Neuron))) == [1, 2, 3, 4]
             @test parent(vE) == permutedims(sol.record.V.data[1:4, :])
 
             # a raster restricted to a subpop
             sI = spiketrain(sol; of = :I)
             @test size(sI) == (4, nsteps)
-            @test collect(val(dims(sI, Dewdrop.Neuron))) == [5, 6, 7, 8]
+            @test collect(val(dims(sI, :Neuron))) == [5, 6, 7, 8]
             @test sum(sI) == sum(sol.record.spikes.data[5:8, :])
 
             # the bpsolve-style Population × Var nested array of per-population timeseries
@@ -99,7 +96,7 @@
             @test solve(p_ts, FixedStep(dt)).spike_count == solve(p_vec, FixedStep(dt)).spike_count
             # a 2-D Time × Neuron series → per-neuron N × nsteps signal (transposed at construction)
             mat = [22.0 + 0.1 * i + 4.0 * sin(0.05 * k) for k in 0:(nsteps2 - 1), i in 1:N]
-            ts2 = ToolsArray(mat, (𝑡(0.0:dt:(dt * (nsteps2 - 1))), Dewdrop.Neuron(1:N)))
+            ts2 = ToolsArray(mat, (𝑡(0.0:dt:(dt * (nsteps2 - 1))), Var(1:N)))
             ta2 = TimedArray(ts2)
             @test size(ta2.data) == (N, nsteps2)                 # (Time, Neuron) → (Neuron, Time)
             @test ta2.data == permutedims(mat)
