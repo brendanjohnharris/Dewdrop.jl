@@ -42,6 +42,8 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- In the simulator comparison, each neuron now draws its sources independently. Earlier published
+  times used the old wiring, in which neighbors shared about 99 of 100 sources (#16)
 - `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).

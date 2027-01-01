@@ -2,41 +2,24 @@
 #=
 exec julia +1.12 --project="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/test" "${BASH_SOURCE[0]}" "$@"
 =#
-# Aggregate + compare every simulator's output. MODULAR: it discovers each subdirectory that contains
-# an `out/performance.csv` (dewdrop/, brian/, brainpy/, … and any future nest/, neuron/), so adding a
-# simulator is just dropping in its directory + data: no change here. It (1) VERIFIES every
-# simulator ran the same problem (identical connectome `nedges`; statistically-matching rate / CV-ISI),
-# and (2) PLOTS the SCALING of wall time and memory vs network size N across CPU and GPU backends.
-#
-#   ./compare_simulators.jl            # read all <sim>/out, verify + plot to out/comparison.pdf
-#
-# Each simulator is run separately first (e.g. `dewdrop/run.jl`, `brian/run.py`, `brainpy/run.py`).
+# Read each simulator's CSVs, check its correctness run, then plot the size sweep.
 
 using DelimitedFiles
 using Printf
 using CairoMakie
 using Fathom
+include("connectome.jl")
 
 const HERE = @__DIR__
 set_theme!(fathom())
 
-# discover simulator directories (those with out/performance.csv)
-function simulator_dirs()
-    dirs = String[]
-    for d in readdir(HERE; join = true)
-        isdir(d) && isfile(joinpath(d, "out", "performance.csv")) && push!(dirs, d)
-    end
-    return sort(dirs)
-end
-
-# load performance (simulator, backend, device, N, wall_s, mem_mb) + values (N, rate, cv, nedges)
 struct Series
     sim::String; backend::String; device::String; Ns::Vector{Int}; wall::Vector{Float64}; mem::Vector{Float64}
 end
 
-function load_performance()
+function load_performance(dirs)
     series = Dict{Tuple{String, String, String}, Series}()
-    for d in simulator_dirs()
+    for d in dirs
         raw = readdlm(joinpath(d, "out", "performance.csv"), ','; skipstart = 1)
         for i in 1:size(raw, 1)
             sim, bk, dev = string(raw[i, 1]), string(raw[i, 2]), string(raw[i, 3])
@@ -53,45 +36,39 @@ function load_performance()
     return collect(values(series))
 end
 
-function load_values()
-    vals = Dict{String, Any}()
-    for d in simulator_dirs()
-        f = joinpath(d, "out", "values.csv")
-        isfile(f) || continue
-        raw = readdlm(f, ','; skipstart = 1)
-        vals[basename(d)] = (N = Int(raw[1, 1]), rate = Float64(raw[1, 2]), cv = Float64(raw[1, 3]), nedges = Int(raw[1, 4]))
-    end
-    return vals
+function load_values(dir)
+    path = joinpath(dir, "out", "values.csv")
+    isfile(path) || error("Missing $path. Run $(basename(dir)) again.")
+    rows = readlines(path)
+    length(rows) == 2 || error("Expected one correctness run in $path. Run $(basename(dir)) again.")
+    header, row = rows
+    header == "N,rate_hz,cv_isi,nedges,checksum" || error("Expected a checksum in $path. Run $(basename(dir)) again.")
+    N, rate, cv, nedges, checksum = split(row, ',')
+    return (; N = parse(Int, N), rate = parse(Float64, rate), cv = parse(Float64, cv), nedges = parse(Int, nedges), checksum)
 end
 
-# (1) verify: same connectome (nedges) + statistically-matching rate / CV-ISI
-function verify(vals)
-    println("="^66)
-    println("Same-simulation check (N = $(isempty(vals) ? "?" : first(values(vals)).N))")
-    println("="^66)
-    @printf("%-12s %8s %10s %8s\n", "simulator", "nedges", "rate(Hz)", "CV-ISI")
-    for (name, v) in sort(collect(vals); by = first)
-        @printf("%-12s %8d %10.1f %8.2f\n", name, v.nedges, v.rate, v.cv)
+function verify(dirs)
+    N = SPEC["problem"]["N_correctness"]
+    pre, post, weight = signed_edges(N, Float64)
+    checksum = edge_checksum(pre, post, weight)
+    println("Correctness run at N = $N. Expected signed edge checksum $checksum")
+    @printf("%-12s %8s %16s %10s %8s\n", "simulator", "nedges", "checksum", "rate(Hz)", "CV-ISI")
+    vals = load_values.(dirs)
+    for (dir, v) in zip(dirs, vals)
+        @printf("%-12s %8d %16s %10.3f %8.5f\n", basename(dir), v.nedges, v.checksum, v.rate, v.cv)
     end
-    isempty(vals) && return
-    ne = [v.nedges for v in values(vals)]
-    rates = [v.rate for v in values(vals)]
-    cvs = [v.cv for v in values(vals)]
-    same_conn = all(==(ne[1]), ne)
-    rate_ok = (maximum(rates) - minimum(rates)) / max(maximum(rates), eps()) < 0.1   # within 10%
-    cv_ok = (maximum(cvs) - minimum(cvs)) < 0.1
-    println("-"^66)
-    println("  identical connectome (nedges): ", same_conn ? "✓" : "✗ DIFFER")
-    println("  rates agree (<10% spread):     ", rate_ok ? "✓" : "✗ ($(round(minimum(rates); digits = 1)) to $(round(maximum(rates); digits = 1)) Hz)")
-    println("  CV-ISI agree (<0.10 spread):   ", cv_ok ? "✓" : "✗")
-    println(
-        "  → ", (same_conn && rate_ok && cv_ok) ? "all simulators ran the SAME problem." :
-            "MISMATCH: inspect the configs."
-    )
-    return println("="^66)
+    for (dir, v) in zip(dirs, vals)
+        v.N == N || error("$(basename(dir)) ran at N = $(v.N), expected $N")
+        v.nedges == length(pre) && v.checksum == checksum || error("Signed edges differ for $(basename(dir))")
+    end
+    low, high = extrema(v.rate for v in vals)
+    (high - low) / max(high, eps()) < 0.1 || error("Rates differ by at least 10% ($low to $high Hz)")
+    low, high = extrema(v.cv for v in vals)
+    high - low < 0.1 || error("CV-ISI differs by at least 0.10 ($low to $high)")
+    return println("Signed edge checksums, rates and CV-ISI agree.")
 end
 
-# (2) plot scaling: wall time + memory vs N, log-log, CPU & GPU
+# Plot scaling: wall time + memory vs N, log-log, CPU & GPU
 const SIMCOLOR = Dict(
     "dewdrop" => Fathom.baikal, "brian" => Fathom.bermejo,
     "brainpy" => Fathom.qinghai, "nest" => Fathom.seohae, "genn" => Fathom.ianthina,
@@ -145,8 +122,8 @@ function plot_scaling(series)
     end
     ch, cl = draw!(axct, axcm, cpu)
     gh, gl = draw!(axgt, axgm, gpu)
-    Legend(fig[1, 1:2], ch, cl, "CPU methods"; orientation = :horizontal, nbanks = 2, framevisible = false)
-    Legend(fig[3, 1:2], gh, gl, "GPU methods"; orientation = :horizontal, nbanks = 1, framevisible = false)
+    isempty(ch) || Legend(fig[1, 1:2], ch, cl, "CPU methods"; orientation = :horizontal, nbanks = 2, framevisible = false)
+    isempty(gh) || Legend(fig[3, 1:2], gh, gl, "GPU methods"; orientation = :horizontal, nbanks = 1, framevisible = false)
     addlabels!(fig)
     out = joinpath(HERE, "out", "comparison.pdf")
     mkpath(dirname(out))
@@ -156,11 +133,13 @@ function plot_scaling(series)
     return fig
 end
 
-function main()
-    series = load_performance()
-    isempty(series) && error("no <sim>/out/performance.csv found in $HERE; run each simulator first")
-    verify(load_values())
-    return plot_scaling(series)
+let
+    dirs = filter(readdir(HERE; join = true)) do dir
+        path = joinpath(dir, "out", "performance.csv")
+        isfile(path) && countlines(path) > 1   # a device may be unavailable for the whole sweep
+    end
+    series = load_performance(dirs)
+    isempty(series) && error("No performance data found in $HERE. Run each simulator first.")
+    verify(dirs)
+    plot_scaling(series)
 end
-
-main()
