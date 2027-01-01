@@ -58,6 +58,8 @@ end
     @test sol2.positions == prob2.positions
     @test sol2[:I].positions == prob2.positions[9:12]   # per-subpop coordinates (for spatial measures)
     @test length(sol2[:E].positions) == 8
+    pair = DewdropNetwork(m, 2; input = 30.0, tspan = (0.0, 5.0), positions = ((0.0, 0.0), (1.0, 0.0)), subpops = (E = 1:1, I = 2:2))
+    @test solve(pair, FixedStep(0.1))[:I].positions == ((1.0, 0.0),)
 end
 
 @testitem "recording restricted to a subpop (of = :E)" begin

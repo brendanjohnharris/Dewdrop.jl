@@ -445,45 +445,47 @@ export MADev, Welch, SpikeRate, Fano
 
 const StreamingReducer = Union{MADev, Welch, SpikeRate, Fano}
 
-mutable struct TemporalMonitor{R, S, I}
+mutable struct TemporalMonitor{P, R, S, I}
+    const spec::P
     const reducer::R
     const src::S
     const idx::I
-    const start::Int
-    const every::Int
-    const kind::Symbol
     k::Int               # number of recorded samples
 end
 Adapt.@adapt_structure TemporalMonitor
 
 Base.@constprop :aggressive function _materialize(spec::StreamingReducer, ::Type{T}, dims, ctx) where {T}
     idx, n = _selection(spec.of, dims, ctx)
-    reducer, src, kind = _streaming_reducer(spec, T, n, ctx)
-    return TemporalMonitor(reducer, src, idx, spec.transient, spec.every, kind, 0)
+    reducer, src = _streaming_reducer(spec, T, n, ctx)
+    return TemporalMonitor(spec, reducer, src, idx, 0)
 end
 
 function _streaming_reducer(spec::MADev, T, n, ctx)
-    return StreamingMADev(ctx.arch, T, n, ctx.members, spec.lags), _srcof(spec.var), :madev
+    return StreamingMADev(ctx.arch, T, n, ctx.members, spec.lags), _srcof(spec.var)
 end
 function _streaming_reducer(spec::Welch, T, n, ctx)
     fs = 1 / (T(ctx.dt) * spec.every)
-    return StreamingWelch(ctx.arch, T, n, ctx.members, fs, spec.f_min), _srcof(spec.var), :welch
+    return StreamingWelch(ctx.arch, T, n, ctx.members, fs, spec.f_min), _srcof(spec.var)
 end
 function _streaming_reducer(spec::SpikeRate, T, n, ctx)
-    return StreamingRate(ctx.arch, T, n, ctx.members, float(ctx.dt)), SpikeSrc(), :rate
+    return StreamingRate(ctx.arch, T, n, ctx.members, float(ctx.dt)), SpikeSrc()
 end
 function _streaming_reducer(spec::Fano, T, n, ctx)
-    return StreamingFano(ctx.arch, T, n, ctx.members, spec.taus, float(ctx.dt), ctx.nsteps), SpikeSrc(), :fano
+    return StreamingFano(ctx.arch, T, n, ctx.members, spec.taus, float(ctx.dt), ctx.nsteps), SpikeSrc()
 end
 
 @inline function record!(m::TemporalMonitor, integ)
     # Step zero is the first sample unless a transient is skipped.
-    integ.n >= m.start && (integ.n - m.start) % m.every == 0 || return nothing
+    (; transient, every) = m.spec
+    integ.n >= transient && (integ.n - transient) % every == 0 || return nothing
     m.k += 1
     update!(m.reducer, _selected(m, integ), m.k)
     return nothing
 end
 _finalize!(::TemporalMonitor) = nothing   # no window to flush
-_step_limit(::TemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # window edges are tabulated for the run
-_result(m::TemporalMonitor) =
-    RecordResult(result(m.reducer, m.k), adapt(Array, m.idx), m.every, m.kind)
+_step_limit(::TemporalMonitor{Fano}, nsteps) = nsteps   # window edges are tabulated for the run
+function Record(m::TemporalMonitor, integ)
+    data = result(m.reducer, m.k)
+    neurons = _numbers(m.idx, size(data, 1))
+    return Record(data, m.spec, neurons, nothing, integ.t0, _source_unit(m.src, integ, neurons))
+end

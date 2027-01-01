@@ -689,7 +689,7 @@ end
     DewdropSolution
 
 The result of a run: final SoA `state`, per-unit `spike_count`, number of steps, `dt`, the `tspan` that these
-steps cover, and `record`: a NamedTuple of the requested monitors' results (see [`firing_rate`](@ref),
+steps cover, and `record`: a NamedTuple with the [`Record`](@ref) of each requested monitor (see [`firing_rate`](@ref),
 [`raster`](@ref), and the `record` kwarg to `solve`).
 """
 struct DewdropSolution{ST, C, T, R, SP, PO}
@@ -698,7 +698,7 @@ struct DewdropSolution{ST, C, T, R, SP, PO}
     nsteps::Int
     dt::T
     tspan::Tuple{T, T}
-    record::R         # NamedTuple{names}(::RecordResult...) keyed by monitor name
+    record::R         # NamedTuple{names}(::Record...) keyed by monitor name
     subpops::SP       # named-subpopulation registry (name → range into 1:N); see `sol[:E]`
     positions::PO     # per-neuron positions (host metadata for spatial measures), or `nothing`
     units::Dict{Symbol, Union{Nothing, Symbol}}     # the unit of each column of `state`, such as `:V => :mV`
@@ -706,7 +706,7 @@ end
 function DewdropSolution(integ::DewdropIntegrator)
     return DewdropSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), map(m -> _result(m, integ), integ.monitors), integ.subpops, integ.positions, _state_units(integ),
+        _covered_tspan(integ), map(m -> Record(m, integ), integ.monitors), integ.subpops, integ.positions, _state_units(integ),
     )
 end
 export DewdropSolution
@@ -729,11 +729,6 @@ _source_unit(::AccumSrc{V}, integ, neurons) where {V} = V === :gtot ? :nS : :pA
 function _source_unit(::SynSrc{P}, integ, neurons) where {P}
     kind = _takes(_transmission(integ.syns[P]).model)
     return kind === any_weight ? nothing : Symbol(_unit_name(kind))
-end
-function _result(m, integ)
-    r = _result(m)
-    neurons = m.idx isa Colon ? m.idx : adapt(Array, m.idx)
-    return RecordResult(r.data, r.idx, r.every, r.kind, r.bin, r.var, r.spike_reducer, _source_unit(m.src, integ, neurons))
 end
 _state_units(integ) =
     Dict{Symbol, Union{Nothing, Symbol}}(k => _state_unit(integ.model, k) for k in propertynames(integ.state.state))
@@ -771,23 +766,30 @@ end
 """
     SubSolution
 
-A view of a [`DewdropSolution`](@ref) restricted to one named subpopulation (see `sol[:E]`). Carries
-the subpopulation's `state` (SoA view) and `spike_count` (view) over its range; works with
-[`firing_rate`](@ref) and [`duration`](@ref).
+A view of a [`DewdropSolution`](@ref) restricted to one named subpopulation (see `sol[:E]`): its `state`,
+`spike_count`, and `positions`, and the part of each [`Record`](@ref) that holds neurons of the subpopulation. A record
+with no such neuron is left out, as are an [`Aggregate`](@ref) and a [`Probe`](@ref), which have none to select.
+The functions that read a solution take it too.
 """
-struct SubSolution{ST, C, S, R, PO}
+struct SubSolution{ST, C, S, R, PO, RE}
     state::ST          # sub-StructArray view over the subpop range
     spike_count::C     # view over the subpop range
     parent::S          # the parent DewdropSolution
     name::Symbol
     range::R
     positions::PO      # per-neuron positions over the range (host metadata), or `nothing`
+    record::RE         # the parts of the parent's records that hold neurons of the range
 end
 export SubSolution
 
 # positions restricted to a subpop range (or `nothing` if the network carried none)
 @inline _subpositions(::Nothing, r) = nothing
+@inline _subpositions(positions::Tuple, r) = positions[r]
 @inline _subpositions(positions, r) = @view positions[r]
+function _parts(record, r)
+    parts = map(rec -> _part(rec, r), record)
+    return NamedTuple{filter(name -> parts[name] !== nothing, keys(parts))}(parts)
+end
 
 function Base.getindex(sol::DewdropSolution, name::Symbol)
     r = _subrange(sol.subpops, name)
@@ -795,9 +797,31 @@ function Base.getindex(sol::DewdropSolution, name::Symbol)
     # sub-solution presents the same `state.state.<col>` shape as the parent.
     return SubSolution(
         Population(view(sol.state.state, r)), view(sol.spike_count, r), sol, name, r,
-        _subpositions(sol.positions, r)
+        _subpositions(sol.positions, r), _parts(sol.record, r)
     )
 end
+
+const AnySolution = Union{DewdropSolution, SubSolution}        # all of a run, or a subpopulation of it
+_restrict(sol, of) = of === nothing || of === :all ? sol : sol[of]
+_offset(::DewdropSolution) = 0                                  # a subpopulation counts from its first neuron
+_offset(ss::SubSolution) = first(ss.range) - 1
+
+# The record `name`, or else the first spikes.
+_recorded(sol::AnySolution, name::Symbol) = haskey(sol.record, name) ? sol.record[name] : _not_recorded(sol, "`$name`")
+function _recorded(sol::AnySolution, ::Nothing)
+    for r in values(sol.record)
+        r isa Record{Spikes} && return r
+    end
+    return _not_recorded(sol, "spikes")
+end
+_not_recorded(sol, what) = throw(
+    ArgumentError(
+        "no $what recorded$(_whose(sol)); the records are: $(isempty(sol.record) ? "none" : join(keys(sol.record), ", ")). " *
+            "Name them for `solve`, as in `record = (V = Trace(:V), spikes = Spikes())`."
+    )
+)
+_whose(::DewdropSolution) = ""
+_whose(ss::SubSolution) = " for the neurons of `:$(ss.name)` (an aggregate or a probe cannot be divided among subpopulations)"
 
 duration(ss::SubSolution) = duration(ss.parent)
 firing_rate(ss::SubSolution) = ss.spike_count ./ duration(ss.parent)
@@ -811,36 +835,22 @@ firing_rate(sol::DewdropSolution, name::Symbol) = view(sol.spike_count, _subrang
 
 """
     raster(sol; name=nothing, of=nothing) -> (; times, ids)
+    raster(record) -> (; times, ids)
 
-Extract spike events from a solution recorded with a `Spikes()` monitor: `times[k]` and `ids[k]`
-are the time and neuron index of the k-th spike (host-side analysis helper). `name` picks a
-particular spike monitor; by default the first one is used. `of` (a subpopulation symbol, e.g.
-`:E`) restricts the events to that subpopulation and rebases `ids` into `1:|of|`.
+The spikes of a [`Spikes`](@ref) record: `times[k]` and `ids[k]` are the time and the neuron of the k-th one. In a
+solution, `name` picks the record, and the first spikes are the default. The neurons of a record have their numbers in
+the network. Those of a subpopulation, as in `raster(sol[:E])` or `raster(sol; of = :E)`, count from its first neuron.
 """
-function raster(sol::DewdropSolution; name = nothing, of = nothing)
-    res = _find_spikes(sol.record, name)
-    res === nothing && throw(ArgumentError("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`"))
-    _require_unbinned(res, "raster")
-    idx = findall(res.data)                          # CartesianIndex(recorded-row, column)
-    times = [_coltime(res, I[2], sol.dt, sol.tspan[1]) for I in idx]
-    ids = [_neuronid(res.idx, I[1]) for I in idx]
-    of === nothing && return (; times, ids)
-    r = _subrange(sol.subpops, of)                   # restrict to subpop `of`, rebasing ids into 1:|of|
-    keep = findall(in(r), ids)
-    return (; times = times[keep], ids = [ids[k] - first(r) + 1 for k in keep])
+function raster(r::RecordMatrix{Spikes})
+    events = findall(_unbinned(r).data)              # CartesianIndex(row, column)
+    dt = _interval(r)
+    # Whole steps, not `r.times[column]`: that is rounded to a decimal such as 0.3, whose `floor(t / dt)` is 2 for `dt = 0.1`.
+    return (; times = [r.start + e[2] * dt for e in events], ids = [r.neurons[e[1]] for e in events])
+end
+raster(r::Record) = _refuse(r, "the `Spikes()` of one run")
+function raster(sol::AnySolution; name = nothing, of = nothing)
+    part = _restrict(sol, of)
+    times, ids = raster(_recorded(part, name))
+    return (; times, ids = ids .- _offset(part))
 end
 export raster
-
-function _find_spikes(record, name::Symbol, kinds = (:spikes,))
-    kind = record[name].kind
-    kind in kinds || throw(ArgumentError("`record.$name` holds no spikes, but a record of kind :$kind"))
-    return record[name]
-end
-function _find_spikes(record, ::Nothing, kinds = (:spikes,))
-    for r in values(record)
-        r.kind === :spikes && return r
-    end
-    return nothing
-end
-@inline _neuronid(::Colon, row) = row
-@inline _neuronid(idx, row) = @inbounds idx[row]

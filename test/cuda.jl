@@ -60,7 +60,7 @@
                 end
                 rec = (s = Spikes(of = 1:50), V = Trace(:V; of = 1:50), r = SpikeRate(of = 1:50))
                 b = solve(ei_net(Dewdrop.GPU()), FixedStep(0.1); batch = 2, record = rec)
-                @test all(r -> r.idx isa Vector && r.idx == 1:50, b.record)
+                @test all(r -> r.neurons isa Vector && r.neurons == 1:50, b.record)
             end
 
             @testset "COBA conductance synapses + randomized init on GPU" begin

@@ -13,7 +13,7 @@ module UnitfulExt
 # the canonical system in floating point even for integer-valued quantities.
 
 using Dewdrop
-using Dewdrop: WeightKind, any_weight, voltage_weight, current_weight, conductance_weight
+using Dewdrop: Record, WeightKind, any_weight, voltage_weight, current_weight, conductance_weight
 using StructArrays: StructArray, StructArrays
 using Unitful: Unitful, Quantity, NoUnits, DimensionError, Dimensions, ustrip, unit, dimension, @u_str
 
@@ -84,13 +84,15 @@ end
 # * Results with units
 const _UNITS = (; mV = u"mV", ms = u"ms", pA = u"pA", nS = u"nS")
 _attach(x, ::Nothing) = x
-_attach(x, u) = x .* u
+_attach(x, u::Unitful.Units) = x .* u
+_attach(::Nothing, ::Unitful.Units) = nothing
+_attach(x::AbstractRange, u::Unitful.Units) = range(first(x) * u; step = step(x) * u, length = length(x))    # the step keeps its bits
 
-function _with_units(r::Dewdrop.RecordResult)
-    u = r.unit === nothing ? nothing : _UNITS[r.unit]
-    u = r.kind === :rate ? u"ms"^-1 : u === nothing ? u : r.kind === :welch ? u^2 * u"ms" : u       # Welch: power per frequency
-    return Dewdrop.RecordResult(_attach(r.data, u), r.idx, r.every, r.kind, r.bin, r.var, r.spike_reducer, r.unit)
-end
+_record_unit(r::Record) = r.unit === nothing ? nothing : _UNITS[r.unit]
+_record_unit(r::Record{SpikeRate}) = u"ms"^-1
+_record_unit(r::Record{Welch}) = r.unit === nothing ? nothing : _UNITS[r.unit]^2 * u"ms"       # power per frequency
+_with_units(r::Record) =
+    Record(_attach(r.data, _record_unit(r)), r.monitor, r.neurons, _attach(r.times, u"ms"), r.start * u"ms", r.unit)
 function _state_with_units(pop::Dewdrop.Population, units)
     cols = StructArrays.components(pop.state)
     attached = map(keys(cols), values(cols)) do name, x

@@ -42,7 +42,7 @@ end
         sub = solve(prob, FixedStep(dt); record = (V = Trace(:V; of = [1, 3]),))
         @test size(sub.record.V.data) == (2, nsteps)
         @test sub.record.V.data == sol.record.V.data[[1, 3], :]
-        @test sub.record.V.idx == [1, 3]
+        @test sub.record.V.neurons == [1, 3]
     end
 
     @testset "aggregates (scalar reduction per step)" begin
@@ -103,7 +103,7 @@ end
             r = solve(prob, FixedStep(dt); batch, record).record
             @test eltype(r.s.data) === UInt16
             @test size(r.s.data)[end] == fld(nsteps, k)      # complete windows only
-            @test r.s.every == r.s.bin == k
+            @test r.s.monitor.bin == k && step(r.s.times) ≈ k * dt
             expected = UInt16.(Dewdrop.coarsegrain(ref.record.s.data, k))
             counts = reshape(r.s.data, 4, :, size(expected, 2))
             @test size(counts, 2) == size(r.p.data, 1) == something(batch, 1)
@@ -156,8 +156,8 @@ end
         @test_throws ArgumentError raster(rb)
         @test_throws ArgumentError cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
-        @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
-        @test_throws "`record.v` holds no spikes" susceptibility(ref; name = :v)
+        @test_throws "got a 4×1000 Record{Trace}" mua(ref; name = :v)     # a sum of voltages is no spike count
+        @test_throws "got a 4×1000 Record{Trace}" susceptibility(ref; name = :v)
 
         # A probe or an aggregate may hold spikes, and any signal has a spectrum.
         ro = solve(prob, FixedStep(dt); record = (s = Spikes(), p = Probe(i -> i.spiked; n = 4), a = Aggregate(Spikes(), :sum), v = Trace(:V)))
@@ -166,9 +166,9 @@ end
         @test power_spectrum(ro; name = :p) == power_spectrum(ro; name = :s)
         @test power_spectrum(ro; name = :v) == power_spectrum(ro.record.v.data; dt = ro.dt)
         for name in (:p, :a, :v)
-            @test_throws "holds no spikes" raster(ro; name)
+            @test_throws "needs the `Spikes()`" raster(ro; name)
         end
-        @test_throws "holds no spikes" susceptibility(ro; name = :a)      # one row: the synchrony of the neurons is lost
+        @test_throws "needs the spikes of each neuron" susceptibility(ro; name = :a)      # one row: the synchrony of the neurons is lost
     end
 
     @testset "GPU-safe under allowscalar(false): traces, spikes, in-kernel aggregate" begin
@@ -189,7 +189,7 @@ end
 
         some = (spikes = Spikes(of = [4, 2]),)            # the indices come back to the host with the record
         got = solve!(adapt(JLArray, init(prob, FixedStep(dt); record = some)))
-        @test got.record.spikes.idx isa Vector
+        @test got.record.spikes.neurons isa Vector
         @test raster(got) == raster(solve(prob, FixedStep(dt); record = some))
     end
 end
@@ -381,12 +381,59 @@ end
         alone = run(net(input[:, b]))
         for name in keys(record)
             r = together[name]
-            member = r.kind === :aggregate ? r.data[b:b, :] : r.data[:, b, :]
+            member = r.monitor isa Aggregate ? r.data[b:b, :] : r.data[:, b, :]
             @test isequal(member, alone[name].data)
-            @test r.idx == alone[name].idx
+            @test r.neurons == alone[name].neurons && r.times == alone[name].times
         end
     end
     @test_throws "Probe" init(net(0.0f0), alg; batch = 1, record = (; p = Probe(i -> i.itot; n)))
+end
+
+@testitem "a record is an array that knows its neurons and times" tags = [:fast] begin
+    using Statistics: mean
+    using Dewdrop: Record
+
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(m, 6; input = 21.0:2.0:31.0, tspan = (5.0, 55.0), subpops = (E = 1:4, I = 5:6))
+    record = (;
+        V = Trace(:V), some = Trace(:V; of = [6, 2, 3], every = 5), spikes = Spikes(), binned = Spikes(; of = :I, bin = 10),
+        n = Aggregate(Spikes(), sum), p = Probe(i -> i.itot[1:2]; n = 2), rate = SpikeRate(), late = MADev(:V; of = :I, lags = 1:3),
+    )
+    sol = solve(net, FixedStep(0.1); record)
+    (; V, some) = sol.record
+
+    @test V isa Record{Trace, Float64, 2} && sol.record.n isa Record{Aggregate{Spikes}}
+    @test V == V.data && V[2, 3] === V.data[2, 3] && mean(V; dims = 2) == mean(V.data; dims = 2)
+    @test V .+ 1 isa Matrix{Float64} && V[:, 1:2] isa Matrix{Float64}
+    @test map(r -> r.neurons, sol.record) == (V = 1:6, some = [6, 2, 3], spikes = 1:6, binned = 5:6, n = nothing, p = nothing, rate = 1:6, late = 5:6)
+    first_and_last(r) = r.times === nothing ? nothing : extrema(r.times)
+    at = map(first_and_last, sol.record)
+    @test all(at[name] == (5.1, 55.0) for name in (:V, :spikes, :n, :p)) && at.rate === at.late === nothing
+    @test all(at.some .≈ (5.1, 54.6)) && step(some.times) ≈ 0.5                 # after the first step of each stride
+    @test all(at.binned .≈ (6.0, 55.0)) && length(sol.record.binned.times) == 50    # after the last step of each bin
+    @test some.monitor.var === :V && some.monitor.of == [6, 2, 3] && some.monitor.every == 5
+    @test map(r -> r.monitor, sol.record[(:V, :spikes, :n, :rate, :late)]) == record[(:V, :spikes, :n, :rate, :late)]
+    @test sol.record.p.monitor.f === nothing                                    # a solution holds no function of the user
+    @test summary(V) == "6×500 Record{Trace} of Float64, at 5.1:0.1:55.0 ms"
+    @test occursin("Record{MADev}", sprint(show, MIME("text/plain"), sol.record.late))
+
+    E, I = sol[:E].record, sol[:I].record
+    @test keys(E) == (:V, :some, :spikes, :rate) && keys(I) == (:V, :some, :spikes, :binned, :rate, :late)
+    @test E.V == V.data[1:4, :] && parent(E.V.data) === V.data                  # no copy
+    @test E.some == some.data[2:3, :] && E.some.neurons == [2, 3] && I.some.neurons == [6]
+    @test I.late == sol.record.late && size(I.late) == (2, 1, 3)
+    @test E.V isa Record{Trace} && E.some.times === some.times
+    @test sol[:all].record.V == V
+    @test raster(sol).times == [5.0 + c[2] * 0.1 for c in findall(sol.record.spikes)] && !isempty(raster(sol).times)
+
+    single = convertfloat(Float32, V)
+    @test single isa Record{Trace, Float32} && single ≈ V && single.times === V.times && single.neurons == V.neurons
+    cell = LIF(20.0f0, -70.0f0, -50.0f0, -60.0f0, 1.0f0, 0.4f0)                 # 2.1f0 - 0.1f0 is not 2.0f0
+    late = solve(DewdropNetwork(cell, 1; input = 1.0f4, tspan = (2.0f0, 7.0f0)), FixedStep(0.1f0); record = (; s = Spikes()))
+    @test raster(late).times == [2.0f0 + c[2] * 0.1f0 for c in findall(late.record.s)] && length(raster(late).times) > 5
+
+    batched = solve(net, FixedStep(0.1); batch = 2, record = (; V = Trace(:V))).record.V
+    @test size(batched) == (6, 2, 500) && batched.times == V.times
 end
 
 @testitem "wrong arguments give an ArgumentError, and results have names" tags = [:fast] begin

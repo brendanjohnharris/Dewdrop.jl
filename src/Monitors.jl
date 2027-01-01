@@ -410,61 +410,98 @@ function _make_monitors(record, prob, alg, dims, nsteps, syns)
     end
 end
 
-# Host result and metadata for analysis and plotting.
-struct RecordResult{D}
-    data::D              # host array
-    idx::Any             # selected neuron indices (`Colon`/host vector), or `nothing` for aggregates/probes
-    every::Int           # steps per column (the bin width when binned), so `every * dt` is the sample period
-    kind::Symbol         # :trace, :spikes, :aggregate, :probe or a temporal statistic
-    bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
-    var::Symbol          # the recorded variable (:V, :g, :gtot, …), so a result can be looked up by it
-    spike_reducer::Union{Nothing, Symbol}   # only for aggregates of SpikeSrc, even if a state variable is named :spikes
-    unit::Union{Nothing, Symbol}            # of the recorded variable, such as :mV, for `with_units`; `nothing` if it is not known
-end
-RecordResult(data, idx, every, kind, bin = 1, var = kind, spike_reducer = nothing) =
-    RecordResult(data, idx, every, kind, bin, var, spike_reducer, nothing)
+"""
+    Record
 
-# The recorded variable, read off the source descriptor's type parameter.
-@inline _srcvar(::StateSrc{V}) where {V} = V
-@inline _srcvar(::SynSrc{P, V}) where {P, V} = V
-@inline _srcvar(::AccumSrc{V}) where {V} = V
-@inline _srcvar(::SpikeSrc) = :spikes
-@inline _srcvar(::ProbeSrc) = :probe
-# Time of recorded column `j`. Recording runs at the end of the step, so a strided column holds the
-# state after step `(j-1)*every`, at `t0 + ((j-1)*every + 1)*dt`; a binned column reduces steps
-# `(j-1)*bin` through `j*bin-1` and is stamped at its right edge, `t0 + j*bin*dt`. Both reduce to
-# `t0 + j*dt` unstrided. Every time axis (raster, the TimeseriesBase and Makie extensions) uses this.
-@inline _coltime(res::RecordResult, j::Integer, dt, t0) =
-    res.bin > 1 ? t0 + j * res.bin * dt : t0 + ((j - 1) * res.every + 1) * dt
-# A range, not a vector: both formulas are affine in `j` with step `every*dt`, and a regular range is
-# what TimeseriesBase needs to give the time axis a `step`.
-function _coltimes(res::RecordResult, dt, t0)
-    res.kind in (:trace, :spikes, :probe, :aggregate) || throw(ArgumentError("a `$(res.kind)` record has no time axis"))
-    return range(_coltime(res, 1, dt, t0); step = res.every * dt, length = size(res.data)[end])
+What a monitor recorded, such as `sol.record.V`: an array on the host that also knows its neurons and times.
+
+| field | holds |
+|---|---|
+| `data` | the values, as a plain array |
+| `monitor` | the [`Trace`](@ref), [`Spikes`](@ref), or other monitor that made them |
+| `neurons` | the neuron of each row, or `nothing` for an [`Aggregate`](@ref) or a [`Probe`](@ref) |
+| `times` | the time of each column, or `nothing` for a temporal statistic |
+| `start` | the time at which the run started |
+| `unit` | the unit of the variable that the monitor read, such as `:mV`, or `nothing` if it is not known |
+
+The analysis functions, the plots, and `Timeseries` take a record. Dispatch on the monitor with `Record{Spikes}`.
+"""
+struct Record{M, T, N, A <: AbstractArray{T, N}, I, X, S} <: AbstractArray{T, N}
+    data::A
+    monitor::M
+    neurons::I
+    times::X
+    start::S
+    unit::Union{Nothing, Symbol}
+end
+public Record
+const RecordMatrix{M} = Record{M, T, 2} where {T}      # one run: a batch adds an axis for its members
+
+Base.size(r::Record) = size(r.data)
+Base.parent(r::Record) = r.data
+Base.IndexStyle(::Type{<:Record{M, T, N, A}}) where {M, T, N, A} = IndexStyle(A)
+Base.@propagate_inbounds Base.getindex(r::Record, i::Int...) = r.data[i...]
+convertfloat(::Type{T}, r::Record) where {T <: AbstractFloat} =
+    Record(convertfloat(T, r.data), r.monitor, r.neurons, r.times, r.start, r.unit)
+
+# A strided column holds the state after its step. A bin is stamped with the end of its last step.
+_times(m::WindowMonitor, integ) =
+    range(integ.t0 + m.bin * integ.dt; step = max(m.every, m.bin) * integ.dt, length = size(m.buf.store)[end])
+_times(r::Record) = r.times === nothing ? _refuse(r, "a recording over time") : r.times
+_interval(r::Record) = eltype(_times(r))(step(r.times))  # a range with a unit has its step in `Float64`
+_refuse(r::Record, needed) = throw(ArgumentError("this needs $needed, and got a $(summary(r))"))
+
+_numbers(::Colon, n) = 1:n
+_numbers(idx, n) = adapt(Array, idx)
+_ids(r::Record) = something(r.neurons, axes(r, 1))     # of the rows: the neurons, or the numbers of what a probe returned
+_ids(r::Record{<:Aggregate}) = _refuse(r, "the recording of each neuron")
+function _rows(r::Record, neurons)                     # the rows that hold these neurons
+    rows = indexin(neurons, _ids(r))
+    any(isnothing, rows) && throw(ArgumentError("neurons $(neurons[isnothing.(rows)]) are not in this $(summary(r))"))
+    return convert(Vector{Int}, rows)
+end
+_one_run(r::Record) = r
+_one_run(r::Record{<:Aggregate}) = size(r, 1) == 1 ? r : _refuse(r, "the recording of one run")     # a row per member
+
+# What the user asked for. A running monitor does not hold it, since Enzyme cannot differentiate a run that stores it.
+_asked(::StateSrc{V}, of, m) where {V} = Trace(V, of, nothing, m.every, m.bin)
+_asked(::AccumSrc{V}, of, m) where {V} = Trace(V, of, nothing, m.every, m.bin)
+_asked(::SynSrc{P, V}, of, m) where {P, V} = Trace(V, of, P, m.every, m.bin)
+_asked(::SpikeSrc, of, m) = Spikes(of, m.every, m.bin)
+_asked(::ProbeSrc, of, m) = Probe(nothing, size(m.buf.store, 1), m.every, m.bin)   # no function, so that a solution can be saved
+
+# The arrays are on the host by now. `_source_unit` is with the models, in Engine.jl.
+function Record(m::PerUnitMonitor, integ)
+    store = m.buf.store
+    neurons = _numbers(m.idx, size(store, 1))
+    asked = _asked(m.src, m.idx isa Colon ? :all : neurons, m)
+    return Record(store, asked, m.src isa ProbeSrc ? nothing : neurons, _times(m, integ), integ.t0, _source_unit(m.src, integ, neurons))
+end
+function Record(m::AggMonitor{S, I, B, R}, integ) where {S, I, B, R}
+    neurons = _numbers(m.idx, size(integ.spiked, 1))
+    inner = _asked(m.src, m.idx isa Colon ? :all : neurons, (; every = 1, bin = 1))
+    return Record(m.buf.store, Aggregate(inner, R, m.every, m.bin), nothing, _times(m, integ), integ.t0, _source_unit(m.src, integ, neurons))
 end
 
-_kind(::SpikeSrc) = :spikes
-_kind(::ProbeSrc) = :probe
-_kind(src) = :trace
-function _result(m::PerUnitMonitor)
-    idx = m.src isa ProbeSrc ? nothing : adapt(Array, m.idx)
-    return RecordResult(m.buf.store, idx, max(m.every, m.bin), _kind(m.src), m.bin, _srcvar(m.src))
-end
-function _result(m::AggMonitor{S, I, B, R}) where {S, I, B, R}
-    return RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src), m.src isa SpikeSrc ? R : nothing)
-end
+# The part of a record that holds neurons of the range `r`, without a copy. An aggregate and a probe have no such part.
+_part(rec::Record, r) = _part(rec, rec.neurons, r)
+_part(rec, ::Nothing, r) = nothing
+_part(rec, neurons::AbstractUnitRange, r) = _take(rec, intersect(neurons, r) .- (first(neurons) - 1))
+_part(rec, neurons, r) = _take(rec, findall(in(r), neurons))
+_take(rec, rows) = isempty(rows) ? nothing : Record(_select(rec.data, rows), rec.monitor, rec.neurons[rows], rec.times, rec.start, rec.unit)
 
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned
 # record rather than quantising ISIs onto the bin grid.
-function _require_unbinned(res::RecordResult, what::AbstractString)
-    res.bin > 1 && throw(
+function _unbinned(r::Record)
+    _times(r)
+    r.monitor.bin > 1 && throw(
         ArgumentError(
-            "$what needs unbinned spikes, but this monitor used `bin = $(res.bin)`: each column is a " *
+            "this needs unbinned spikes, but the monitor used `bin = $(r.monitor.bin)`: each column is a " *
                 "per-window COUNT, so individual spike times no longer exist. Re-record with `bin = 1`, " *
                 "or work with the counts directly."
         )
     )
-    return res
+    return r
 end
 
 export Trace, Spikes, Aggregate, Probe
