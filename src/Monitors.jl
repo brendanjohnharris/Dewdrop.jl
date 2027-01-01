@@ -338,7 +338,7 @@ Base.@constprop :aggressive function _resolve_of(arch, of::Symbol, subpops)
     of === :all && return Colon()                                     # full-N fast path (no index vector)
     haskey(subpops, of) && return _resolve_idx(arch, subpops[of])
     avail = join(keys(subpops), ", ")
-    error("unknown subpopulation/selector :$of (available: $avail, or an index vector)")
+    throw(ArgumentError("unknown subpopulation/selector :$of (available: $avail, or an index vector)"))
 end
 function _selection(of, dims, ctx)
     idx = _resolve_of(ctx.arch, of, ctx.subpops)
@@ -397,7 +397,7 @@ function _materialize(spec::Probe, ::Type{T}, ::Dims{1}, ctx) where {T}
     return PerUnitMonitor(ProbeSrc(spec.f), Colon(), buf, spec.every, spec.bin)
 end
 _materialize(::Probe, T, ::Dims{2}, ctx) =
-    error("Probe is not supported in batched runs (needs an (n,B) batched layout); use Trace/Spikes/Aggregate")
+    throw(ArgumentError("Probe is not supported in batched runs (needs an (n,B) batched layout); use Trace/Spikes/Aggregate"))
 
 function _make_monitors(record, prob, alg, dims, nsteps, syns)
     # Keep dt as given. Rounding it to the state type can move a Fano window edge.
@@ -457,10 +457,12 @@ end
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned
 # record rather than quantising ISIs onto the bin grid.
 function _require_unbinned(res::RecordResult, what::AbstractString)
-    res.bin > 1 && error(
-        "$what needs unbinned spikes, but this monitor used `bin = $(res.bin)`: each column is a " *
-            "per-window COUNT, so individual spike times no longer exist. Re-record with `bin = 1`, " *
-            "or work with the counts directly."
+    res.bin > 1 && throw(
+        ArgumentError(
+            "$what needs unbinned spikes, but this monitor used `bin = $(res.bin)`: each column is a " *
+                "per-window COUNT, so individual spike times no longer exist. Re-record with `bin = 1`, " *
+                "or work with the counts directly."
+        )
     )
     return res
 end

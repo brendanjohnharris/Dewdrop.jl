@@ -108,7 +108,7 @@ function _respec(net::DewdropNetwork; kw...)
 end
 
 function batch(base; cartesian::Bool = false, kw...)
-    isempty(kw) && error("batch(base; param = values, …) needs at least one swept parameter")
+    isempty(kw) && throw(ArgumentError("batch(base; param = values, …) needs at least one swept parameter"))
     nt = (; kw...)
     if cartesian
         combos = vec(collect(Iterators.product(values(nt)...)))
@@ -116,7 +116,7 @@ function batch(base; cartesian::Bool = false, kw...)
     else
         lens = map(length, values(nt))
         n = first(lens)
-        all(==(n), lens) || error("zipped sweep needs equal-length vectors (got lengths $lens); use cartesian = true")
+        all(==(n), lens) || throw(ArgumentError("zipped sweep needs equal-length vectors (got lengths $lens); use cartesian = true"))
         members = [_apply_sweep(base, NamedTuple{keys(nt)}(map(v -> v[i], values(nt)))) for i in 1:n]
     end
     return NetworkBatch(members)
@@ -125,7 +125,7 @@ end
 # block-diagonal assembly
 _expand_input(x::Number, n::Int) = fill(x, n)
 function _expand_input(x::AbstractVecOrMat, n::Int)
-    length(x) == n || error("input length $(length(x)) ≠ N = $n")
+    length(x) == n || throw(ArgumentError("input length $(length(x)) ≠ N = $n"))
     return vec(on_architecture(CPU(), x))
 end
 
@@ -239,13 +239,13 @@ _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; kw...) = first(_stack_me
 
 # The block network, and where it holds the projections of the members: `place[b, j]` for projection `j` of member `b`.
 function _stack_members(nets; streams = 0:(length(nets) - 1))
-    isempty(nets) && error("batch needs at least one member")
+    isempty(nets) && throw(ArgumentError("batch needs at least one member"))
     B = length(nets)
     arch = first(nets).arch
-    all(net -> net.arch == arch, nets) || error("block batch: all members must share the architecture")
+    all(net -> net.arch == arch, nets) || throw(ArgumentError("block batch: all members must share the architecture"))
     nproj = length(first(nets).projections)
     all(net -> length(net.projections) == nproj, nets) ||
-        error("block batch: every member must have the same number of projections (got $(unique([length(net.projections) for net in nets])))")
+        throw(ArgumentError("block batch: every member must have the same number of projections (got $(unique([length(net.projections) for net in nets])))"))
 
     Ns = [net.n for net in nets]
     offs = [0; cumsum(Ns)[1:(end - 1)]]   # exclusive prefix sum of member sizes (member b's base offset)
@@ -532,8 +532,8 @@ function _fused_network(nets)
     base = first(nets)
     M = typeof(base.model)
     all(net -> typeof(net.model) === M, nets) ||
-        error(":fused needs a uniform neuron-model type across members (got $(unique([typeof(net.model) for net in nets])))")
-    base.model isa Heterogeneous && error(":fused cannot sweep a Heterogeneous model. Use mode = :multirun.")
+        throw(ArgumentError(":fused needs a uniform neuron-model type across members (got $(unique([typeof(net.model) for net in nets])))"))
+    base.model isa Heterogeneous && throw(ArgumentError(":fused cannot sweep a Heterogeneous model. Use mode = :multirun."))
     fields = _swept_fields(nets)
     err = _fusion_error(nets, fields)
     isnothing(err) || throw(err)
@@ -635,5 +635,5 @@ function CommonSolve.solve(
     end
     m === :multirun && return _solve_multirun(nets, alg; streams = str, v0, v0_seed, threads, kwargs...)
     m === :block && return _solve_block(nets, alg; streams = str, v0, v0_seed, kwargs...)
-    return error("unknown batch mode :$m (use :auto / :shared / :multirun / :fused / :block)")
+    throw(ArgumentError("unknown batch mode :$m (use :auto / :shared / :multirun / :fused / :block)"))
 end

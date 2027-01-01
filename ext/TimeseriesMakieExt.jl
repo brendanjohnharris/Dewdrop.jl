@@ -35,7 +35,7 @@ Makie.convert_arguments(::Type{<:RateMap}, ss::SubSolution) =
 
 function _rec_times(sol)
     res = Dewdrop._find_spikes(sol.record, nothing)
-    res === nothing && error("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`"))
     return to_time(Dewdrop._coltimes(res, sol.dt, sol.tspan[1]))
 end
 
@@ -52,7 +52,7 @@ end
 # (time vector, per-trace color values = neuron ids, time×unit matrix) from a per-unit Trace monitor
 function _trace_args(sol, name, of)
     res = sol.record[name]
-    res.kind === :aggregate && error("`traceplot` needs a per-unit `Trace` monitor; `$name` is an aggregate")
+    res.kind === :aggregate && throw(ArgumentError("`traceplot` needs a per-unit `Trace` monitor; `$name` is an aggregate"))
     rows, neurons = _sub_rows(sol, res, of)
     data = to_canonical(rows === Colon() ? res.data : res.data[rows, :])        # (unit, time)
     x = to_time(Dewdrop._coltimes(res, sol.dt, sol.tspan[1]))
@@ -63,7 +63,7 @@ end
 function _sub_rows(sol, res, of)
     of === :all && return (Colon(), res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1)) : collect(res.idx))
     r = Dewdrop._subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop `of = :$of` needs a full recording (idx = :all)")
+    res.idx isa Colon || throw(ArgumentError("subpop `of = :$of` needs a full recording (idx = :all)"))
     return (r, collect(r))
 end
 
@@ -83,7 +83,7 @@ end
 function _trace_row(sol, name, neuron)
     res = sol.record[name]
     row = res.idx isa Colon ? Int(neuron) : findfirst(==(neuron), res.idx)
-    row === nothing && error("neuron $neuron not recorded in monitor `$name`")
+    row === nothing && throw(ArgumentError("neuron $neuron not recorded in monitor `$name`"))
     return collect(to_canonical(res.data[row, :]))
 end
 
@@ -100,7 +100,7 @@ Dewdrop.positionplot!(ax, sol::DewdropSolution; color = :rate, kwargs...) =
 
 function _pos_points(sol)
     pos = sol.positions
-    pos === nothing && error("this network has no positions; build it with `positions = ...`")
+    pos === nothing && throw(ArgumentError("this network has no positions; build it with `positions = ...`"))
     return length(first(pos)) == 3 ? [Point3f(p...) for p in pos] : [Point2f(p...) for p in pos]
 end
 function _pos_color(sol, color)
@@ -127,15 +127,17 @@ Dewdrop.connectivity!(ax, x; kwargs...) = heatmap!(ax, _weight_matrix(x); kwargs
 _weight_matrix(proj::Projection) = _dense_csr(proj.conn)
 _weight_matrix(csr::SparseCSR) = _dense_csr(csr)
 function _weight_matrix(net::DewdropNetwork)
-    isempty(net.projections) && error("network has no projections to show")
+    isempty(net.projections) && throw(ArgumentError("network has no projections to show"))
     Ms = [_dense_csr(p.conn) for p in net.projections]   # each binned onto the same grid
     shp = size(first(Ms))
     # Returning `first(Ms)` here would draw one projection while looking like the whole network: a plot
     # that silently omits connections is worse than no plot.
-    all(size(M) == shp for M in Ms) || error(
-        "connectivity(network): the projections bin to different shapes $(unique(size.(Ms))), so they " *
-            "cannot be summed onto one grid. Plot a single projection instead, e.g. " *
-            "`connectivity(net.projections[1])`."
+    all(size(M) == shp for M in Ms) || throw(
+        ArgumentError(
+            "connectivity(network): the projections bin to different shapes $(unique(size.(Ms))), so they " *
+                "cannot be summed onto one grid. Plot a single projection instead, e.g. " *
+                "`connectivity(net.projections[1])`."
+        )
     )
     return reduce(+, Ms)
 end

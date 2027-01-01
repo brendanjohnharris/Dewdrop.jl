@@ -322,7 +322,7 @@ end
 
     @testset "mismatched projection structure errors clearly" begin
         a = network(; tspan = (0.0, 20.0)); population!(a, :E, _lif(), 4; input = 0.3)
-        @test_throws ErrorException Dewdrop._block_diagonal([_mk(0.3), build(a)])
+        @test_throws ArgumentError Dewdrop._block_diagonal([_mk(0.3), build(a)])
     end
 
     @testset "a member's connectome has to fit the member" begin
@@ -378,7 +378,7 @@ end
         @test [sum(bs[1]), sum(bs[2])] ==
             [sum(x) for x in solve(batch([nh(-50.0), nh(-58.0)]), FixedStep(0.1); mode = :multirun, threads = true, progress = false).spike_counts]
         # forcing it is refused rather than quietly wrong
-        @test_throws ErrorException solve(batch([nh(-50.0), nh(-58.0)]), FixedStep(0.1); mode = :fused, progress = false)
+        @test_throws ArgumentError solve(batch([nh(-50.0), nh(-58.0)]), FixedStep(0.1); mode = :fused, progress = false)
 
         # a plain scalar model still takes :fused, and is still correct there
         ns(vθ) = DewdropNetwork(

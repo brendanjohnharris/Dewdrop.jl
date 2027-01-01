@@ -7,7 +7,7 @@ abstract type AbstractStimulus end
 Base.Broadcast.broadcastable(s::AbstractStimulus) = Ref(s)
 
 # The application point, a type trait (isbits + JET-stable; never a runtime field).
-stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must define stim_point (one of :current/:conductance/:kick/:noise)")
+stim_point(::Type{S}) where {S <: AbstractStimulus} = throw(ArgumentError("$(nameof(S)) must define stim_point (one of :current/:conductance/:kick/:noise)"))
 
 # What a stimulus sees of a cell: the model with the parameters of the neuron, the voltage, the neuron `i` and member `b`
 # (1 in a single run), the step and its time, and the stream of random numbers (0 in a single run). `index`, `(i,)` or

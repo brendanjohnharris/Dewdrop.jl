@@ -26,11 +26,11 @@ struct Heterogeneous{M <: AbstractNeuronModel, NT <: NamedTuple, F} <: AbstractN
 end
 Heterogeneous(base::AbstractNeuronModel; kw...) = Heterogeneous(base, NamedTuple(kw))
 function Heterogeneous(base::AbstractNeuronModel, nt::NamedTuple)
-    isempty(nt) && error("Heterogeneous: pass at least one per-neuron parameter array")
+    isempty(nt) && throw(ArgumentError("Heterogeneous: pass at least one per-neuron parameter array"))
     nt = _plain(typeof(base), nt)
     for (k, a) in pairs(nt)
-        hasfield(typeof(base), k) || error("Heterogeneous: `$k` is not a field of $(typeof(base))")
-        a isa AbstractVector || error("Heterogeneous: override `$k` must be a per-neuron vector")
+        hasfield(typeof(base), k) || throw(ArgumentError("Heterogeneous: `$k` is not a field of $(typeof(base))"))
+        a isa AbstractVector || throw(ArgumentError("Heterogeneous: override `$k` must be a per-neuron vector"))
         length(a) == length(first(nt)) || throw(ArgumentError("Heterogeneous arrays must have the same length"))
         _check_derivatives(float_type(base), k, a)
     end

@@ -153,8 +153,8 @@ end
 
         # Spike TIMES do not survive binning, so the statistics built on them refuse the record.
         rb = solve(prob, FixedStep(dt); record = (s = Spikes(bin = 10),))
-        @test_throws ErrorException raster(rb)
-        @test_throws ErrorException cv_isi(rb)
+        @test_throws ArgumentError raster(rb)
+        @test_throws ArgumentError cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
         @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
         @test_throws "`record.v` holds no spikes" susceptibility(ref; name = :v)

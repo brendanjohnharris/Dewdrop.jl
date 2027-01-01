@@ -31,13 +31,13 @@ _spike_raster(sol::DewdropSolution; kw...) = first(_sampled_raster(sol; kw...))
 # The raster, and the time between its columns, which `every` makes longer than a step.
 function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
     res = _find_spikes(sol.record, name, kinds)
-    res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`"))
     _require_unbinned(res, "this statistic")
     data = res.data                                   # (neuron × time), over the recorded set res.idx
     interval = res.every * sol.dt
     of === :all && return data, interval
     r = _subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop slicing (`of = :$of`) needs a full `Spikes()` recording (idx = :all)")
+    res.idx isa Colon || throw(ArgumentError("subpop slicing (`of = :$of`) needs a full `Spikes()` recording (idx = :all)"))
     return view(data, r, :), interval
 end
 # `bin` is in units of time. A bin holds at least one sample, so a finer one than the record allows is refused.
@@ -147,16 +147,18 @@ function temporal_average(sol::DewdropSolution, var::Symbol = :V; of = :all)
     end
     if res === nothing
         traced = [String(r.var) for r in values(sol.record) if r.kind === :trace]
-        error(
-            isempty(traced) ?
-                "no trace recorded: pass e.g. `record = (V = Trace(:$var),)` to `solve`" :
-                "no trace of :$var was recorded (recorded traces: $(join(traced, ", ")))"
+        throw(
+            ArgumentError(
+                isempty(traced) ?
+                    "no trace recorded: pass e.g. `record = (V = Trace(:$var),)` to `solve`" :
+                    "no trace of :$var was recorded (recorded traces: $(join(traced, ", ")))"
+            )
         )
     end
     data = res.data
     of === :all && return temporal_average(data)
     r = _subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop slicing needs a full `Trace($var)` recording")
+    res.idx isa Colon || throw(ArgumentError("subpop slicing needs a full `Trace($var)` recording"))
     return temporal_average(@view data[r, :])
 end
 export temporal_average
@@ -359,12 +361,12 @@ function radial_autocorrelation(S::AbstractMatrix, positions; dr = 0.05)
         end
         push!(profiles, sums ./ max.(counts, 1))
     end
-    isempty(profiles) && error("all frames were variance-zero: nothing to average")
-    g_r = [_mean(getindex.(profiles, k)) for k in 1:length(r_bins)]
-    return g_r, r_bins
+    isempty(profiles) && throw(ArgumentError("all frames were variance-zero: nothing to average"))
+    g_r = [mean(getindex.(profiles, k)) for k in 1:length(r_bins)]
+    return (; g_r, r_bins)
 end
 function radial_autocorrelation(sol::DewdropSolution; dr = 0.05, of = :all, name = nothing)
-    sol.positions === nothing && error("the solution carries no positions: build with `positions = …`")
+    sol.positions === nothing && throw(ArgumentError("the solution carries no positions: build with `positions = …`"))
     S = _spike_raster(sol; of = of, name = name)
     pos = of === :all ? sol.positions : sol.positions[_subrange(sol.subpops, of)]
     return radial_autocorrelation(S, pos; dr = dr)

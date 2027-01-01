@@ -134,7 +134,7 @@
         @test positionplot!(ax, sol; color = [5.0, 6.0, 7.0]).color[] == [5.0, 6.0, 7.0]
         @test positionplot!(ax3, run(solid))[1][] == Point3f.(solid)
         @test _saved(fig, "mutating_positions.png")
-        @test_throws ErrorException positionplot!(ax, solve(DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 1.0)), FixedStep(1.0)))
+        @test_throws ArgumentError positionplot!(ax, solve(DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 1.0)), FixedStep(1.0)))
     end
 
     @testset "a solution with units plots the same data" begin

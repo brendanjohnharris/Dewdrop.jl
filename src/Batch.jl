@@ -142,7 +142,7 @@ function _coeffs_col(m, dt, over, b, ::Type{T}) where {T}
         throw(ArgumentError("$(nameof(typeof(mb))) requires τr ≠ τd (got τr = τd = $(mb.τr) for member $b); use an alpha synapse for equal time constants"))
     c = _syn_coeffs(mb, dt, T)
     all(k -> haskey(c, k), coeffk) ||
-        error("syn_overrides key(s) $(filter(k -> !haskey(c, k), coeffk)) are neither a field of $(typeof(m)) nor a coefficient $(keys(c))")
+        throw(ArgumentError("syn_overrides key(s) $(filter(k -> !haskey(c, k), coeffk)) are neither a field of $(typeof(m)) nor a coefficient $(keys(c))"))
     return isempty(coeffk) ? c : merge(c, NamedTuple{Tuple(coeffk)}(map(k -> T(over[k][b]), coeffk)))
 end
 _check_syn_overrides(::Nothing, nproj::Int, B::Int) = nothing

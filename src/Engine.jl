@@ -811,7 +811,7 @@ particular spike monitor; by default the first one is used. `of` (a subpopulatio
 """
 function raster(sol::DewdropSolution; name = nothing, of = nothing)
     res = _find_spikes(sol.record, name)
-    res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`"))
     _require_unbinned(res, "raster")
     idx = findall(res.data)                          # CartesianIndex(recorded-row, column)
     times = [_coltime(res, I[2], sol.dt, sol.tspan[1]) for I in idx]

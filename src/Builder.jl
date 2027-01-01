@@ -108,8 +108,8 @@ function population!(
         nb::NetworkBuilder, name::Symbol, model::AbstractNeuronModel, N::Integer;
         input = 0.0, positions = nothing
     )
-    name === :all && error("population name :all is reserved (it always denotes the whole network)")
-    name in nb.names && error("population :$name already defined")
+    name === :all && throw(ArgumentError("population name :all is reserved (it always denotes the whole network)"))
+    name in nb.names && throw(ArgumentError("population :$name already defined"))
     positions = to_length(positions)            # may throw, so before anything is stored
     push!(nb.names, name)
     push!(nb.models, model)
@@ -222,7 +222,7 @@ function drive!(nb::NetworkBuilder, drive)
     return nb
 end
 function drive!(nb::NetworkBuilder, target::Symbol, drive)
-    target === :all || error("targeted drive (:$target) is not supported; use :all (the whole network)")
+    target === :all || throw(ArgumentError("targeted drive (:$target) is not supported; use :all (the whole network)"))
     nb.drive = drive
     return nb
 end
@@ -386,7 +386,7 @@ function _combine_inputs(inputs::Vector, sizes::Vector{Int}, ::Type{T}) where {T
     blocks = map(eachindex(inputs)) do g
         x = inputs[g]
         x isa Number && return fill(T(to_current(x)), sizes[g])
-        length(x) == sizes[g] || error("population $(g) input length $(length(x)) ≠ N = $(sizes[g])")
+        length(x) == sizes[g] || throw(ArgumentError("population $(g) input length $(length(x)) ≠ N = $(sizes[g])"))
         return T.(to_current.(x))
     end
     return reduce(vcat, blocks)
@@ -395,7 +395,7 @@ end
 # concatenate per-group positions (all-or-nothing); `nothing` if no population gave positions.
 function _combine_positions(positions::Vector, sizes::Vector{Int})
     all(isnothing, positions) && return nothing
-    any(isnothing, positions) && error("positions must be given for all populations or none")
+    any(isnothing, positions) && throw(ArgumentError("positions must be given for all populations or none"))
     return reduce(vcat, positions)
 end
 
@@ -435,7 +435,7 @@ function _build_projection(spec::_ConnSpec, reg::NamedTuple, positions, arch, N:
         _check_prebuilt(kw.connectivity, spec, sources, targets, N)
         get(kw, :adjust, nothing) === nothing ? kw.connectivity : deepcopy(kw.connectivity)   # `adjust` works in place
     elseif haskey(kw, :kernel) && kw.kernel !== nothing
-        positions === nothing && error("distance-kernel projection :$(spec.src)=>:$(spec.dst) needs population `positions`")
+        positions === nothing && throw(ArgumentError("distance-kernel projection :$(spec.src)=>:$(spec.dst) needs population `positions`"))
         if haskey(kw, :count) && kw.count !== nothing
             distance_fixed_count(
                 CPU(), positions; kernel = kw.kernel, count = kw.count, weight = kw.weight,
@@ -513,7 +513,7 @@ function _build_network(
         arch, tspan, names, models, sizes, inputs, positions_in, projspecs, drive;
         input = nothing, schedule::Schedule = default_schedule(), stimuli = ()
     )
-    isempty(names) && error("network has no populations: add them with `population!`")
+    isempty(names) && throw(ArgumentError("network has no populations: add them with `population!`"))
     N = sum(sizes)
     reg = merge((all = 1:N,), _registry(names, sizes))   # include the implicit :all so projections can target it
     model = _combine_models(models, sizes, arch)

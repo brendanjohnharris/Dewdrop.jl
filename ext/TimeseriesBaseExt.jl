@@ -65,7 +65,7 @@ _neurons(res) = res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1))
 function _sub_rows(sol, res, of)
     of === :all && return (Colon(), _neurons(res))
     r = Dewdrop._subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop labelling (`of = :$of`) needs a full recording (idx = :all)")
+    res.idx isa Colon || throw(ArgumentError("subpop labelling (`of = :$of`) needs a full recording (idx = :all)"))
     return (r, collect(r))
 end
 
@@ -80,7 +80,7 @@ Use [`spiketrain`](@ref) for a `Spikes` monitor.
 function Timeseries(sol::Dewdrop.DewdropSolution, name::Symbol = :V; of = :all, lazy::Bool = false)
     res = sol.record[name]
     if res.kind === :aggregate
-        of === :all || error("aggregate monitors have no neuron axis to restrict with `of`")
+        of === :all || throw(ArgumentError("aggregate monitors have no neuron axis to restrict with `of`"))
         return ToolsArray(vec(res.data), 𝑡(_times(res, sol)); name = name)
     end
     rows, neurons = _sub_rows(sol, res, of)
@@ -115,7 +115,7 @@ default: the first spike monitor). `of` restricts the `Neuron` axis to a named s
 """
 function spiketrain(sol::Dewdrop.DewdropSolution, name = nothing; of = :all)
     res = Dewdrop._find_spikes(sol.record, name)
-    res === nothing && error("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`"))
     rows, neurons = _sub_rows(sol, res, of)
     data = rows === Colon() ? res.data : res.data[rows, :]
     return ToolsArray(data, (Neuron(neurons), 𝑡(_times(res, sol))); name = :spikes)

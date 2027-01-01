@@ -24,13 +24,15 @@ end
 MultiModel(models::AbstractVector, sizes::AbstractVector) = _partition_models(Tuple(models), Tuple(sizes))
 MultiModel(models::Tuple, sizes::Tuple{Vararg{Real}}) = _partition_models(models, sizes)
 function _partition_models(models, sizes)
-    isempty(models) && error("MultiModel needs at least one group")
-    length(models) == length(sizes) || error("MultiModel: $(length(models)) models but $(length(sizes)) sizes")
-    any(m -> m isa MultiModel, models) && error("MultiModel: a group cannot be a MultiModel itself; list its groups in this one")
+    isempty(models) && throw(ArgumentError("MultiModel needs at least one group"))
+    length(models) == length(sizes) || throw(ArgumentError("MultiModel: $(length(models)) models but $(length(sizes)) sizes"))
+    any(m -> m isa MultiModel, models) && throw(ArgumentError("MultiModel: a group cannot be a MultiModel itself; list its groups in this one"))
     T = float_type(first(models))
-    all(m -> float_type(m) === T, models) || error(
-        "MultiModel: all groups must share one float type (got $(unique(float_type.(models)))). " *
-            "With ForwardDiff, build every group at the differentiated type."
+    all(m -> float_type(m) === T, models) || throw(
+        ArgumentError(
+            "MultiModel: all groups must share one float type (got $(unique(float_type.(models)))). " *
+                "With ForwardDiff, build every group at the differentiated type."
+        )
     )
     counts = map(Int, sizes)
     ranges = map((n, stop) -> (stop - n + 1):stop, counts, cumsum(counts))
@@ -58,10 +60,10 @@ float_type(mm::MultiModel) = float_type(first(mm.models))
 function _check_hetero(mm::MultiModel, N::Integer)
     expected = 1
     for r in mm.ranges
-        first(r) == expected || error("MultiModel ranges must be contiguous from 1 (gap/overlap before $(first(r)))")
+        first(r) == expected || throw(ArgumentError("MultiModel ranges must be contiguous from 1 (gap/overlap before $(first(r)))"))
         expected = last(r) + 1
     end
-    expected - 1 == N || error("MultiModel ranges cover $(expected - 1) neurons but N = $N")
+    expected - 1 == N || throw(ArgumentError("MultiModel ranges cover $(expected - 1) neurons but N = $N"))
     # A group's model is resolved at the global neuron index, so a `Heterogeneous` group's override
     # arrays span the whole population; unchecked, the kernel reads past a group-length array under
     # `@inbounds` and runs that group on garbage parameters.
