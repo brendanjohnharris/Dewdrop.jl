@@ -67,8 +67,8 @@ every target exactly `k` inputs, drawn at random from the sources:
 conn = fixed_indegree(CPU(), 1000, 1000, 20; weight = 0.5, delay = 1.5, seed = 0x1234)
 ```
 
-A neuron draws each source at most once, so `k` cannot exceed the number of sources. `allow_repeats = true` draws
-every input independently, so that a source can connect to the same neuron more than once; their weights add up. In
+A neuron draws each source at most once, so `k` cannot exceed the number of sources. `replace = true` draws
+with replacement, so that a source can connect to the same neuron more than once; their weights add up. In
 the builder, pass `indegree = k` to [`project!`](@ref) in place of `p`.
 
 ## Positions and kernels

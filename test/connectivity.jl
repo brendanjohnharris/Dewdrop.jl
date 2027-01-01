@@ -212,7 +212,7 @@ end
         fixed_indegree(Dewdrop.CPU(), npre, npost, k; weight, delay, seed, kw...)
     inputs(c, post) = c.src[c.post .== post]
     for k in (0, 1, 7, 39, 40), repeats in (false, true)
-        c = connect(k; allow_self = true, allow_repeats = repeats)
+        c = connect(k; allow_self = true, replace = repeats)
         @test all(p -> length(inputs(c, p)) == k, 1:30)
         @test repeats || all(p -> allunique(inputs(c, p)), 1:30)
         @test issorted(zip(c.src, c.post)) && extrema(c.src; init = (1, 1)) ⊆ 1:40
@@ -224,16 +224,16 @@ end
 
     # a neuron skips itself unless told otherwise, and still gets all its inputs
     for repeats in (false, true)
-        c = connect(39; npost = 40, allow_repeats = repeats)
+        c = connect(39; npost = 40, replace = repeats)
         @test !any(c.src .== c.post) && all(p -> length(inputs(c, p)) == 39, 1:40)
     end
     @test all(p -> sort(inputs(connect(39; npost = 40), p)) == setdiff(1:40, p), 1:40)
     @test any(c -> any(c.src .== c.post), (connect(20; npost = 40, allow_self = true),))
     @test_throws "only 39 possible sources" connect(40; npost = 40)
-    @test_throws "allow_repeats = true" connect(41)
-    @test all(p -> length(inputs(connect(100; allow_repeats = true), p)) == 100, 1:30)
+    @test_throws "replace = true" connect(41)
+    @test all(p -> length(inputs(connect(100; replace = true), p)) == 100, 1:30)
     @test_throws "has only 0 possible sources" connect(1; sources = Int[])
-    @test_throws r"only 0 possible sources$" connect(1; sources = [7], targets = 7:7, allow_repeats = true)
+    @test_throws r"only 0 possible sources$" connect(1; sources = [7], targets = 7:7, replace = true)
     @test_throws "only 39 possible sources" connect(typemax(Int))                     # before any memory is set aside
     @test Dewdrop.nedges(connect(1; targets = Int[])) == Dewdrop.nedges(connect(0; sources = Int[])) == 0
     for twice in ((; sources = [3, 3]), (; targets = [5, 5]))
@@ -256,7 +256,7 @@ end
 
     # each source is drawn equally often: 20,000 draws of 40 sources, within 5 standard deviations
     for repeats in (false, true)
-        n = connect(10; npost = 2000, seed = 3, allow_self = true, allow_repeats = repeats)
+        n = connect(10; npost = 2000, seed = 3, allow_self = true, replace = repeats)
         times = [count(==(s), n.src) for s in 1:40]
         @test all(x -> abs(x - 500) < 5 * sqrt(500), times)
         # with repeats, a pair of draws agrees with probability 1/40

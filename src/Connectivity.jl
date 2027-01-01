@@ -365,11 +365,11 @@ end
 export fixed_prob
 
 """
-    fixed_indegree(arch, npre, npost, k; weight, delay, seed, allow_self=false, allow_repeats=false, sources=1:npre, targets=1:npost)
+    fixed_indegree(arch, npre, npost, k; weight, delay, seed, allow_self=false, replace=false, sources=1:npre, targets=1:npost)
 
 Random connectivity in which every target receives exactly `k` connections, from sources drawn with equal
 probability. The number of targets of each source still varies. By default the `k` sources of a target all
-differ. With `allow_repeats = true` they are drawn independently, so that a source can connect to the same target
+differ. With `replace = true` they are drawn with replacement, so that a source can connect to the same target
 more than once, and `k` can exceed the number of sources. The weights of such connections add up; under
 [`STDP`](@ref), each of them learns on its own.
 
@@ -379,7 +379,7 @@ The draws of a target depend only on `seed` and the index of the target. `weight
 """
 function fixed_indegree(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, k::Real;
-        weight, delay, seed::Integer, allow_self::Bool = false, allow_repeats::Bool = false,
+        weight, delay, seed::Integer, allow_self::Bool = false, replace::Bool = false,
         sources = 1:npre, targets = 1:npost, index_type::Type = Int,
     )
     isinteger(k) && k ≥ 0 || throw(ArgumentError("fixed_indegree: the number of inputs k must be a whole number, 0 or more (got $k)"))
@@ -391,10 +391,10 @@ function fixed_indegree(
     possible(post) = n_sources - (!allow_self && post in sources)
     for post in targets
         n = possible(post)
-        n ≥ (allow_repeats ? 1 : k) || throw(
+        n ≥ (replace ? 1 : k) || throw(
             ArgumentError(
                 "fixed_indegree: each target needs k = $k inputs, but neuron $post has only $n possible sources" *
-                    (allow_repeats || n == 0 ? "" : "; lower k, or pass `allow_repeats = true`")
+                    (replace || n == 0 ? "" : "; lower k, or pass `replace = true`")
             )
         )
     end
@@ -410,9 +410,9 @@ function fixed_indegree(
         # Without repeats, this is Floyd's algorithm: draw from a range that grows to `n`, and take its
         # new end in place of a source drawn before. All sets of `k` sources are equally likely.
         for i in 1:k
-            top = allow_repeats ? n : n - k + i
+            top = replace ? n : n - k + i
             s = min(floor(Int, draw_uniform(Float64, dseed, i, post) * top) + 1, top)
-            !allow_repeats && drawn[s] == j && (s = top)
+            !replace && drawn[s] == j && (s = top)
             drawn[s] = j
             s += self !== nothing && s ≥ self                  # step over the target itself
             push!(edges, (Int(sources[s]), Int(post), drawable[s]...))

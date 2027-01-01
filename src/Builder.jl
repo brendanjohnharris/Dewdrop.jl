@@ -118,7 +118,7 @@ _registry(nb::NetworkBuilder) = _registry(nb.names, nb.sizes)
 
 """
     project!(nb, src => dst, synapse; p, weight, delay, seed, allow_self=false, plasticity=nothing) -> nb
-    project!(nb, src => dst, synapse; indegree, allow_repeats=false, weight, delay, seed, …) -> nb
+    project!(nb, src => dst, synapse; indegree, replace=false, weight, delay, seed, …) -> nb
     project!(nb, src, synapse; …) -> nb
 
 Add a projection from subpopulation `src` onto `dst` (a `src => dst` pair of subpop names; the
@@ -146,7 +146,7 @@ end
 # `_build_projection` reads these as plain fields, so a missing one would otherwise surface as
 # `type NamedTuple has no field weight` at `build` time, far from the offending call.
 const _PROJ_KWARGS = (
-    :p, :indegree, :weight, :delay, :seed, :connectivity, :kernel, :count, :allow_self, :allow_repeats, :period,
+    :p, :indegree, :weight, :delay, :seed, :connectivity, :kernel, :count, :allow_self, :replace, :period,
     :adjust, :index_type,
 )
 
@@ -169,10 +169,10 @@ function _check_projkw(kw::NamedTuple, pair)
                 ", which set the connections in different ways; give one"
         )
     )
-    get(kw, :allow_repeats, false) === true && !_given(:indegree) && throw(
+    get(kw, :replace, false) === true && !_given(:indegree) && throw(
         ArgumentError(
             "project!(:$(pair.first) => :$(pair.second), …): only `indegree` can connect a pair more than once, " *
-                "so `allow_repeats = true` needs it"
+                "so `replace = true` needs it"
         )
     )
     _given(:connectivity) && return nothing                    # prebuilt: nothing else is read
@@ -439,7 +439,7 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
     elseif haskey(kw, :indegree) && kw.indegree !== nothing
         fixed_indegree(
             CPU(), N, N, kw.indegree; weight = kw.weight, delay = kw.delay, seed = kw.seed,
-            allow_self = get(kw, :allow_self, false), allow_repeats = something(get(kw, :allow_repeats, nothing), false),
+            allow_self = get(kw, :allow_self, false), replace = something(get(kw, :replace, nothing), false),
             sources = sources, targets = targets, index_type = it
         )
     else
