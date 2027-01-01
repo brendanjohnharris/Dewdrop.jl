@@ -40,13 +40,15 @@ other size, and any index outside `1:N`.
 connectome.
 
 ```julia
+using Dewdrop
+
 conn = fixed_prob(CPU(), 1000, 1000, 0.02;
                   weight = 0.5, delay = 1.5, seed = 0x1234,
                   allow_self = false)
 ```
 
-`weight` and `delay` may be scalars or functions of the presynaptic index `pre`. A per-source
-function is how you give an excitatory/inhibitory split signed weights:
+Each of `weight` and `delay` takes a number, a function `f(pre)` of the source, or a function
+`f(pre, post)` of both neurons. For example, the source alone sets the sign of these weights.
 
 ```julia
 NE = 800
@@ -70,6 +72,30 @@ conn = fixed_indegree(CPU(), 1000, 1000, 20; weight = 0.5, delay = 1.5, seed = 0
 A neuron draws each source at most once, so `k` cannot exceed the number of sources. `replace = true` draws
 with replacement, so that a source can connect to the same neuron more than once; their weights add up. In
 the builder, pass `indegree = k` to [`project!`](@ref) in place of `p`.
+
+## Weights and delays per connection
+
+All four constructors call `f(pre, post)` once per connection, including repeats, in the order of
+`zip(conn.src, conn.post)`. For example, draw a weight for each connection and give connections
+from excitatory to inhibitory neurons a shorter delay.
+
+```julia
+using Random
+
+conn = let rng = Xoshiro(4)
+    fixed_indegree(CPU(), 1000, 1000, 20; seed = 1,
+                   weight = (pre, post) -> 0.1 + 0.01 * randn(rng),
+                   delay = (pre, post) -> pre ≤ 800 < post ? 1.0 : 1.5)
+end
+```
+
+`seed = 1` repeats the wiring and `Xoshiro(4)` repeats the weights. Dewdrop evaluates the pair
+functions after the source functions, first all weights and then all delays. A function
+that accepts both one and two indices gets the source alone. Use `(i, j) -> f(i, j)` to select
+the two-argument method.
+
+In [`project!`](@ref), both indices refer to the whole network. For the virtual sources of
+[`drive!`](@ref), `pre` runs from 1 to `n_ext` and `post` is the target's index in the network.
 
 ## Positions and kernels
 
@@ -121,13 +147,35 @@ conn = distance_fixed_count(CPU(), pos;
                             weight = 0.2, delay = 1.0, seed = 0x7)
 ```
 
-Both take the same `weight`/`delay` (scalar or per-source function), `sources`/`targets`,
-`allow_self` and `index_type` keywords as [`fixed_prob`](@ref); pairs with zero kernel probability
-are never selected.
+Both take the same `weight`, `delay`, `sources`, `targets`, `allow_self`, and `index_type` keywords
+as [`fixed_prob`](@ref). Pairs with zero kernel probability are never selected.
 
 Since sampling is without replacement, `count` cannot exceed the number of pairs the kernel and the
 source/target sets admit, and a request that does is an error rather than a smaller connectome. Reading
 it as a per-target in-degree, `count = K * length(targets)` needs `K ≤ length(sources)`.
+
+### Weights and delays by distance
+
+[`by_distance(f)`](@ref by_distance) gives `f` the distance used by the kernel, including any
+periodic boundaries. On this line of neurons, weights decay with distance and a spike takes
+1 ms plus the travel time at 0.3 mm/ms.
+
+```julia
+pos = line_positions(100; spacing = 0.05)    # mm
+strength(d) = 0.2 * exp(-d / 0.5)
+lag(d) = 1.0 + d / 0.3
+conn = distance_prob(CPU(), pos; kernel = box_kernel(1.0), period = (5.0,),
+                     weight = by_distance(strength), delay = by_distance(lag), seed = 1)
+```
+
+In [`project!`](@ref), `by_distance(f)` uses the positions of the populations with every rule. Give it the
+positions when calling [`fixed_prob`](@ref) or [`fixed_indegree`](@ref) yourself, since those
+constructors have none. With these two, give `by_distance` the period as well.
+
+```julia
+conn = fixed_indegree(CPU(), 100, 100, 10; weight = 0.2,
+                      delay = by_distance(lag, pos; period = (5.0,)), seed = 1)
+```
 
 ## Delays: milliseconds versus steps
 
@@ -168,7 +216,10 @@ correlate_weights!(conn, 0.05; seed = 0xABCD, jitter = 0.05)
 projection's resolved destination range automatically:
 
 ```julia
-project!(net, :E => :I, synapse; ..., adjust = correlate_weights(0.05; seed = 0xABCD))
+lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+net = network(lif, 800, 200; tspan = (0.0, 100.0))
+project!(net, :E => :I, DeltaSynapse(); p = 0.05, weight = 1.0, delay = 1.5, seed = 1,
+         adjust = correlate_weights(0.05; seed = 0xABCD))
 ```
 
 `count_empty` selects the zero-in-degree convention (default `true` reproduces BrainPy's `√max(k,1)`;

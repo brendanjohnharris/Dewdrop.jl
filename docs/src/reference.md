@@ -47,6 +47,17 @@ build
 Dewdrop.NetworkBuilder
 ```
 
+### Connection rules
+
+```@docs
+FixedProbability
+FixedIndegree
+DistanceKernel
+DistanceFixedCount
+AbstractConnectionRule
+connectome
+```
+
 ## Deferred network specs
 
 A network described once and materialised at solve time; see [building networks](guide/networks.md).
@@ -126,6 +137,7 @@ random_positions
 gaussian_kernel
 exponential_kernel
 box_kernel
+by_distance
 distance_prob
 distance_fixed_count
 ```

@@ -71,7 +71,11 @@ pages = [
         "Rate against current" => "examples/fi-curve.md",
         "Synaptic responses" => "examples/synapses.md",
         "A neuron driven by noise" => "examples/noisy-neuron.md",
+        "Firing patterns" => "examples/firing-patterns.md",
         "A balanced random network + units" => "examples/brunel.md",
+        "A cortical microcircuit" => "examples/microcircuit.md",
+        "A traveling pulse" => "examples/traveling-pulse.md",
+        "Training a small classifier" => "examples/classifier.md",
     ],
     "Performance" => [
         "Choosing a backend" => "guide/backends.md",

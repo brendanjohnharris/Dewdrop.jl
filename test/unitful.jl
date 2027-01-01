@@ -361,6 +361,22 @@ end
     @test calls[] == 2 * N * 600
 end
 
+@testitem "connection rules pass lengths, weights and delays to the connectome" tags = [:fast] setup = [UnitInputs] begin
+    using Unitful
+    nb = network(; tspan = (0.0, 10.0))
+    population!(nb, :E, UnitInputs.lif(), 4; positions = line_positions(4; spacing = 10u"μm"))
+    kernel(d::Unitful.Length) = d ≤ 10u"μm" ? 1.0 : 0.0
+    args = (; weight = 500u"μV", delay = 1500u"μs", seed = 1)
+    project!(nb, :E, DeltaSynapse(), DistanceKernel(kernel; period = (0.04u"mm",)); args...)
+    drive!(nb, :E, DeltaSynapse(), FixedIndegree(2); rate = 0.02u"kHz", n_ext = 2, args...)
+    p, d = build(nb).projections
+    @test p.conn.post == [2, 4, 1, 3, 2, 4, 1, 3]
+    @test d.synapse.rate == 20
+    for c in (p.conn, d.synapse.extconn)
+        @test c.weight == fill(0.5, 8) && c.delay == fill(1.5, 8)
+    end
+end
+
 @testitem "results with units" begin
     using Unitful, TimeseriesBase
     ms, mV, pA, nS = u"ms", u"mV", u"pA", u"nS"
@@ -487,6 +503,26 @@ end
         @test Dewdrop.to_canonical(x) ≈ y
     end
     @test_throws "no unit for a quantity of dimension" Dewdrop.to_canonical(1u"K")
+end
+
+@testitem "weights and delays by pair or distance take units" tags = [:fast] begin
+    using Unitful
+    pos = [(0u"μm",), (0.09u"mm",), (50u"μm",)]
+    w(d::Unitful.Length) = 0.002u"V" * exp(-d / 10u"μm")
+    lag(d::Unitful.Length) = 500u"μs" + d / 0.1u"m/s"
+    period = (0.1u"mm",)
+    kw = (; sources = 1:1, targets = 2:3, seed = 1)
+    spatial = distance_prob(CPU(), pos; kernel = box_kernel(60u"μm"), period, weight = by_distance(w), delay = by_distance(lag), kw...)
+    fixed = fixed_indegree(CPU(), 3, 3, 1; weight = by_distance(identity ∘ w, pos; period), delay = by_distance(lag, pos; period), kw...)
+    wire(weight, delay) = fixed_prob(CPU(), 3, 3, 1.0; weight, delay, kw...)
+    pair = wire((i, j) -> 2u"mV" * exp(-(j == 2 ? 1 : 5)), (i, j) -> (j == 2 ? 600 : 1000) * u"μs")
+    for c in (spatial, fixed, pair)
+        @test c.weight ≈ 2 .* exp.([-1, -5])
+        @test c.delay ≈ [0.6, 1.0]
+        @test_throws "takes weights in pA" Projection(CurrentSynapse(; τ = 1.0), c)
+    end
+    @test_throws "weights mix mV and nS" wire((i, j) -> j == 2 ? 1u"mV" : 1u"nS", 1)
+    @test_throws Unitful.DimensionError wire(1, (i, j) -> j == 2 ? 1u"ms" : 1u"mV")
 end
 
 @testitem "units in less common places" setup = [UnitInputs] begin
