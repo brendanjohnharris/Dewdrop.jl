@@ -37,7 +37,7 @@ end
 
 # clean float/number formatting (shortest round-trip; ASCII minus → copy-pasteable).
 # a stimulus may hold a whole table, so it shows its name, unless it holds numbers alone
-_fmt(x) = applicable(stim_point, typeof(x)) && !(x isa Union{PoissonDrive, WhiteNoise}) ? _stim_label(x) : string(x)
+_fmt(x) = applicable(stim_point, typeof(x)) && !(x isa Union{PoissonDrive, WhiteNoise{<:Number}}) ? _stim_label(x) : string(x)
 
 # thousands separators for edge counts etc.
 function _commas(n::Integer)
@@ -367,7 +367,7 @@ function Base.show(io::IO, ::MIME"text/plain", net::DewdropNetwork)
         push!(children, ("projections ($(length(projkids)))", projkids))
     end
     net.drive === nothing || push!(children, ("drive  " * _oneline(net.drive), Any[]))
-    net.noise === nothing || push!(children, ("noise  " * _oneline(net.noise), Any[]))
+    net.noise === nothing || push!(children, ("noise  " * _fmt(net.noise), Any[]))
     _push_stimuli!(children, net.stimuli)
     _print_tree(io, children)
     return nothing

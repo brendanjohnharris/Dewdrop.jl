@@ -99,11 +99,11 @@ function _respec(net::DewdropNetwork; kw...)
     model === net.model || (model = _upload_model(keep(:arch), model))
     new = _network(
         model, net.n; input = keep(:input), tspan = keep(:tspan), arch = keep(:arch),
-        schedule = keep(:schedule), drive = keep(:drive), noise = keep(:noise), subpops = keep(:subpops),
+        schedule = keep(:schedule), drive = keep(:drive), noise = get(over, :noise, nothing), subpops = keep(:subpops),
         positions = keep(:positions), projlabels = keep(:projlabels), stimuli = get(over, :stimuli, nothing),
     )
     # the projections and stimuli of a network are uploaded already, and a second upload could change them
-    uploaded(f) = f === :projections || (f === :stimuli && !haskey(over, f))
+    uploaded(f) = f === :projections || (f in (:stimuli, :noise) && !haskey(over, f))
     return DewdropNetwork((uploaded(f) ? keep(f) : getfield(new, f) for f in fieldnames(DewdropNetwork))...)
 end
 

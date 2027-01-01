@@ -73,8 +73,9 @@ A strength vector for `:I` here has 20 entries. A function for `σ` takes the ar
 `WhiteNoise((i, t) -> 0.1 * i)` for a gradient or `WhiteNoise((i, t, b) -> 0.5 * b)` for a different
 strength per [batch member](batching.md). A function of one argument gets the time in ms.
 
-The draw uses the neuron's index in the whole network. In a builder, two `WhiteNoise` or two Poisson inputs
-without a `seed` draw independently. Give both the same seed to share draws on neurons they have in common.
+The draw uses the neuron's index in the whole network. In a builder, an input without a `seed` draws independently of
+all others of its kind: `WhiteNoise`, `PoissonDrive`, or `InhomogeneousPoisson`. Give two of one kind the same seed to
+share draws on neurons they have in common.
 Inputs listed in `stimuli` of a [`DewdropNetwork`](@ref) keep the seeds they have, so give those different ones.
 Noise and Poisson events are independent even with the same seed.
 

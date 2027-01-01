@@ -98,8 +98,9 @@ All notable changes to Dewdrop.jl are documented here.
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).
 - Repeated calls to `drive!` for the whole network add their inputs. Only the last drive used to run. In a
-  builder, several `WhiteNoise`, `PoissonDrive`, or `InhomogeneousPoisson` inputs without a `seed` draw
-  independently. They used to draw alike. The first keeps its draws (#58).
+  builder, a `WhiteNoise`, `PoissonDrive`, or `InhomogeneousPoisson` without a `seed` draws independently of the
+  others of its kind. Several used to draw alike. The first keeps its draws, unless another was given `seed = 0`.
+  `drive!(nb, nothing)` after an input is refused, since it can no longer replace the input (#58).
 - A `SynapticInput` evaluates its stimulus once per neuron and step, and no longer twice for a dual-exponential
   synapse on `Serial` and `Turbo` (#22).
 - `@neuron` defines `Dewdrop.threshold_voltage` for a threshold such as `V ≥ Vθ`, so these models train without a

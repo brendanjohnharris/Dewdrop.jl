@@ -344,6 +344,7 @@ Base.@constprop :aggressive function _init(
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
     _check_clocks(stimuli, prob.projections, tspan[1], dt)
+    _check_noise(prob)
     foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(

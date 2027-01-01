@@ -253,7 +253,14 @@ whole network (`:all`, the default). Repeated calls add their inputs. See [`stim
 """
 drive!(nb::NetworkBuilder, drive) = drive!(nb, :all, drive)
 function drive!(nb::NetworkBuilder, target::Symbol, drive)
-    if target === :all && (drive === nothing || (nb.drive === nothing && drive isa PoissonDrive))
+    before = Any[nb.drive, nb.stimuli...]
+    if drive === nothing
+        any(s -> _untargeted(s) isa Union{WhiteNoise, PoissonDrive}, before) &&
+            throw(ArgumentError("drive!(nb, nothing) cannot take back an input, since repeated calls add up. Leave out the call that added it."))
+        return nb
+    end
+    # The draws of an input without a seed depend on those before it, and `nb.drive` counts as the first.
+    if target === :all && nb.drive === nothing && drive isa PoissonDrive && (drive.seeded || !any(s -> _untargeted(s) isa PoissonDrive, before))
         nb.drive = drive
         return nb
     end
@@ -373,7 +380,10 @@ stim_point(::Type{<:_Targeted{S}}) where {S} = stim_point(S)
 _given(s::_Targeted) = _given(s.stimulus)
 _check_live(s::_Targeted) = _check_live(s.stimulus)
 stim_upload(s::_Targeted, arch) = _Targeted(stim_upload(s.stimulus, arch), s.targets)
-stim_validate(s::_Targeted, N, nsteps, dt) = stim_validate(s.stimulus, length(s.targets), nsteps, dt)
+function stim_validate(s::_Targeted, N, nsteps, dt)
+    issubset(s.targets, 1:N) || throw(ArgumentError("$(_stim_label(s)) names neurons of another network, which this one of $N does not have."))
+    return stim_validate(s.stimulus, length(s.targets), nsteps, dt)
+end
 @inline stim_kick(s::_Targeted, x) = x.i in s.targets ? stim_kick(s.stimulus, x) : -zero(x.dt)
 @inline function stim_noise(s::_Targeted, x)
     x.i in s.targets || return -zero(x.dt)
@@ -381,20 +391,34 @@ stim_validate(s::_Targeted, N, nsteps, dt) = stim_validate(s.stimulus, length(s.
     return stim_noise(s.stimulus, merge(x, (; i)), x.i)
 end
 
-# Direct inputs of one kind without a seed draw apart. The first keeps the draws that it has on its own, and the others
-# count down, away from the inputs through synapses, which count up from zero.
-function _seed_direct(stimuli, drive)
+# Direct inputs of one kind without a seed draw apart, and apart from those with a seed. The first keeps the draws that it
+# has on its own, unless another was given its seed. The others count down, away from the inputs through synapses.
+function _seed_direct(drive, stimuli)
+    inputs = Any[drive, stimuli...]
+    taken = Set((nameof(typeof(d)), d.seed) for d in map(_untargeted, inputs) if d isa _Random && d.seeded)
     others = Dict{Symbol, Int}()
-    unseeded(d) = d isa Union{WhiteNoise, PoissonDrive, InhomogeneousPoisson} && !d.seeded
-    count!(d) = (k = get(others, nameof(typeof(d)), 0); others[nameof(typeof(d))] = k + 1; k)
-    unseeded(drive) && count!(drive)
-    return map(stimuli) do s
-        d = s isa _Targeted ? s.stimulus : s
-        k = unseeded(d) ? count!(d) : 0
-        k == 0 && return s
-        return s isa _Targeted ? _Targeted(_own_seed(d, -k), s.targets) : _own_seed(d, -k)
+    for (j, s) in pairs(inputs)
+        d = _untargeted(s)
+        _unseeded(d) || continue
+        kind = nameof(typeof(d))
+        k = get(others, kind, 0)
+        own = k == 0 ? d : _own_seed(d, -k)
+        while (kind, own.seed) in taken
+            k += 1
+            own = _own_seed(d, -k)
+        end
+        others[kind] = k + 1
+        inputs[j] = s isa _Targeted ? _Targeted(own, s.targets) : own
     end
+    return first(inputs), inputs[2:end]
 end
+const _Random = Union{WhiteNoise, PoissonDrive, InhomogeneousPoisson}
+_untargeted(s) = s
+_untargeted(s::_Targeted) = s.stimulus
+_unseeded(s) = s isa _Random && !s.seeded
+# The range of a population. A stimulus of another network has one already.
+_resolve_targets(reg, s) = s
+_resolve_targets(reg, s::_Targeted{<:Any, Symbol}) = _Targeted(s.stimulus, _subrange(reg, s.targets))
 
 """
     stimulate!(nb, stimulus) -> nb
@@ -405,7 +429,7 @@ Attach an external stimulus (a [`FunctionalCurrent`](@ref), [`TimedArray`](@ref)
 with each other and with the populations' `input`, and are folded in at [`build`](@ref).
 For [`WhiteNoise`](@ref) and [`PoissonDrive`](@ref), name a population as `target` to drive
 only those neurons. A vector or function of noise strengths counts from 1 in that population.
-Inputs of one kind that were given no `seed` draw independently.
+An input without a `seed` draws independently of all others of its kind.
 See the [Inputs & stimuli](@ref) guide.
 """
 function stimulate!(nb::NetworkBuilder, stimulus)
@@ -591,9 +615,8 @@ function _build_network(
     isempty(names) && throw(ArgumentError("network has no populations: add them with `population!`"))
     N = sum(sizes)
     reg = merge((all = 1:N,), _registry(names, sizes))   # include the implicit :all so projections can target it
-    stimuli = map(_seed_direct(stimuli, drive)) do s
-        s isa _Targeted ? _Targeted(s.stimulus, _subrange(reg, s.targets)) : s
-    end
+    drive, stimuli = _seed_direct(drive, stimuli)
+    stimuli = map(s -> _resolve_targets(reg, s), stimuli)
     model = _combine_models(models, sizes, arch)
     T = float_type(model)
     in_ = input === nothing ? _combine_inputs(inputs, sizes, T) : input

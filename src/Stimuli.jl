@@ -483,8 +483,8 @@ export InhomogeneousPoisson
 Add an independent Gaussian increment to each neuron's membrane potential at each step.
 Give the strength `σ` in mV/√ms, as a number, a vector with one entry per neuron, or a function
 `σ(t)`, `σ(i, t)`, or `σ(i, t, b)` as in [`FunctionalCurrent`](@ref). With `Unitful`, write
-`WhiteNoise([0.67, 0.95] .* u"mV/ms^(1//2)")`. For a constant strength, the stationary variance of
-a subthreshold [`LIF`](@ref) neuron without synapses is `σ²τ/2` at any step size.
+`WhiteNoise([0.67, 0.95] .* u"mV/ms^(1//2)")`. For a constant strength, the stationary variance of a
+subthreshold [`LIF`](@ref) neuron that receives a constant current alone is `σ²τ/2` at any step size.
 
 The seed, step, neuron index in the network, and batch stream determine the draw. Two noises with the
 same seed share their draws on the neurons they have in common. Without a `seed`, a noise draws as with
@@ -500,8 +500,9 @@ _white_noise(σ, seed) = WhiteNoise(σ, domain_seed(something(seed, 0), DOMAIN_N
 WhiteNoise(σ::Number; seed = nothing) = _white_noise(float(to_noise(σ)), seed)
 function WhiteNoise(σ::AbstractVector; seed = nothing)
     values = to_noise(σ)
-    eltype(values) <: Number || all(x -> x isa Number, values) ||
+    eltype(values) <: Real || all(x -> x isa Real, values) ||
         throw(ArgumentError("WhiteNoise(σ) needs a number in mV/√ms for each neuron. Use 0 for a neuron without noise."))
+    isconcretetype(eltype(values)) || (values = mapreduce(typeof, promote_type, values; init = Bool).(values))     # a step cannot mix types
     return _white_noise(eltype(values) <: AbstractFloat ? values : float.(values), seed)
 end
 function WhiteNoise(σ; seed = nothing)

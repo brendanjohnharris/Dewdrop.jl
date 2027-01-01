@@ -185,6 +185,103 @@ end
     @test_throws r"stimulate!.*Use" stimulate!(start(), :E, ConstantCurrent(1))
 end
 
+@testitem "an input without a seed keeps its place and its own draws" tags = [:fast] setup = [Noise] begin
+    start(m = LIF(; τ = 20.0, EL = 0.0, Vθ = Inf, Vr = 0.0, R = 1.0, tref = 0.0)) = network(m, 2, 2; tspan = (0, 1))
+    V(nb) = solve(build(nb), FixedStep(1.0); progress = false).state.state.V
+    poisson(weight = 1.0; kw...) = PoissonDrive(; rate = 10.0, weight, kw...)
+    varying(weight = 1.0; kw...) = InhomogeneousPoisson(10.0; weight, kw...)
+    noise(σ = 1.0; kw...) = WhiteNoise(σ; kw...)
+    # one of zero strength changes nothing, in either order and by either verb
+    for first! in (drive!, stimulate!), target in (:all, :I)
+        one = V(first!(start(), target, poisson()))
+        @test any(!iszero, one)
+        @test V(drive!(first!(start(), target, poisson()), poisson(0.0))) == one
+        @test V(stimulate!(first!(start(), target, poisson()), poisson(0.0))) == one
+    end
+    # without a seed it differs from one that was given the seed that it would have by itself
+    for make in (poisson, varying, noise), (a, b) in ((make(; seed = 0), make()), (make(), make(; seed = 0)))
+        alone = V(stimulate!(start(), make()))
+        @test V(stimulate!(start(), make(; seed = 0))) == alone
+        both = V(stimulate!(stimulate!(start(), a), b))
+        @test !(both ≈ 2 .* alone)
+        @test both == V(stimulate!(stimulate!(start(), a), b))
+    end
+    taken = V(drive!(stimulate!(start(), poisson(; seed = 0)), poisson()))
+    @test !(taken ≈ 2 .* V(drive!(start(), poisson())))
+    # calls add up, so nothing takes an input back
+    @test all(iszero, V(drive!(start(), nothing)))
+    for input in (poisson(), noise())
+        @test_throws r"drive!\(nb, nothing\).*add up" drive!(drive!(start(), input), nothing)
+    end
+end
+
+@testitem "a population's input in another network" tags = [:fast] setup = [Noise] begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = Inf, Vr = 0.0, R = 1.0, tref = 0.0)
+    built = build(drive!(network(m, 2, 2; tspan = (0, 1)), :I, WhiteNoise([1.0, 2.0])))
+    V(net) = solve(net, FixedStep(1.0); progress = false).state.state.V
+    for n in (2, 3)
+        @test_throws r"WhiteNoise → 3:4.*does not have" V(DewdropNetwork(m, n; input = 0.0, tspan = (0, 1), stimuli = built.stimuli))
+    end
+    @test V(DewdropNetwork(m, 4; input = 0.0, tspan = (0, 1), stimuli = built.stimuli)) == V(built)
+    @test V(build(stimulate!(network(m, 2, 2; tspan = (0, 1)), only(built.stimuli)))) == V(built)
+end
+
+@testitem "batches keep and compare noise by its effect" tags = [:fast] setup = [Noise] begin
+    using Adapt, JLArrays
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = Inf, Vr = 0.0, R = 1.0, tref = 0.0)
+    struct Device <: Dewdrop.AbstractArchitecture end
+    Dewdrop.array_type(::Device) = JLArray
+    net(noise; kw...) = DewdropNetwork(m, 2; input = 0.0, tspan = (0, 1), noise, kw...)
+    V(x; kw...) = Array(solve(x, FixedStep(1.0); progress = false, kw...).state.state.V)
+    pair = solve(batch([net(WhiteNoise(1.0)), net(WhiteNoise(1.0; seed = 0))]), FixedStep(1.0); streams = [0, 0], progress = false).raw.state.state.V
+    @test pair[:, 1] == pair[:, 2] == V(net(WhiteNoise(1.0)))
+    @test_throws "differ in `noise`" solve(batch([net(WhiteNoise(1.0)), net(WhiteNoise(1.0; seed = 1))]), FixedStep(1.0))
+    # a strength that changes its own table when it moves to a device moves once
+    struct Percent{A}
+        x::A
+        Percent(x) = new{typeof(x)}(x)
+        Percent(x::JLArray) = new{typeof(x)}(x ./= 100)
+    end
+    Adapt.@adapt_structure Percent
+    (f::Percent{<:Array})(i, t) = f.x[i] / 100
+    (f::Percent)(i, t) = f.x[i]
+    on_device = net(WhiteNoise(Percent([100.0, 200.0])); arch = Device())
+    before = V(on_device)
+    batch(on_device; input = [0.0, 1.0])
+    @test V(on_device) == before ≈ V(net(WhiteNoise([1.0, 2.0])))
+end
+
+@testitem "WhiteNoise checks its strengths and the models that it reaches" tags = [:fast] setup = [Noise] begin
+    using Unitful
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = Inf, Vr = 0.0, R = 1.0, tref = 0.0)
+    # numbers of several types, and a plain zero beside a quantity
+    for (σ, T) in ((Real[1.0f0, 2.0], Float64), (AbstractFloat[1.0f0, 2.0f0], Float32), (Real[1, 2.0f0], Float32), (Real[], Float64))
+        @test WhiteNoise(σ).σ isa Vector{T}
+    end
+    @test WhiteNoise([0, 1u"mV/ms^(1//2)"]).σ == [0, 1]
+    @test_throws "number in mV/√ms" WhiteNoise([1.0 + im, 0.0])
+    @test_throws Unitful.DimensionError WhiteNoise([0u"mV", 1u"mV/ms^(1//2)"])
+    plain = DewdropNetwork(m, 3; input = [0, 1u"pA", 2], tspan = (0, 1))
+    @test plain.input == [0, 1, 2]
+    # a model without a membrane time constant, alone and as a group
+    struct NoTau <: Dewdrop.AbstractNeuronModel end
+    Dewdrop.float_type(::NoTau) = Float64
+    Dewdrop.statevars(::Type{NoTau}) = (:V, :refrac)
+    Dewdrop.membrane_step(::NoTau, V, g, i, dt) = V
+    Dewdrop.threshold(::NoTau, V) = false
+    Dewdrop.reset_value(::NoTau) = 0.0
+    Dewdrop.refractory(::NoTau) = 0.0
+    groups() = population!(population!(network(; tspan = (0, 1)), :E, m, 1), :I, NoTau(), 1)
+    for kw in ((;), (; batch = 2))
+        start(net) = init(net, FixedStep(1.0); kw...)
+        @test_throws r"time constant of NoTau.*_tau" start(DewdropNetwork(NoTau(), 1; input = 0.0, tspan = (0, 1), noise = WhiteNoise(1)))
+        @test_throws r"time constant of NoTau.*_tau" start(build(drive!(groups(), :I, WhiteNoise(1))))
+        @test start(build(drive!(groups(), :E, WhiteNoise(1)))).n == 0
+    end
+    shown = sprint(show, MIME"text/plain"(), DewdropNetwork(m, 1000; input = 0.0, tspan = (0, 1), noise = WhiteNoise(ones(1000))))
+    @test occursin("noise  WhiteNoise", shown) && length(shown) < 1000
+end
+
 @testitem "noise strengths use the population index and the batch member" begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 10.0, Vr = 0.0, R = 1.0, tref = 2.0)
     alg = FixedStep(0.1)
