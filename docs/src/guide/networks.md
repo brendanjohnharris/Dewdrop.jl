@@ -125,7 +125,8 @@ Each population's name addresses it both in [`project!`](@ref) and on the soluti
 always carries an implicit `:all` spanning the whole network. On a [`DewdropSolution`](@ref):
 
 - `sol[:E]` returns a [`SubSolution`](@ref): a lightweight view (no copy) over the subpopulation's
-  range, carrying its state and spike counts.
+  range, with its state, spike counts, positions, and [records](recording.md#Named-subpopulations). The functions that
+  read a solution take it too, as in `mua(sol[:E])`.
 - `firing_rate(sol, :E)` gives the per-unit firing rate of that subpopulation (see
   [`firing_rate`](@ref)).
 - `raster(sol; of = :E)` restricts recorded spike events to the subpopulation and rebases the neuron

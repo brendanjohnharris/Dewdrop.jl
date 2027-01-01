@@ -68,6 +68,7 @@ plot(sol)                              # bare plot → raster (via plottype)
 spikeraster(sol)                       # the same, explicitly
 spikeraster(sol; sortby = :rate)       # order neurons by firing rate (or :rev, a function, a vector)
 spikeraster!(ax, sol[:E])              # a named subpopulation only (a SubSolution)
+spikeraster!(ax, sol.record.spikes)    # a record
 ```
 
 `spikeraster` also takes plain data: flat `(times, ids)` (as returned by [`raster`](@ref)), a vector
@@ -97,7 +98,8 @@ e.g. the `(V, w)` plane of an [`AdEx`](@ref) unit.
 sol = solve(prob, FixedStep(0.1); record = (v = Trace(:V), w = Trace(:w)))
 
 traceplot(sol, :v)                     # stacked V(t) traces, one per unit
-traceplot(sol, :v; of = :E)            # restrict to a subpopulation
+traceplot(sol, :v; of = :E)            # restrict to a subpopulation, as does traceplot(sol[:E], :v)
+traceplot(sol.record.v)                # a record
 phaseplane(sol; vars = (:v, :w), neuron = 1)
 ```
 

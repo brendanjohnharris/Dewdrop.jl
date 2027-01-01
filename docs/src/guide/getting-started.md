@@ -91,7 +91,7 @@ mapping a name to a monitor). [`raster`](@ref) then unpacks the recorded events:
 ```julia
 sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(),))
 times, ids = raster(sol)              # times[k], ids[k]: the k-th spike's time and neuron
-sol.record.spikes                     # the raw recorded result
+sol.record.spikes                     # the recorded raster, a neuron × time array
 ```
 
 [`Trace`](@ref) records a state variable over time, e.g. `record = (v = Trace(:V; every = 10),)`

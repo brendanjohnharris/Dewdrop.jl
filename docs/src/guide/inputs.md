@@ -75,7 +75,7 @@ tt = range(0, 400; length = 800)
 lines!(Axis(fig[1, 1]; xlabel = "Time (ms)", ylabel = "Input current (a.u.)", title = "Stimulus"),
        tt, @. 13.0 + 11.0 * sin(2π * 0.012 * tt); color = Fathom.seohae)
 axv = Axis(fig[1, 2]; xlabel = "Time (ms)", ylabel = "Membrane potential (mV)", title = "Single neuron")
-lines!(axv, (1:size(sol.record.v.data, 2)) .* 0.1, sol.record.v.data[1, :]; color = Fathom.baikal)
+lines!(axv, sol.record.v.times, sol.record.v[1, :]; color = Fathom.baikal)
 hlines!(axv, [20.0]; color = Fathom.abyad, linestyle = :dash)                       # threshold
 spikeraster!(Axis(fig[2, 1]; xlabel = "Time (ms)", ylabel = "Neuron", title = "Population raster"), sol)
 psth!(Axis(fig[2, 2]; xlabel = "Time (ms)", ylabel = "Rate (per ms per neuron)", title = "Population rate"),
@@ -186,7 +186,7 @@ tt = range(0, 400; length = 800)
 lines!(Axis(fig[1, 1]; xlabel = "Time (ms)", ylabel = "Rate λ (a.u.)", title = "Poisson rate"),
        tt, ratefn.(tt); color = Fathom.qinghai)
 axv = Axis(fig[1, 2]; xlabel = "Time (ms)", ylabel = "Membrane potential (mV)", title = "Single neuron")
-lines!(axv, (1:size(sol.record.v.data, 2)) .* 0.1, sol.record.v.data[1, :]; color = Fathom.baikal)
+lines!(axv, sol.record.v.times, sol.record.v[1, :]; color = Fathom.baikal)
 hlines!(axv, [20.0]; color = Fathom.abyad, linestyle = :dash)
 spikeraster!(Axis(fig[2, 1]; xlabel = "Time (ms)", ylabel = "Neuron", title = "Population raster"), sol)
 psth!(Axis(fig[2, 2]; xlabel = "Time (ms)", ylabel = "Rate (per ms per neuron)", title = "Population rate"),

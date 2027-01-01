@@ -11,8 +11,19 @@ monitor:
 
 ```julia
 sol = solve(prob, FixedStep(0.1); record = (V = Trace(:V), spikes = Spikes()))
-sol.record.V.data        # a Neuron × Time matrix of membrane potentials
-sol.record.spikes.data   # a Neuron × Time boolean raster
+sol.record.V             # a Neuron × Time matrix of membrane potentials
+sol.record.spikes        # a Neuron × Time boolean raster
+```
+
+Each is a [`Record`](@ref), an array that also knows the time of each column and the neuron of each row:
+
+```julia
+using Statistics
+(; V, spikes) = sol.record
+mean(V; dims = 2)        # works as any other array
+V.times, V.neurons       # the axes
+mua(spikes; bin = 1.0)   # the analysis functions take the time step from it
+V.data                   # the plain array, for example to multiply large matrices
 ```
 
 ## Recordings over time
@@ -21,7 +32,7 @@ Each of these monitors stores samples on the network's [architecture](backends.m
 On a [`GPU`](@ref) it copies a window of up to 1,024 columns to the host at a time.
 The table gives the shapes for a single run.
 
-| monitor | records | shape of `sol.record.<name>.data` |
+| monitor | records | shape of `sol.record.<name>` |
 |---|---|---|
 | [`Trace`](@ref)`(var; of, projection, every, bin)` | a per-unit state, synaptic, or accumulator variable | `Neuron × Time` |
 | [`Spikes`](@ref)`(; of, bin)` | the spike mask, or spike counts if `bin > 1` | `Neuron × Time` (`Bool`, `UInt16`, or `UInt32`) |
@@ -116,10 +127,17 @@ Indexing a solution by a subpopulation symbol returns a [`SubSolution`](@ref), a
 sub = sol[:E]               # SubSolution over the E range
 firing_rate(sub)            # per-unit rate of E
 Dewdrop.duration(sub)       # same window as the parent
+mua(sub; bin = 1.0)         # the same as mua(sol; of = :E, bin = 1.0)
+sub.record.V                # the voltages of E
 ```
 
-[`SubSolution`](@ref) carries the subpopulation's `state` and `spike_count` views and works with
-[`firing_rate`](@ref) and [`duration`](@ref).
+[`SubSolution`](@ref) holds the subpopulation's `state`, `spike_count`, and `positions`, and its
+recorded neurons. The [analysis functions](analysis.md), the [plots](plotting.md), and `Timeseries` take it as they take a
+solution.
+
+- If a monitor recorded some of the neurons, as with `of = 1:5`, `sol[:E]` has those of them that are in `:E`.
+- A record without a neuron of `:E` is left out, so `raster(sol[:E])` reads the first [`Spikes`](@ref) that has one.
+- An [`Aggregate`](@ref) and a [`Probe`](@ref) are left out. Set `of` in the monitor inside the `Aggregate` instead.
 
 ## Labelled outputs (TimeseriesBase)
 
@@ -130,9 +148,10 @@ solution does ([`with_units`](@ref)):
 ```julia
 using TimeseriesBase
 Timeseries(sol, :V)             # a per-unit Trace → Time × Neuron
-Timeseries(sol, :V; of = :E)    # restricted to subpopulation E
+Timeseries(sol, :V; of = :E)    # restricted to subpopulation E, as is Timeseries(sol[:E], :V)
+Timeseries(sol.record.V)        # a record knows its axes
 Timeseries(sol, :rate)          # an Aggregate → a univariate Time series
-spiketrain(sol, :spikes)        # a Spikes monitor → binary Neuron × Time
+spiketrain(sol, :spikes)        # a Spikes monitor → Neuron × Time, binary unless it has a `bin`
 ```
 
 A `Population × Var` nested array (the WRCircuit `bpformat` shape) follows from passing a vector of

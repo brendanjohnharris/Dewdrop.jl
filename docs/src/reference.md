@@ -186,6 +186,7 @@ Trace
 Spikes
 Aggregate
 Probe
+Record
 ```
 
 ### On-device temporal reducers
