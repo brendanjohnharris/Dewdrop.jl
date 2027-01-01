@@ -200,8 +200,10 @@ function _check_stimulus(s)
                 "a SpikeSourceArray or PoissonSource is the synapse of a Projection."
         )
     )
+    _check_live(s)
     return s
 end
+_check_live(s) = nothing
 
 # * FunctionalCurrent / FunctionalKick / FunctionalConductance (live f)
 # Settle the call form when the user makes the stimulus. The wrappers for f(t) and f(i, t, b)
@@ -234,7 +236,44 @@ function _lift_it(f)
     takes(Int, Real) && return f                                  # a composition always preferred two arguments
     applicable(g, t) && return _Uniform(f)
     takes(Int, Real, Int) && return _PerMember(f)
-    return takes(Real) ? _Uniform(f) : f                          # a narrower f(t) must not displace an existing call
+    return takes(Real) ? _Uniform(f) : _in_unit(f, takes)         # a narrower f(t) must not displace an existing call
+end
+# A function that takes no plain number but a time with a unit, as in `f(t::Unitful.Time)`, gets the time in ms with its
+# unit. The three forms are those of a plain time.
+struct _InUnit{F, U}
+    f::F
+    unit::U
+end
+Adapt.@adapt_structure _InUnit
+@inline (u::_InUnit)(t) = u.f(t * u.unit)
+@inline (u::_InUnit)(i, t) = u.f(i, t * u.unit)
+@inline (u::_InUnit)(i, t, b) = u.f(i, t * u.unit, b)
+_lift_it(u::_InUnit) = _lift_it(u.f)                              # after a move, from the function itself
+function _in_unit(f, takes)
+    unit = _unit(Val(:ms))
+    unit === nothing && return f
+    timed(before, after) = any(T -> takes(before..., typeof(one(T) * unit), after...), _FLOATS)
+    timed((Int,), ()) && return _InUnit(f, unit)
+    timed((), ()) && return _Uniform(_InUnit(f, unit))
+    return timed((Int,), (Int,)) ? _PerMember(_InUnit(f, unit)) : f
+end
+# `t -> t > 50u"ms"` takes any `t` and so gets a plain number, with which it always throws. The compiler knows, so say
+# so before the run. Only the message depends on inference, and the function is not called.
+_check_time(f) = nothing
+_check_time(u::_Uniform) = _check_time(u.f, Float64)
+_check_time(u::_PerMember) = _check_time(u.f, Int, Float64, Int)
+_check_time(f::Function) = _check_time(f, Int, Float64)
+function _check_time(f, T...)
+    unit = _unit(Val(:ms))
+    unit === nothing && return nothing
+    timed = map(S -> S === Float64 ? typeof(1.0 * unit) : S, T)
+    Base.promote_op(f, T...) === Union{} && Base.promote_op(f, timed...) !== Union{} && throw(
+        ArgumentError(
+            "a function of time gets `t` as a plain number of ms, but this one uses it as a quantity. Type the argument, as in " *
+                "`f(t::Unitful.Time)` or `(i, t::Unitful.Time) -> …`, to get a time with a unit"
+        )
+    )
+    return nothing
 end
 @inline _call_it(f, x) = f(x.i, x.t)
 @inline _call_it(u::_PerMember, x) = u.f(x.i, x.t, x.b)
@@ -257,7 +296,8 @@ An external input current evaluated LIVE at every step from `f(t)` (space-unifor
 `itot`. The time has the number type of the network. For example, `f(t::Float32)` works in a `Float32` network
 and `f(t::Float64)` alone raises a `MethodError` there. It is a plain number of ms; the value of `f`
 may have a unit. For untyped arguments Dewdrop picks the first available
-form in the order `f(i, t)`, `f(t)`, `f(i, t, b)`. An optional third argument or `f(args...)` gets no member.
+form in the order `f(i, t)`, `f(t)`, `f(i, t, b)`. With `Unitful` loaded, a function that types its time as
+a quantity, as in `f(t::Unitful.Time)`, gets a time with a unit. An optional third argument or `f(args...)` gets no member.
 Keep `f` pure and stateless. It may use numbers and arrays. A network built for the GPU copies those that `f`
 captures to the device (write `f` in a `let` block or a function, since it does not capture global variables; a
 callable struct needs `Adapt.@adapt_structure`). For recorded / tabulated signals use [`TimedArray`](@ref); for common
@@ -412,6 +452,8 @@ _columns(
 ) = view(parent(a), js, :)
 _step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
+_check_live(s::Union{FunctionalCurrent, FunctionalKick, FunctionalConductance}) = _check_time(s.f)
+_check_live(d::InhomogeneousPoisson) = _check_time(d.rate)
 
 # Every move of a live input, to a device or another number type. It can change the type of the function and so
 # the methods it has; only then is the call form settled again.

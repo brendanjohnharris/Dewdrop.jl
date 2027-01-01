@@ -72,7 +72,8 @@ plain number is always in the unit of the table.
 - **Arrays and functions take units too:** parameters, inputs, and starting voltages per neuron, the values of a
   [`batch`](@ref), weights and delays as functions of the source, and tables of inputs.
 - **Lengths** become μm: positions, `period`, and the width of a [`gaussian_kernel`](@ref). Plain lengths may be in any
-  one unit, since only their ratios matter; do not mix them with lengths that have a unit.
+  one unit, since only their ratios matter; do not mix them with lengths that have a unit. A kernel of your own gets
+  the distance in μm as a plain number, or with its unit if it types it: `kernel = (d::Unitful.Length) -> …`.
 - **White noise** is in mV/√ms: [`WhiteNoise`](@ref)`(2u"mV/ms^(1//2)")`.
 - **The steepness** `β` of [`Differentiable`](@ref) is in 1/mV.
 - **Counts of steps** have no unit, such as `every`, `bin`, and `transient` of a monitor, or [`steps`](@ref)`(5)`.
@@ -93,20 +94,24 @@ Plain weights are not checked, nor is the unit of the weights for a synapse mode
 
 ### Functions of time
 
-The value of a function may have a unit. Its argument `t` is a plain number of ms, so give it a unit inside the function
-if you need one:
+The signature of a function says what time it gets. An argument typed as `Unitful.Time` gets a time with a unit, and any
+other gets a plain number of ms. The value may have a unit in both cases:
 
 ```julia
-FunctionalCurrent(t -> t > 50 ? 0.2u"nA" : 0.0u"nA")
-FunctionalCurrent(t -> 0.2u"nA" * exp(-t * u"ms" / 1u"s"))
+FunctionalCurrent(t -> t > 50 ? 0.2u"nA" : 0.0u"nA")                     # 50 ms, as a plain number
+
+decay(t::Unitful.Time) = 0.2u"nA" * exp(-t / 1u"s")
+FunctionalCurrent(decay)
+FunctionalKick((i, t::Unitful.Time) -> t > 50u"ms" ? i * 0.01u"mV" : 0.0u"mV")
 ```
 
-The step converts the value, which costs nothing if it is already in the unit of the table.
+A function with a method for each, such as `f(t::Real)` and `f(t::Unitful.Time)`, gets the plain number. The step
+converts the value, which costs nothing if it is already in the unit of the table.
 
 ### `@neuron` models
 
-The defaults of a model from [`@neuron`](@ref) may have units. A default written with a unit fixes the dimension of its
-parameter, and so does one that builds on such defaults, like `Vθ` below. Any other parameter takes a quantity of any of
+The defaults of a model from [`@neuron`](@ref) may have units. A default with a unit fixes the dimension of its
+parameter, also if it builds on other defaults, like `Vθ` below. Any other parameter takes a quantity of any of
 the dimensions in the table. The expressions of the model compute with plain numbers.
 
 ```julia

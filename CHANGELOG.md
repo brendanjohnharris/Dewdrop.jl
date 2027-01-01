@@ -10,10 +10,12 @@ All notable changes to Dewdrop.jl are documented here.
   of a batch, models from `@neuron` and their defaults, starting voltages (`v0`), the edges of a `SparseCSR`, the
   amplitudes and limits of `STDP`, `WhiteNoise`, all time-varying stimuli and the values of their functions, the `rate`
   of a `PoissonSource`, positions, kernels, `correlate_weights`, and the arguments of the analysis functions (#67).
+- A function of time that types its argument, as in `f(t::Unitful.Time)` or `f(i, t::Unitful.Time)`, gets a time with a
+  unit, and a kernel `f(d::Unitful.Length)` gets a distance with a unit (#67).
 - `with_units(sol)` attaches `Unitful` units to the results of a run. `firing_rate`, `raster`, and the other functions
   that read a solution then return quantities (#67).
 - `fixed_indegree` gives every target exactly `k` inputs, as does `project!(…; indegree = k)` in place of `p`. Each
-  source connects to a target at most once, unless `allow_repeats = true` (#65).
+  source connects to a target at most once, unless `replace = true` (#65).
 - `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
   group can have its own trained parameters (#24).
 - `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.

@@ -499,10 +499,14 @@ end
             pA, mV, nS, kHz = q(T(70), u"pA"), q(T(0.05), u"mV"), q(T(0.5), u"nS"), q(T(1), u"kHz")
             m = LIF(; τ = T(20), EL = T(-70), Vθ = T(-50), Vr = T(-60), R = T(0.1), tref = T(2))
             through = SynapticInput(CurrentSynapse(; τ = T(5)), FunctionalKick((i, t) -> at(pA, t) * i / 1000), 3:40)
+            length, late = q(T(1000), u"ms"), q(1, u"ms") isa Quantity ? T(0.02055)u"s" : T(20.55)      # `late` is between two steps
+            ramp = length isa Quantity ? FunctionalCurrent((i, t::Unitful.Time) -> ifelse(t > late, pA * (t / length), zero(pA))) :
+                FunctionalCurrent((i, t) -> ifelse(t > late, pA * (t / length), zero(pA)))
             return DewdropNetwork(
                 m, N; input = T(150), tspan = (T(0), T(60)), arch, projection = through, stimuli = (
                     FunctionalCurrent(t -> at(pA, t)), FunctionalKick((i, t) -> mV * i / 10), FunctionalConductance(t -> at(nS, t); Erev = q(0, u"mV")),
                     InhomogeneousPoisson(t -> at(kHz, t); weight = mV, seed = 5), TimedArray(fill(pA, 600)),
+                    ramp,
                 )
             )
         end
