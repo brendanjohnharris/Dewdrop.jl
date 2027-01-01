@@ -20,12 +20,9 @@ Whether `model` generates its own events for neurons it names itself (the `extco
 `targets`) rather than from the network's spikes: [`PoissonSource`](@ref), [`SpikeSourceArray`](@ref) and
 [`SynapticInput`](@ref) do, every ordinary synapse does not.
 
-Every path that has to treat the two differently derives from this one method, so a new source model
-declares the fact once. Plasticity refuses to wrap one (the wrapper would hide the event generator from
-the pre-step, silently killing the drive), and block-diagonal batching refuses to share one across
-members (its targets are member-local indices, so members 2..B would be left undriven). The
-offset itself cannot be derived and needs a per-type `_offset_synapse`; test/blockbatch.jl checks that
-every source model has one.
+Plasticity on a source needs the source's own connections and spikes. Block-diagonal batching
+keeps a separate source per member because its target indices belong to that member. Each
+source model needs an `_offset_synapse` method to shift the indices into the block.
 """
 is_source_synapse(::AbstractSynapseModel) = false
 

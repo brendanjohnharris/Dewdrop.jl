@@ -23,15 +23,15 @@ struct _ConnSpec <: _ProjSpec      # `project!`: connections from `src` to `dst`
     adjust::Any
     plasticity::Any
 end
-struct _SourceSpec <: _ProjSpec    # `drive!(nb, target, synapse; rate, …)`: virtual sources with connections of their own
+struct _SourceSpec <: _ProjSpec    # virtual sources with connections of their own
     dst::Symbol
     synapse::Any
     rule::AbstractConnectionRule
     kw::NamedTuple
     adjust::Any
-    rate::Any
+    plasticity::Any
     n_ext::Int
-    fire_seed::UInt64
+    firing::Union{NamedTuple, AbstractMatrix}    # Poisson parameters or spikes by source and step
 end
 struct _InputSpec <: _ProjSpec     # `drive!(nb, target, synapse, stimulus)`
     dst::Symbol
@@ -40,7 +40,7 @@ struct _InputSpec <: _ProjSpec     # `drive!(nb, target, synapse, stimulus)`
 end
 # The name of the source that the network and its solution show.
 _source_name(spec::_ConnSpec) = spec.src
-_source_name(::_SourceSpec) = :poisson
+_source_name(spec::_SourceSpec) = spec.firing isa AbstractMatrix ? :replay : :poisson
 _source_name(::_InputSpec) = :input
 
 """
@@ -262,32 +262,37 @@ function drive!(nb::NetworkBuilder, target::Symbol, drive)
 end
 
 """
-    drive!(nb, target, synapse, rule; rate, n_ext, weight=1.0, delay=1.0, seed=nothing, fire_seed=nothing, adjust=nothing, index_type=Int) -> nb
-    drive!(nb, target, synapse; rate, n_ext, p, …) -> nb
+    drive!(nb, target, synapse, connections; rate, n_ext, weight=1.0, delay=1.0,
+           seed=nothing, fire_seed=nothing, plasticity=nothing, adjust=nothing, index_type=Int) -> nb
+    drive!(nb, target, synapse, connections; spikes, …) -> nb
+    drive!(nb, target, synapse; p, …) -> nb
 
-Connect `n_ext` virtual Poisson sources firing at `rate` Hz to `target` through `synapse`.
-Use [`FixedIndegree`](@ref) for a fixed number of inputs per neuron, [`FixedProbability`](@ref)
+Connect virtual sources to `target` through `synapse`. Give `n_ext` and `rate` in Hz for
+[`PoissonSource`](@ref), or a Boolean matrix `spikes` (one row per source, one column per
+step) for [`SpikeSourceArray`](@ref). Replay takes no `rate` or `fire_seed`.
+
+Choose `connections` with [`FixedIndegree`](@ref) for a fixed number of inputs per neuron, [`FixedProbability`](@ref)
 (`p` in the short form), or a custom [`AbstractConnectionRule`](@ref). Virtual sources have no
 positions and are distinct from every target, even one with the same index.
 
-[`build`](@ref) adds a [`PoissonSource`](@ref) projection. As in [`project!`](@ref), `adjust`
-can change the connectome before it moves to the device. Each source sends the same spikes
+As in [`project!`](@ref), `plasticity` attaches [`STDP`](@ref) or [`STD`](@ref) to the connections,
+and `adjust` can change the connectome before it moves to the device. Each source sends the same spikes
 to all its targets and all members of a batch. For events drawn anew for each neuron and
 member, pass a stimulus as the fourth argument.
 
-`seed` keys the wiring and `fire_seed` the firing. Each drive without a `seed` gets one
+`seed` keys the wiring and `fire_seed` the Poisson spikes. Each drive without a `seed` gets one
 from its position among the drives of `nb`. The default `fire_seed` is `seed`. Drives with
 the same `fire_seed` and `rate` share their external spikes.
 """
 function drive!(
-        nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, rule::AbstractConnectionRule;
-        rate, n_ext::Integer, weight = nothing, delay = nothing, seed = nothing, fire_seed = nothing,
-        adjust = nothing, index_type = nothing, p = nothing
+        nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, connections::AbstractConnectionRule;
+        rate = nothing, n_ext = nothing, spikes = nothing, weight = nothing, delay = nothing, seed = nothing,
+        fire_seed = nothing, plasticity = nothing, adjust = nothing, index_type = nothing, p = nothing
     )
     p === nothing || throw(ArgumentError("drive! got a rule and `p`. Omit `p` or pass only `p` for fixed probability."))
-    rule isa _DistanceRule && throw(
+    connections isa _DistanceRule && throw(
         ArgumentError(
-            "drive! cannot use $(nameof(typeof(rule))) because virtual sources have no positions. " *
+            "drive! cannot use $(nameof(typeof(connections))) because virtual sources have no positions. " *
                 "Use FixedProbability or FixedIndegree."
         )
     )
@@ -295,14 +300,29 @@ function drive!(
         ArgumentError("drive! cannot use `by_distance` because virtual sources have no positions. Use a number, `f(pre)` or `f(pre, post)`.")
     )
     seed === nothing && (seed = _drive_seed(count(s -> s isa _SourceSpec, nb.projspecs)))
-    fire_seed = something(fire_seed, seed) % UInt64
+    if spikes === nothing
+        rate !== nothing && n_ext isa Integer || throw(
+            ArgumentError("drive! needs `rate` and an integer `n_ext` for Poisson sources, or a matrix `spikes` for replay.")
+        )
+        firing = (; rate, seed = something(fire_seed, seed) % UInt64)
+    else
+        spikes isa AbstractMatrix{Bool} || throw(ArgumentError("drive! needs a Boolean matrix `spikes` with one row per source and one column per step."))
+        rate === nothing && fire_seed === nothing || throw(ArgumentError("drive! replays `spikes` as given. Omit `rate` and `fire_seed`."))
+        n_ext === nothing || n_ext == size(spikes, 1) || throw(
+            DimensionMismatch("drive! got `n_ext = $n_ext` but `spikes` has $(size(spikes, 1)) rows. Omit `n_ext` to use every row.")
+        )
+        n_ext = size(spikes, 1)
+        firing = spikes
+    end
     seed = seed % UInt64 ⊻ 0x243f6a8885a308d3     # wiring stream, independent of the per-step firing stream
     args = (; weight = something(weight, 1.0), delay = something(delay, 1.0), seed, index_type = something(index_type, Int))
-    push!(nb.projspecs, _SourceSpec(target, synapse, rule, args, adjust, rate, Int(n_ext), fire_seed))
+    push!(nb.projspecs, _SourceSpec(target, synapse, connections, args, adjust, plasticity, Int(n_ext), firing))
     return nb
 end
 drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel; p::Real, kw...) =
     drive!(nb, target, synapse, FixedProbability(p); kw...)
+drive!(::NetworkBuilder, ::Symbol, ::AbstractSynapseModel, rule::AbstractPlasticityRule; kw...) =
+    throw(ArgumentError("drive! got $(nameof(typeof(rule))) as the connection rule. Pass it as `plasticity` and choose connections with `p` or a rule such as FixedIndegree(k)."))
 
 """
     drive!(nb, target, synapse, stimulus) -> nb
@@ -498,12 +518,14 @@ function _build_projection(spec::_ConnSpec, reg::NamedTuple, positions, arch, N:
     return Projection(spec.synapse, conn; spec.plasticity)
 end
 
-# The wiring lives in the PoissonSource. An empty outer connectome keeps network spikes out of the drive.
+# An empty outer connectome keeps network spikes out of the drive.
 function _build_projection(spec::_SourceSpec, reg::NamedTuple, positions, arch, N::Int)
     targets = _subrange(reg, spec.dst)
     neurons = (; npre = spec.n_ext, npost = N, sources = 1:spec.n_ext, targets, positions = nothing, external = true)
     extconn = _build_connectome(spec, neurons, arch)
-    return Projection(PoissonSource(spec.synapse, extconn; spec.rate, seed = spec.fire_seed), _empty_csr(arch, N))
+    source = spec.firing isa AbstractMatrix ? SpikeSourceArray(spec.synapse, extconn, spec.firing) :
+        PoissonSource(spec.synapse, extconn; spec.firing...)
+    return Projection(source, _empty_csr(arch, N); spec.plasticity)
 end
 
 # Apply the post-build `adjust` hook, accepting either a 2-arg `(conn, ctx)` adjuster (given the resolved
