@@ -42,6 +42,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- `Differentiable(; β)` refuses a steepness that is not positive and finite, which gave useless gradients without an error.
+- If the constructor of a model rejects a value of a sweep or a `Heterogeneous` parameter, its own error is shown, not
+  the advice to define `Dewdrop.rebuild`.
 - `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).

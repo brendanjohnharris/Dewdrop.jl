@@ -232,6 +232,10 @@
         other = Schedule(:deliver, :integrate, :threshold, :propagate, :record)
         net = DewdropNetwork(Heterogeneous(m; τ = [15.0]), 1; input = 0, tspan = (0, 1), schedule = other)
         @test_throws "canonical schedule" init(net, FixedStep(0.1); backend = Differentiable())
+        for β in (0, -1, NaN, Inf)
+            @test_throws "positive and finite" Differentiable(; β)
+            @test_throws "positive and finite" Differentiable(float(β))
+        end
     end
 end
 
