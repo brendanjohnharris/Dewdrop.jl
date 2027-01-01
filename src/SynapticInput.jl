@@ -58,7 +58,7 @@ function _check_synapse(s::SynapticInput, N, nsteps, dt)
         throw(ArgumentError("a SynapticInput has targets $(s.targets), but the network has neurons 1:$N"))
     return stim_validate(s.stimulus, N, nsteps, dt)
 end
-_check_clock(s::SynapticInput, t0, dt) = _check_clock(s.stimulus, t0, dt)
+_check_clock(s::SynapticInput, run...) = _check_clock(s.stimulus, run...)
 
 # The state of a single or batched run: that of the wrapped synapse, whose delay ring stays empty, and the stimulus.
 struct SynapticInputState{IS <: AbstractSynapseState, ST, C, BUF} <: AbstractSynapseState

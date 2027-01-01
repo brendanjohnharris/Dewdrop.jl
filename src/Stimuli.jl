@@ -348,16 +348,17 @@ A precomputed, time-varying input read live by step index: `data` is a length-`n
 or an `N × nsteps` matrix (per neuron), applied at the `as` point (`:current` → `itot`, `:kick` → `v`). Use
 for recorded / tabulated signals; for closed-form signals prefer [`FunctionalCurrent`](@ref).
 
-A regularly sampled time series of TimeseriesBase can be passed directly. `init` refuses one whose sampling period is
-not the `dt` of the run, or that starts at another time. The first sample may lie one step after the start of the
-run, as in a recording. `TimedArray(collect(series))` drops the times, and plays one sample per step.
+A time series of TimeseriesBase can be passed directly, with time as either dimension. One with irregular times is
+refused, and `init` refuses one whose sampling period is not the `dt` of the run, or that starts at another time. The
+first sample may lie one step after the start of the run, as in a recording. A plain array plays one sample per step.
 """
 struct TimedArray{P, A, C} <: AbstractStimulus
     data::A
     given::WeightKind     # of kicks, whose unit depends on the synapse that they pass through, if any
     clock::C              # the start and the sampling period of a time series (ms), or `nothing`
-    TimedArray{P}(data, given = any_weight, clock = nothing) where {P} = new{P, typeof(data), typeof(clock)}(data, given, clock)
+    TimedArray{P}(data, given, clock) where {P} = new{P, typeof(data), typeof(clock)}(data, given, clock)
 end
+TimedArray{P}(data) where {P} = TimedArray(data; as = P)
 _given(ta::TimedArray) = ta.given
 function TimedArray(data; as::Symbol = :current)
     # unchecked, `as` becomes a type parameter matching no application point, so the stimulus is a
@@ -365,7 +366,7 @@ function TimedArray(data; as::Symbol = :current)
     as in (:current, :kick) ||
         throw(ArgumentError("TimedArray `as` must be :current or :kick (got :$as)"))
     plain = as === :kick ? to_weight(data) : to_current(data)
-    return TimedArray{as}(plain, as === :kick ? _weight_kind(data) : any_weight)
+    return TimedArray{as}(plain, as === :kick ? _weight_kind(data) : any_weight, nothing)
 end
 Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = TimedArray{P}(adapt(to, ta.data), ta.given, ta.clock)
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
@@ -389,27 +390,26 @@ function stim_validate(ta::TimedArray, N, nsteps, dt)
     return nothing
 end
 _step_limit(ta::TimedArray, nsteps) = size(ta.data)[end]
-# A table is read one column per step, so a time series has to keep time with the run that starts at `t0`.
-_check_clock(s, t0, dt) = nothing
-function _check_clock(ta::TimedArray{<:Any, <:Any, <:Tuple}, t0, dt)
+# A table is read one column per step, so a time series has to keep time with the run from `t0`, but for rounding.
+_check_clock(s, t0, dt, nsteps) = nothing
+function _check_clock(ta::TimedArray{<:Any, <:Any, <:Tuple}, t0, dt, nsteps)
     start, period = ta.clock
-    drift = min(1.0e-3, 0.5 / size(ta.data)[end])             # less than half a step by the end
-    isapprox(period, dt; rtol = drift) || throw(
-        ArgumentError(
-            "the time series of a TimedArray has a sample every $period ms, but the run a step every $dt ms. " *
-                "Resample the series, or pass `TimedArray(collect(series))` to play one sample per step"
-        )
+    advice = "or pass a plain array, with a row per neuron and a column per step, to play one sample per step"
+    isapprox(period, dt; rtol = clamp(0.5 / nsteps, 5.0e-7, 1.0e-5)) || throw(
+        ArgumentError("the time series of a TimedArray has a sample every $period ms, but the run a step every $dt ms. Resample the series, $advice")
     )
-    -dt / 2 < start - t0 < 3dt / 2 || throw(
+    late = start - t0
+    min(abs(late), abs(late - dt)) ≤ dt / 100 + 2 * eps(Float32(start)) || throw(
         ArgumentError(
-            "the time series of a TimedArray starts at $start ms, but the run at $t0 ms. Cut the series to the window of " *
-                "the run, or pass `TimedArray(collect(series))` to play it from its first sample"
+            "the time series of a TimedArray starts at $start ms, but the run at $t0 ms. Cut the series to the window of the run, $advice"
         )
     )
     return nothing
 end
-_check_clocks(stimuli, projections, t0, dt) =
-    (foreach(s -> _check_clock(s, t0, dt), stimuli); foreach(p -> _check_clock(p.synapse, t0, dt), projections))
+_check_clocks(stimuli, projections, run...) =
+    (foreach(s -> _check_clock(s, run...), stimuli); foreach(p -> _check_clock(p.synapse, run...), projections))
+# A table of a stimulus that keeps no times. The TimeseriesBase extension refuses a time series.
+_untimed(what, table) = table
 export TimedArray
 
 # * InhomogeneousPoisson (:kick, per-neuron / time-varying rate)
@@ -445,7 +445,7 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
 end
 InhomogeneousPoisson(rate, weight, seed, given = any_weight) = InhomogeneousPoisson(rate, weight, seed, given, true)
 function InhomogeneousPoisson(rate; weight, seed = nothing)
-    r = rate isa Number ? float(to_rate(rate)) : rate isa AbstractArray ? to_rate(rate) : _lift_it(rate)
+    r = rate isa Number ? float(to_rate(rate)) : rate isa AbstractArray ? to_rate(_untimed("InhomogeneousPoisson", rate)) : _lift_it(rate)
     key = domain_seed(something(seed, 0), DOMAIN_INHOMPOISSON)
     return InhomogeneousPoisson(r, float(to_weight(weight)), key, _weight_kind(weight), seed !== nothing)
 end

@@ -85,7 +85,7 @@
             @test solve(prob, FixedStep(0.1); step = :auto).spike_count == solve(prob, FixedStep(0.1)).spike_count
             @test_throws Exception init(prob, FixedStep(0.1); step = :bogus)
             @test_logs (:warn, r"`step = :serial` is deprecated.*backend") match_mode = :any init(prob, FixedStep(0.1); step = :serial)
-            for backend in (Differentiable(), Serial())
+            for backend in (Differentiable(), Serial(), Dewdrop.Auto())
                 @test_throws r"`step = :serial` and `backend = .*Give `backend` alone" init(prob, FixedStep(0.1); backend, step = :serial)
             end
         end

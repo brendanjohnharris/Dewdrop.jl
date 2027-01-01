@@ -131,6 +131,7 @@ export SpikeSourceArray
 is_source_synapse(::SpikeSourceArray) = true
 _given(s::Union{PoissonSource, SpikeSourceArray}) = _given(s.extconn)
 
+_check_clock(s::SpikeSourceArray, run...) = (_untimed("SpikeSourceArray", s.spikes); nothing)
 # `_synprestep!` reads column `n + 1` every step, so a pattern shorter than the run is a BoundsError
 # deep in the loop. Say so at init instead, as `stim_validate` does for TimedArray.
 function _check_synapse(s::SpikeSourceArray, N, nsteps, dt)
