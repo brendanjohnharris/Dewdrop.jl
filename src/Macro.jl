@@ -36,7 +36,8 @@ For each variable in `@state` besides `V` and `refrac`, give one assignment such
 `@step u = u * exp(-dt / τu)`. Each step can read the parameters, the state, `dt`, `gtot`
 and the total current `I`. Steps run in order before the voltage step. Use the new values
 in `@asymptote`. Optional assignments such as `@jump u = u + b` run in order at a spike,
-before `@reset`, and read the state and the parameters. For another order, write [`step_state`](@ref) and [`spike_state`](@ref) directly.
+before `@reset`, and read the state and the parameters. For another order, write
+[`step_state`](@ref) and [`spike_state`](@ref) directly.
 
 The hook expressions compute with plain numbers in Dewdrop's [units](@ref Units). With `Unitful` loaded, a default such
 as `τ = 20.0u"ms"` and the values given to the constructor may have units; a parameter whose default has a unit refuses
@@ -138,7 +139,7 @@ macro neuron(name, block)
             k in extra || throw(ArgumentError("@neuron $name needs a further variable from @state in `$hook $ex`. Use @reset for V."))
             k in seen && throw(ArgumentError("@neuron $name has two $hook lines for $k. Combine them in one assignment."))
             push!(seen, k)
-            absent = filter(x -> _mentions(ex.args[2], (x,)), hook == "@step" ? [:itot] : [:dt, :gtot, :itot, :I])
+            absent = filter(x -> _mentions(ex.args[2], (x,)), setdiff(hook == "@step" ? [:itot] : [:dt, :gtot, :itot, :I], params))
             isempty(absent) || throw(
                 ArgumentError("@neuron $name cannot read $(join(absent, ", ")) in `$hook $ex`. " * (hook == "@step" ? "The total current is `I`." : "A jump has the state and the parameters alone."))
             )

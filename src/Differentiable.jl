@@ -55,7 +55,7 @@ end
 @inline _jumped(m, cell, free) = free ? map(oftype, cell, spike_state(m, cell)) : cell
 
 # Fractional spikes for finite differences: value and derivative agree, so keep the precision of wider inputs.
-@inline _rounded(::FractionalSpikes, cell, next) = map((x, y) -> convert(promote_type(typeof(x), typeof(y)), y), cell, next)
+@inline _rounded(::FractionalSpikes, m, cell, next) = map((x, y) -> convert(promote_type(typeof(x), typeof(y)), y), cell, next)
 @inline function _reset(rule::FractionalSpikes, m, cell, r, dt)
     r = _soft_tick(r, dt)
     free = r ≤ zero(r)
