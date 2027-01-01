@@ -2,41 +2,24 @@
 #=
 exec julia +1.12 --project="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/test" "${BASH_SOURCE[0]}" "$@"
 =#
-# Aggregate + compare every simulator's output. MODULAR: it discovers each subdirectory that contains
-# an `out/performance.csv` (dewdrop/, brian/, brainpy/, … and any future nest/, neuron/), so adding a
-# simulator is just dropping in its directory + data: no change here. It (1) VERIFIES every
-# simulator ran the same problem (identical connectome `nedges`; statistically-matching rate / CV-ISI),
-# and (2) PLOTS the SCALING of wall time and memory vs network size N across CPU and GPU backends.
-#
-#   ./compare_simulators.jl            # read all <sim>/out, verify + plot to out/comparison.pdf
-#
-# Each simulator is run separately first (e.g. `dewdrop/run.jl`, `brian/run.py`, `brainpy/run.py`).
+# Read each simulator's CSVs, check its correctness run, then plot the size sweep.
 
 using DelimitedFiles
 using Printf
 using CairoMakie
 using Fathom
+include("connectome.jl")
 
 const HERE = @__DIR__
 set_theme!(fathom())
 
-# discover simulator directories (those with out/performance.csv)
-function simulator_dirs()
-    dirs = String[]
-    for d in readdir(HERE; join = true)
-        isdir(d) && isfile(joinpath(d, "out", "performance.csv")) && push!(dirs, d)
-    end
-    return sort(dirs)
-end
-
-# load performance (simulator, backend, device, N, wall_s, mem_mb) + values (N, rate, cv, nedges)
 struct Series
     sim::String; backend::String; device::String; Ns::Vector{Int}; wall::Vector{Float64}; mem::Vector{Float64}
 end
 
-function load_performance()
+function load_performance(dirs)
     series = Dict{Tuple{String, String, String}, Series}()
-    for d in simulator_dirs()
+    for d in dirs
         raw = readdlm(joinpath(d, "out", "performance.csv"), ','; skipstart = 1)
         for i in 1:size(raw, 1)
             sim, bk, dev = string(raw[i, 1]), string(raw[i, 2]), string(raw[i, 3])
@@ -53,114 +36,126 @@ function load_performance()
     return collect(values(series))
 end
 
-function load_values()
-    vals = Dict{String, Any}()
-    for d in simulator_dirs()
-        f = joinpath(d, "out", "values.csv")
-        isfile(f) || continue
-        raw = readdlm(f, ','; skipstart = 1)
-        vals[basename(d)] = (N = Int(raw[1, 1]), rate = Float64(raw[1, 2]), cv = Float64(raw[1, 3]), nedges = Int(raw[1, 4]))
-    end
-    return vals
+function load_values(dir)
+    path = joinpath(dir, "out", "values.csv")
+    isfile(path) || error("Missing $path. Run $(basename(dir)) again.")
+    rows = readlines(path)
+    length(rows) == 2 || error("Expected one correctness run in $path. Run $(basename(dir)) again.")
+    header, row = rows
+    header == "N,rate_hz,cv_isi,nedges,checksum" || error("Expected a checksum in $path. Run $(basename(dir)) again.")
+    N, rate, cv, nedges, checksum = split(row, ',')
+    return (; N = parse(Int, N), rate = parse(Float64, rate), cv = parse(Float64, cv), nedges = parse(Int, nedges), checksum)
 end
 
-# (1) verify: same connectome (nedges) + statistically-matching rate / CV-ISI
-function verify(vals)
-    println("="^66)
-    println("Same-simulation check (N = $(isempty(vals) ? "?" : first(values(vals)).N))")
-    println("="^66)
-    @printf("%-12s %8s %10s %8s\n", "simulator", "nedges", "rate(Hz)", "CV-ISI")
-    for (name, v) in sort(collect(vals); by = first)
-        @printf("%-12s %8d %10.1f %8.2f\n", name, v.nedges, v.rate, v.cv)
+function verify(dirs)
+    N = SPEC["problem"]["N_correctness"]
+    pre, post, weight = signed_edges(N, Float64)
+    checksum = edge_checksum(pre, post, weight)
+    println("Correctness run at N = $N. Expected signed edge checksum $checksum")
+    @printf("%-12s %8s %16s %10s %8s\n", "simulator", "nedges", "checksum", "rate(Hz)", "CV-ISI")
+    vals = load_values.(dirs)
+    for (dir, v) in zip(dirs, vals)
+        @printf("%-12s %8d %16s %10.3f %8.5f\n", basename(dir), v.nedges, v.checksum, v.rate, v.cv)
     end
-    isempty(vals) && return
-    ne = [v.nedges for v in values(vals)]
-    rates = [v.rate for v in values(vals)]
-    cvs = [v.cv for v in values(vals)]
-    same_conn = all(==(ne[1]), ne)
-    rate_ok = (maximum(rates) - minimum(rates)) / max(maximum(rates), eps()) < 0.1   # within 10%
-    cv_ok = (maximum(cvs) - minimum(cvs)) < 0.1
-    println("-"^66)
-    println("  identical connectome (nedges): ", same_conn ? "✓" : "✗ DIFFER")
-    println("  rates agree (<10% spread):     ", rate_ok ? "✓" : "✗ ($(round(minimum(rates); digits = 1)) to $(round(maximum(rates); digits = 1)) Hz)")
-    println("  CV-ISI agree (<0.10 spread):   ", cv_ok ? "✓" : "✗")
-    println(
-        "  → ", (same_conn && rate_ok && cv_ok) ? "all simulators ran the SAME problem." :
-            "MISMATCH: inspect the configs."
-    )
-    return println("="^66)
+    for (dir, v) in zip(dirs, vals)
+        v.N == N || error("$(basename(dir)) ran at N = $(v.N), expected $N")
+        v.nedges == length(pre) && v.checksum == checksum || error("Signed edges differ for $(basename(dir))")
+    end
+    low, high = extrema(v.rate for v in vals)
+    (high - low) / max(high, eps()) < 0.1 || error("Rates differ by at least 10% ($low to $high Hz)")
+    low, high = extrema(v.cv for v in vals)
+    high - low < 0.1 || error("CV-ISI differs by at least 0.10 ($low to $high)")
+    return println("Signed edge checksums, rates and CV-ISI agree.")
 end
 
-# (2) plot scaling: wall time + memory vs N, log-log, CPU & GPU
-const SIMCOLOR = Dict(
-    "dewdrop" => Fathom.ianthina, "brian" => Fathom.bermejo,
-    "brainpy" => Fathom.qinghai, "nest" => Fathom.seohae, "genn" => Fathom.baikal,
-    "snn" => Fathom.mesopelagic
+# One line per simulator, named at its end. Dewdrop comes last, so that it is drawn on top.
+const SIMS = (
+    (sim = "snn", label = "SNN.jl", color = Fathom.mesopelagic), (sim = "nest", label = "NEST", color = Fathom.seohae),
+    (sim = "brainpy", label = "BrainPy", color = Fathom.qinghai), (sim = "genn", label = "GeNN", color = Fathom.baikal),
+    (sim = "brian", label = "Brian2", color = Fathom.bermejo), (sim = "dewdrop", label = "Dewdrop", color = Fathom.ianthina),
 )
-_color(sim) = get(SIMCOLOR, sim, Fathom.baikal)
+const NAME_GLOW = (glowcolor = :white, glowwidth = 8)    # keeps names readable over the grid
+const DEWDROP = "fused"                         # the default backend stands for Dewdrop
+const TICKS = ([0.01, 0.1, 1, 10, 100], ["0.01", "0.1", "1", "10", "100"])
+size_ticks(Ns) = (Ns[1:2:end], ["$(N ÷ 1000)k" for N in Ns[1:2:end]])
 
-# dewdrop's backends share its colour, so distinguish them by linestyle. On the CPU axis the BEST
-# (fastest) backend, Turbo, is the solid purple line; Fused is dashed and Serial dotted. The GPU axis has a
-# single dewdrop line (the Fused megakernel), drawn solid as the primary GPU path. Other sims stay solid.
-const DEWSTYLE_CPU = Dict("turbo" => :solid, "fused" => :dash, "serial" => :dot)
-function _linestyle(sim, backend, device)
-    sim == "dewdrop" || return :solid
-    device == "gpu" && return :solid
-    return get(DEWSTYLE_CPU, backend, :solid)
+function scaling_axis(position, Ns; kw...)
+    ax = Axis(position; xscale = log10, yscale = log10, xticks = size_ticks(Ns), yticks = TICKS, xgridvisible = true, ygridvisible = true, kw...)
+    xlims!(ax, Ns[1] / 1.2, 8Ns[end])           # room for the names
+    return ax
 end
 
-# Apples-to-apples layout: legend across the top, CPU methods (time + memory) on row 2, GPU on row 3.
-# Within a row every series is the same device, so colour = simulator; dewdrop is drawn thicker/opaque to
-# stand out (others thinner/translucent), and its multiple CPU backends are further split by linestyle
-# (Turbo solid, Fused dashed, Serial dotted). CPU and GPU never share an axis, so their very different
-# scales don't squash.
-function plot_scaling(series)
-    fig = SixPanel()
-    cpu = filter(s -> s.device != "gpu", series)
-    gpu = filter(s -> s.device == "gpu", series)
-    # row 1: CPU legend, row 2: CPU plots, row 3: GPU legend, row 4: GPU plots
-    mkaxis(r, c, title, ylab) = Axis(
-        fig[r, c]; xlabel = "Network size (N)", ylabel = ylab,
-        xscale = log10, yscale = log10, title = title
-    )
-    axct = mkaxis(2, 1, "CPU: simulation time", "Simulation time (s)")
-    axcm = mkaxis(2, 2, "CPU: peak memory", "Peak memory (MB)")
-    axgt = mkaxis(4, 1, "GPU: simulation time", "Simulation time (s)")
-    axgm = mkaxis(4, 2, "GPU: peak memory", "Peak memory (MB)")
-    function draw!(axt, axm, ss)               # returns (handles, labels) for the legend
-        handles, labels = Any[], String[]
-        for s in sort(ss; by = x -> (x.sim, x.backend))
-            length(s.Ns) ≥ 1 || continue
-            lbl = s.backend == s.sim ? s.sim : "$(s.sim) $(s.backend)"
-            isdew = s.sim == "dewdrop"          # dewdrop emphasised: thicker, fully opaque
-            c = isdew ? _color(s.sim) : (_color(s.sim), 0.6)
-            lw = isdew ? 7.0 : 3.6
-            ls = _linestyle(s.sim, s.backend, s.device)   # dewdrop backends split by linestyle; others solid
-            h = lines!(axt, s.Ns, s.wall; color = c, linewidth = lw, linestyle = ls)
-            push!(handles, h); push!(labels, lbl)
-            pos = s.mem .> 0
-            any(pos) && lines!(axm, s.Ns[pos], s.mem[pos]; color = c, linewidth = lw, linestyle = ls)
-        end
-        return handles, labels
+# Move names apart until neighbors are `gap` decades from each other.
+function spread(y, gap)
+    z, order = log10.(y), sortperm(y)
+    for _ in 1:200, k in 2:length(order)
+        lower, upper = order[k - 1], order[k]
+        overlap = gap - (z[upper] - z[lower])
+        overlap > 0 && (z[upper] += overlap / 2; z[lower] -= overlap / 2)
     end
-    ch, cl = draw!(axct, axcm, cpu)
-    gh, gl = draw!(axgt, axgm, gpu)
-    Legend(fig[1, 1:2], ch, cl, "CPU methods"; orientation = :horizontal, nbanks = 2, framevisible = false)
-    Legend(fig[3, 1:2], gh, gl, "GPU methods"; orientation = :horizontal, nbanks = 1, framevisible = false)
+    return exp10.(z)
+end
+
+function draw_named!(ax, curves, gap; bold, above = true)      # `above`: where a shorter line has its name
+    last_N = maximum(c -> c.x[end], curves)
+    full = filter(c -> c.x[end] == last_N, curves)
+    for c in curves
+        lines!(ax, c.x, c.y; c.color, linewidth = 3)
+        c.x[end] == last_N || text!(ax, c.x[end], c.y[end]; text = c.label, c.color, fontsize = 13, NAME_GLOW..., align = (:center, above ? :bottom : :top), offset = (0, above ? 6 : -6))
+    end
+    for (c, y) in zip(full, spread([c.y[end] for c in full], gap))
+        text!(ax, last_N, y; text = c.label, c.color, fontsize = 13, NAME_GLOW..., align = (:left, :center), offset = (7, 0), font = c.label == bold ? :bold : :regular)
+    end
+    return ax
+end
+
+function plot_simulators(series, Ns)
+    fig = FourPanel()
+    quantities = (
+        (read = s -> s.wall, ylabel = "Simulation time (s)", range = (0.02, 200), gap = 0.33, above = true),
+        (read = s -> s.mem ./ 1000, ylabel = "Peak memory (GB)", range = (0.008, 20), gap = 0.29, above = false),
+    )
+    for (i, q) in enumerate(quantities), (j, device) in enumerate(("cpu", "gpu"))
+        ax = scaling_axis(fig[i, j], Ns; q.ylabel, xlabel = "Neurons", title = i == 1 ? uppercase(device) : "")
+        ylims!(ax, q.range...)                  # the same for both devices
+        curves = map(SIMS) do (; sim, label, color)
+            k = findfirst(s -> s.sim == sim && s.device == device && (sim != "dewdrop" || s.backend == DEWDROP), series)
+            isnothing(k) ? nothing : (; x = series[k].Ns, y = q.read(series[k]), label, color)
+        end
+        curves = filter(!isnothing, collect(curves))
+        isempty(curves) || draw_named!(ax, curves, q.gap; bold = "Dewdrop", q.above)
+        i == 1 && hidexdecorations!(ax; grid = false)
+        j == 2 && hideydecorations!(ax; grid = false)
+    end
     addlabels!(fig)
-    out = joinpath(HERE, "out", "comparison.pdf")
-    mkpath(dirname(out))
-    save(out, fig)                                           # vector, for docs
-    save(replace(out, ".pdf" => ".png"), fig; px_per_unit = 2)   # raster, for quick preview
-    println("wrote scaling plot → $out (+ .png)")
     return fig
 end
 
-function main()
-    series = load_performance()
-    isempty(series) && error("no <sim>/out/performance.csv found in $HERE; run each simulator first")
-    verify(load_values())
-    return plot_scaling(series)
+function plot_backends(series, Ns)              # of Dewdrop, on the CPU
+    fig = OnePanel()
+    ax = scaling_axis(fig[1, 1], Ns; xlabel = "Neurons", ylabel = "Simulation time (s)")
+    curves = [
+        (; x = s.Ns, y = s.wall, label = uppercasefirst(s.backend), color = s.backend == DEWDROP ? Fathom.ianthina : :gray45)
+            for s in series if s.sim == "dewdrop" && s.device == "cpu"
+    ]
+    isempty(curves) || draw_named!(ax, curves, 0.3; bold = uppercasefirst(DEWDROP))
+    return fig
 end
 
-main()
+let
+    dirs = filter(readdir(HERE; join = true)) do dir
+        path = joinpath(dir, "out", "performance.csv")
+        isfile(path) && countlines(path) > 1   # a device may be unavailable for the whole sweep
+    end
+    series = load_performance(dirs)
+    isempty(series) && error("No performance data found in $HERE. Run each simulator first.")
+    unknown = setdiff([s.sim for s in series], [s.sim for s in SIMS])
+    isempty(unknown) || error("Give $(join(unknown, ", ")) a name and a color in SIMS.")
+    verify(dirs)
+    Ns = sort(unique(reduce(vcat, [s.Ns for s in series])))
+    out = mkpath(joinpath(HERE, "out"))
+    for (name, fig) in ("comparison" => plot_simulators(series, Ns), "backends" => plot_backends(series, Ns)), type in ("pdf", "png")
+        save(joinpath(out, "$name.$type"), fig; px_per_unit = 2)
+    end
+    println("wrote comparison and backends (.pdf and .png) to $out")
+end

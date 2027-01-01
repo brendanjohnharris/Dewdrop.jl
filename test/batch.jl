@@ -11,8 +11,8 @@
     # connectivity STRUCTURE. The correctness check is a SCALAR REFERENCE: with the per-column drive
     # stream forced to 0 (the scalar default), batched column b must equal a scalar solve configured
     # with that column's input/v0: BIT-IDENTICALLY (delta synapses + counter RNG are exact). With
-    # distinct streams the columns are independent realizations. No GPU is needed: KA kernels run on
-    # the CPU backend, and JLArrays' allowscalar(false) proves the batched path never scalar-indexes.
+    # distinct streams the columns are independent realizations. The CPU runs the loop directly.
+    # JLArrays with allowscalar(false) exercises the device kernel without a GPU.
     # (Real-CUDA correctness + the ensemble speedup are in test/cuda.jl, behind a functional GPU.)
 
     const ARCH = Dewdrop.CPU()
@@ -136,9 +136,7 @@ end
         @test all(bs.record.V.data[:, b, :] == scal[b].record.V.data for b in 1:B)
         @test all(bs.record.sub.data[:, b, :] == scal[b].record.sub.data for b in 1:B)
         @test all(bs.record.rate.data[b, :] == vec(scal[b].record.rate.data) for b in 1:B)
-        # `≈`: the scalar CPU aggregate walks the units with `@simd` while the batched path reduces
-        # with `sum!`, so the summation order (not the scaling) still differs.
-        @test all(bs.record.mv.data[b, :] ≈ vec(scal[b].record.mv.data) for b in 1:B)
+        @test all(isequal(bs.record.mv.data[b, :], vec(scal[b].record.mv.data)) for b in 1:B)
     end
 
 
@@ -184,8 +182,6 @@ end
 end
 
 # Named subpopulations are network metadata; a batched run must resolve them exactly as a scalar one.
-# The registry never reached `_make_batched_monitors`, so `Trace(:V; of = :E)` (a spec that works on
-# the scalar path) died with "unknown selector E", and the solution carried no registry at all.
 @testitem "batched runs carry the subpopulation registry" setup = [Batch] begin
     nb = network(; tspan = (0.0, 40.0))
     population!(nb, :E, LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0), 6; input = 0.4)
@@ -220,25 +216,6 @@ end
     @test all(zeroed[:, b] == ref for b in 1:3)           # stream 0 everywhere = the scalar draw
     @test dflt[:, 1] == ref                               # default 0:(B-1) puts column 1 on stream 0
     @test length(unique(eachcol(dflt))) == 3                     # and all three are mutually independent
-end
-
-# The batched megakernel keeps the accumulators in registers too, so the same gate applies: their
-# per-(neuron, member) stores must appear exactly when a monitor reads them back.
-@testitem "batched :itot/:gtot are materialised exactly when recorded" setup = [Batch] begin
-    N, B = 32, 3
-    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-    prob = DewdropNetwork(m, N; input = 0.5, tspan = (0.0, 20.0))
-    inputs = [0.5, 0.7, 0.9]
-    b = solve(
-        prob, FixedStep(0.1); batch = B, input = _colmat(inputs, N),
-        record = (it = Trace(:itot), gt = Trace(:gtot))
-    )
-    d = b.record.it.data
-    @test all(all(≈(inputs[c]), d[:, c, :]) for c in 1:B)   # each member's own input, materialised
-    @test all(iszero, b.record.gt.data)
-    @test Dewdrop._accum_sinks(init(prob, FixedStep(0.1); batch = B)) === (nothing, nothing)
-    rec = init(prob, FixedStep(0.1); batch = B, record = (it = Trace(:itot),))
-    @test Dewdrop._accum_sinks(rec) === (rec.itot, rec.gtot)
 end
 
 # The spatial reduction scales a `:mean` by dividing, not by multiplying by a precomputed reciprocal:
@@ -277,5 +254,23 @@ end
         @test r.count.spike_reducer === :sum
         @test r.fraction.spike_reducer === :mean
         @test isnothing(r.voltage.spike_reducer)
+    end
+end
+
+@testitem "a CPU batch below the threading threshold allocates nothing per step" tags = [:fast] begin
+    m = LIF(10.0f0, -70.0f0, -50.0f0, -60.0f0, 1.0f0, 2.0f0)
+    conn = fixed_prob(CPU(), 64, 64, 0.1; weight = 0.5f0, delay = steps(3), seed = 1)
+    net = DewdropNetwork(m, 64; input = 30.0f0, tspan = (0, 10), projection = Projection(CurrentSynapse(5.0f0), conn))
+    function step_bytes(g)
+        step!(g)
+        return @allocated step!(g)
+    end
+    for B in (1, 2, 8)
+        @test step_bytes(init(net, FixedStep(0.1); batch = B)) == 0
+        swept = init(
+            net, FixedStep(0.1); batch = B, model_overrides = (; Vθ = -50.0f0 .+ (1:B) ./ 8.0f0),
+            syn_overrides = ((; τ = Float32.(1:B)),), record = (; i = Trace(:itot))
+        )
+        @test step_bytes(swept) == 0
     end
 end

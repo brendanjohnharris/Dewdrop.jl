@@ -27,56 +27,58 @@ occasion you need to name it; being the default, you usually do not.
 |---|---|---|---|---|
 | [`Auto`](@ref) | picks the best available (see below) | inherits the chosen one | none | the default; almost always |
 | [`Serial`](@ref) | one phase at a time, single-threaded dense phases | **yes**, allocation-free | none | small nets, exact reproducibility, debugging |
-| [`Fused`](@ref) | one fused pass/step: a tight threaded CPU loop, or the GPU megakernel | **yes** (bit-identical to `Serial`) | none | large CPU nets; **required** on GPU and for `Heterogeneous`/`MultiModel` |
-| [`Turbo`](@ref) | SIMD-vectorised dense step | no (spike-identical) | `using LoopVectorization` + a model with a Turbo specialization | maximum CPU throughput on supported, dense-dominated models |
-| [`Differentiable`](@ref) | real spikes with a logistic derivative | same as `Serial` on plain numbers | CPU, canonical schedule, one model, static synapses | [training](@ref "4. Training a connected network") |
+| [`Fused`](@ref) | one fused pass/step: a tight threaded CPU loop, or the GPU megakernel | **yes** (bit-identical to `Serial`) | none | large CPU nets, `Heterogeneous`, `MultiModel` and GPU runs |
+| [`Turbo`](@ref) | SIMD-vectorised dense step | no (spike-identical) | `using LoopVectorization` + a model with a Turbo specialization | `AdEx`, or `LIF` with a conductance synapse, on one thread |
+| [`Differentiable`](@ref) | real spikes with a logistic derivative | same as `Fused` on plain numbers | CPU, canonical schedule, static projections | [training](@ref "4. Training a connected network"), including `Heterogeneous` and `MultiModel` |
 
 ## How `Auto` chooses
 
 [`Auto`](@ref) (the default) resolves to:
 
 - `Fused` for the default [`Schedule`](@ref), on the CPU and the GPU and at every network size. On the CPU it
-  threads over the neurons once that is faster: from 256 neurons per thread, or, for [`LIF`](@ref) neurons without
-  random input, from between 1,000 and 50,000 neurons, depending on their synapses and the number of threads. On a
-  single thread it takes about as long as `Serial`;
+  starts threads only if a step has enough work: with four threads and a constant input, from 28,000 `LIF` or 4,667
+  `AdEx` neurons without synapses, and from 5,186 `LIF` neurons with a conductance synapse. With random input, or a
+  model written by hand, it takes 256 neurons per thread. All members of a batch count together, and each group of a
+  `MultiModel` by itself;
 - `Serial` for any other schedule on the CPU. On a GPU, too, such a schedule runs phase by phase.
 
 `Turbo` is never chosen automatically (it is not bit-identical); request it explicitly.
 
 ## Performance
 
-Measured on the recurrent E/I AdEx benchmark (`test/brian/`), N = 16000, 5000 steps, Float32, vs
-Brian2's compiled-C++ standalone (CPU×1 = 0.347 s):
+On the CPU, the compiler vectorizes the loop of `Fused` over the neurons for all built-in and [`@neuron`](@ref)
+models, with the same bits as `Serial`. Random input and functions of your own can prevent this.
 
-| backend | N = 16000 | note |
-|---|--:|---|
-| `Serial` (1 thread) | ~2.0 s | the multi-pass baseline |
-| `Fused` (16 threads) | **~0.38 s** | bit-identical; ≈ Brian2's compiled C++ (1.1×) |
-| `Turbo` (SIMD) | ~0.55 s (1 thread) | spike-identical; wins big on dense-dominated nets |
-| Dewdrop `Fused` GPU | ~0.09 s | 1.7× faster than brian2cuda |
+On one thread, a step of 4,000 `Float32` neurons without synapses took 0.6 ns per `LIF` neuron on both `Fused` and
+`Turbo`, and 2.6 and 0.9 ns per `AdEx` neuron. Only `Fused` divides the neurons among threads: with four of them and
+64,000 `AdEx` neurons, it took 0.8 ns and `Turbo` 1.0 ns. The [benchmarks](../benchmarks.md) include synapses.
 
-The `Fused` backend brings Dewdrop's CPU throughput to near-parity with hand-tuned compiled C++ with
-no dependency and **no change in results**; `Turbo` trades the `exp` ULP for SIMD and is fastest where
-the per-neuron compute dominates the sparse scatter.
+![Simulation time of Serial, Turbo, and Fused against the number of neurons.](../assets/backends.png)
+
+The figure shows 500 ms of the recurrent `AdEx` network of the
+[simulator comparison](../benchmarks.md#Comparison-with-other-simulators), on 16 cores. The line of `Fused` bends where
+it starts to use threads.
 
 ## Reproducibility
 
-- `Serial` and `Fused` are **bit-identical** to each other, at any thread count: the dense update treats every
-  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. The exception
-  is a neuron that receives several voltage jumps (from delta synapses or kicks), several noises, or several
-  conductance stimuli in one step: the two backends add them in different orders, so the last digit of `V` can
-  differ and, in a long run, some of the spikes. They can also differ in the last bit if Julia compiled the package
-  for a CPU without fused multiply-add (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
+- On the CPU, `Serial` and `Fused` give **the same bits** in `Float32` and `Float64` at any thread count.
+  Both sum the voltage jumps of the synapses, add that sum to the starting voltage, then add the sum of
+  the kicks. Every kick reads the starting voltage. The two backends also sum currents, conductances and
+  noise in the same order. The delay ring sums integers, so the order of the threads does not matter.
+  The last bit can differ if Julia compiled the package for a CPU without fused multiply-add
+  (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
 - A `Float32` network computes its steps in `Float32`, whatever the number type of its parameters: `Float64`
   coefficients of a synapse and values of a stimulus are rounded before they enter the step.
-- `Differentiable()` uses the order of `Serial` even for several jumps or noises. With ForwardDiff dual numbers,
+- In a `Float16` network, a stimulus can return a wider number. `Serial` stores the voltage and conductance
+  in `Float16` between phases. A value that `Fused` keeps at higher precision can round or overflow there.
+- `Differentiable()` runs the cell step of `Fused` on one thread. With ForwardDiff dual numbers,
   the delay ring sums weights directly to retain their derivatives. The ordinary ring sums integer counts.
   In 200 ms runs of 60 recurrent LIF neurons with current synapses, 1 ms delays, a 0.1 ms step and either
   0 or 2 ms of refractory time, every spike matched. The largest absolute voltage difference over all neurons
   and steps was 3.82e-6 mV in `Float32` and 1.43e-14 mV in `Float64` (rounded up). These are measurements.
   A rounding difference near threshold can change a spike and the rest of a recurrent run.
-- `Turbo` is **spike-identical** but not bit-identical: SIMD `exp` (SLEEF) differs from scalar `libm`
-  `exp` at the ULP level (`max|ΔV|` ~ 1e-5 to 1e-1 over a run).
+- `Turbo` uses a different approximation to `exp`. The spike counts per neuron match `Serial` in
+  the tests. The last digits of a voltage can differ, which can change a spike near threshold.
 
 ## GPU spike scatter (`scatter = :auto`)
 
@@ -104,9 +106,9 @@ targets does not count, since the compacted scatter is then the slower of the tw
 
 ## Guidance (the advisor)
 
-The performance advisor emits a one-off `@info` hint when a run could use a faster backend (e.g. a
-large CPU network that would benefit from `Turbo`). It is off by default; enable it with
-`Dewdrop.set_advice!(true)`, and suppress a single call with `solve(...; advise = false)`.
+The performance advisor is off by default. Enable it with `Dewdrop.set_advice!(true)` and suppress
+it for one call with `solve(...; advise = false)`. Each hint appears once per session. For a single
+CPU run with at least 4,000 `LIF` or `AdEx` neurons, it can suggest comparing `Fused` with `Turbo`.
 
 ## Deprecated `step` keyword
 

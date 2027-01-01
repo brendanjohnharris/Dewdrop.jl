@@ -100,6 +100,18 @@ end
     @test_throws ArgumentError Heterogeneous(Scaled(10.0, 0); gain = [0.0, 0.8])
     @test_throws "Dewdrop.rebuild" Heterogeneous(scaled(10.0); τ = fill(10.0, 2))
 
+    # A constructor that objects to one of the values says why.
+    struct Positive{T} <: Cell{T}
+        τ::T
+        Positive{T}(τ) where {T} = τ > 0 ? new{T}(τ) : throw(DomainError(τ, "the time constant must be positive"))
+    end
+    gain(::Positive) = 1.0
+    m = Positive{Float64}(10.0)
+    @test Heterogeneous(m; τ = [5.0, 10.0]) isa Heterogeneous
+    for attempt in (() -> Heterogeneous(m; τ = [5.0, -1.0]), () -> batch(net(m); τ = [5.0, -1.0]))
+        @test_throws "the time constant must be positive" attempt()
+    end
+
     # Both overrides work alone. Together they would leave a stale product.
     struct Coupled <: Cell{Float64}
         τ::Float64
@@ -154,15 +166,32 @@ end
         m isa Table && @test swept.members[2].model.levels === m.levels
         @test (@inferred D._resolve(h, 2)) isa typeof(m)
         bm = D.BatchedModel(h, (; τ = [5, 10]))
-        @test (@inferred D._resolve_member(bm, 2, 1)) isa typeof(m)
+        @test (@inferred D._resolve(bm, 2, 1)) isa typeof(m)
         bytes(f, args...) = @allocated f(args...)
-        for args in ((D._resolve, h, 2), (D._resolve_member, bm, 2, 1))
+        for args in ((D._resolve, h, 2), (D._resolve, bm, 2, 1))
             bytes(args...)
             @test bytes(args...) == 0
         end
     end
     @test D._resolve(Heterogeneous(scaled(10.0); gain = [0.7]), 1) === Scaled(10.0, 70)
     @test D._resolve(Heterogeneous(Derived(10.0); τ = [5]), 1) === Derived(5.0)
+end
+
+@testitem "training a derived field gives the same gradient as the equation of an @neuron model" setup = [Rebuilding, Macro] begin
+    using ForwardDiff
+    D.rebuild(::Derived, fields) = Derived(fields.τ)
+    D.threshold_voltage(::Derived) = 10
+
+    τ = ForwardDiff.Dual(5.0, 1.0)
+    nb = network(; tspan = (0, 20))
+    population!(nb, :direct, MacroLIF(; τ, Vθ = 10, Vr = 0, tref = 0), 1; input = 20)
+    population!(nb, :cached, Heterogeneous(Derived(2τ); τ = [τ]), 1; input = 20)
+    record = (; spikes = Aggregate(Spikes(; of = :cached), sum))
+    sol = solve(build(nb), alg; backend = Differentiable(; β = 0.3), record)
+    count = only(sol[:cached].spike_count)
+    @test ForwardDiff.partials(count, 1) != 0
+    @test count == only(sol[:direct].spike_count)
+    @test sum(sol.record.spikes.data) ≈ count
 end
 
 @testitem "respec and input sweeps keep the uploaded model even with a user adaptation" tags = [:fast] setup = [Rebuilding] begin

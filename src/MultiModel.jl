@@ -3,44 +3,38 @@
 # excitatory + LIF inhibitory) in one engine. The groups partition `1:N` contiguously in
 # declaration order.
 #
-# State is a union SoA: the SoA carries the union of every group's `statevars` (length `N` each), and
-# a group's kernel touches only the columns its own model declares (e.g. `w` is allocated for all `N`
-# but read only by the adaptation groups; the `_aux_col` seam returns `nothing` for a V-only group,
-# so it keeps its byte-identical fast path). The waste is bounded; groups are few and overlap
-# heavily on `:V`/`:refrac`.
-#
-# A `MultiModel` is `_is_hetero` (like `Heterogeneous`), so `init` routes it through the fused
-# megakernel. The launch (Fused.jl) loops the groups, launching the same per-neuron kernel once per
-# group over its range with that group's concrete model and an index `offset`. Each launch is
-# monomorphic, so it specialises exactly like the single-model kernel; and the homogeneous path
-# (a bare model, or one group spanning `1:N`) costs nothing extra.
+# The state holds the union of the groups' columns. Each group reads only its own
+# columns. For example, _aux_col selects w for an adaptation group and nothing for LIF.
+# Fused.jl runs one CPU loop or device kernel per group with its concrete model.
 
 """
     MultiModel(models, sizes)
 
 A heterogeneous population: `models[g]` governs the `g`-th group of `sizes[g]` neurons, laid out
 contiguously over `1:sum(sizes)` in order. Groups may use different neuron model types (sharing one
-float type). Built automatically by the [`network`](@ref) builder when populations of distinct
+float type). Give both arguments as vectors or as tuples. Tuples let Julia infer the model type.
+Each group runs in one loop or device launch across all members.
+Built automatically by the [`network`](@ref) builder when populations of distinct
 model types are added; addressable via the subpop registry (`sol[:E]`).
 """
 struct MultiModel{MS <: Tuple, R <: Tuple} <: AbstractNeuronModel
     models::MS      # (modelE, modelI, …): a heterogeneous tuple of AbstractNeuronModels
     ranges::R       # (1:NE, NE+1:N, …): contiguous, covering 1:N, in declaration order
 end
-function MultiModel(models::AbstractVector, sizes::AbstractVector)
+MultiModel(models::AbstractVector, sizes::AbstractVector) = _partition_models(Tuple(models), Tuple(sizes))
+MultiModel(models::Tuple, sizes::Tuple{Vararg{Real}}) = _partition_models(models, sizes)
+function _partition_models(models, sizes)
     isempty(models) && error("MultiModel needs at least one group")
     length(models) == length(sizes) || error("MultiModel: $(length(models)) models but $(length(sizes)) sizes")
     any(m -> m isa MultiModel, models) && error("MultiModel: a group cannot be a MultiModel itself; list its groups in this one")
     T = float_type(first(models))
-    all(m -> float_type(m) === T, models) ||
-        error("MultiModel: all groups must share one float type (got $(unique(float_type.(models))))")
-    ranges = UnitRange{Int}[]
-    off = 0
-    for s in sizes
-        push!(ranges, (off + 1):(off + Int(s)))
-        off += Int(s)
-    end
-    return MultiModel(Tuple(models), Tuple(ranges))
+    all(m -> float_type(m) === T, models) || error(
+        "MultiModel: all groups must share one float type (got $(unique(float_type.(models)))). " *
+            "With ForwardDiff, build every group at the differentiated type."
+    )
+    counts = map(Int, sizes)
+    ranges = map((n, stop) -> (stop - n + 1):stop, counts, cumsum(counts))
+    return MultiModel(models, ranges)
 end
 export MultiModel
 _upload_model(arch::CPU, mm::MultiModel) = MultiModel(map(m -> _upload_model(arch, m), mm.models), mm.ranges)

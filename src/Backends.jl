@@ -32,22 +32,21 @@ struct Serial <: SimBackend end
 """
     Fused()
 
-One fused pass per step: on the CPU a tight, threaded plain-Julia loop over neurons; on a GPU the
-KernelAbstractions megakernel. **Bit-identical** to `Serial` (same hooks, same order, same `libm`), except that
-several jumps on one neuron in one step (delta synapses or kicks), several noises, or several conductance stimuli
-add up in another order. Faster at scale (it collapses the ~10 dense phases into a single pass and threads it). The
-recommended performance backend; required for heterogeneous (`Heterogeneous`) and multi-type (`MultiModel`) models.
+One pass per step, in a threaded loop over neurons on the CPU or a single kernel on the GPU.
+On the CPU, `Fused` adds all inputs in the same order as [`Serial`](@ref) and gives the same bits in
+`Float32` and `Float64` at any thread count. The last bit can differ if Julia compiled the package without
+fused multiply-add and the CPU supports it. Runs [`Heterogeneous`](@ref) and [`MultiModel`](@ref) models.
 """
 struct Fused <: SimBackend end
 
 """
     Turbo()
 
-A SIMD-vectorised fused loop (via LoopVectorization). The fastest CPU backend: it vectorises
-the membrane `exp`. CPU-only; requires `using LoopVectorization`
-and a model that provides a Turbo specialization (see the model-support table in the docs). **Not
-bit-identical**: SIMD `exp` differs from scalar `libm` at the ULP level, so results are
-spike-identical but not bit-reproducible (hence opt-in, never an `Auto` default).
+A loop over the neurons written for each model with LoopVectorization. On one thread it can be faster than
+[`Fused`](@ref) for `AdEx`, and for `LIF` with a conductance synapse. CPU-only; requires `using LoopVectorization`
+and a model that provides a Turbo specialization (see the model-support table in the docs). Its `exp` rounds
+differently, so the last digits of a voltage can differ from those of the other backends, and [`Auto`](@ref) never
+selects it.
 """
 struct Turbo <: SimBackend end
 
@@ -56,13 +55,13 @@ struct Turbo <: SimBackend end
 
 Train a network on the CPU with real spikes. The spike takes its value from the model's threshold and
 its derivative from the logistic curve `1 / (1 + exp(-β * (V - Vθ)))`. Here `Vθ` is
-[`threshold_voltage`](@ref) and `β` sets the steepness. The reset and adaptation jump use the spike
+[`threshold_voltage`](@ref) and `β > 0` sets the steepness. The reset and adaptation jump use the spike
 derivative. The refractory timer counts whole steps and has no derivative.
 
 Use ForwardDiff or Enzyme to differentiate a loss through the run. Spikes and counts have the state
 number type so gradients can reach the inputs, neuron parameters, synaptic weights and presynaptic
-voltages. With ForwardDiff, build the network at the differentiated number type. Long runs can give
-very large gradients.
+voltages. With ForwardDiff, build every group, including the base of a [`Heterogeneous`](@ref) model,
+at the differentiated number type. Long runs can give very large gradients.
 
 For checks by finite differences, `smooth = true` uses the logistic curve in the forward run as well.
 It gives fractional spikes, resets and counts. A refractory period nearly silences the network in
@@ -70,7 +69,12 @@ this mode because even a small fraction of a spike starts the timer.
 """
 struct Differentiable{T <: Real, Smooth} <: SimBackend
     β::T
+    function Differentiable{T, Smooth}(β) where {T, Smooth}
+        0 < β < Inf || _steepness_error()      # the derivative of a spike would vanish, or have the wrong sign
+        return new{T, Smooth}(β)
+    end
 end
+@noinline _steepness_error() = throw(ArgumentError("the steepness β of Differentiable must be positive and finite"))
 Differentiable(β::T) where {T <: Real} = Differentiable{T, false}(β)
 Differentiable(; β::Real = 10, smooth::Bool = false) = Differentiable{typeof(float(β)), smooth}(float(β))
 
@@ -91,11 +95,7 @@ export SimBackend, Serial, Fused, Turbo, Differentiable
 function _resolve_backend(::Auto, prob)
     prob.arch isa GPU && return Fused()                       # the GPU path is the megakernel
     _is_hetero(prob.model) && return Fused()                  # Heterogeneous/MultiModel need the fused per-neuron path
-    # Canonical CPU → the single-pass fused tight loop: bit-identical to Serial but ~2× the multi-pass
-    # broadcast, and work-aware; it gates its own threading on the work per step, so it runs
-    # single-threaded for small nets (no `@threads`-dispatch floor) and threads only once the work pays
-    # for it. So it is the right pick at every size; Serial stays available for non-canonical schedules
-    # (and explicitly, as the allocation-free reproducible baseline).
+    # `Fused` gives the bits of `Serial` in less time at every size, since it starts threads only where they pay.
     prob.schedule == default_schedule() && return Fused()
     return Serial()
 end
@@ -132,7 +132,7 @@ _has_noise_stim(prob) =
 # validation of a resolved backend against the problem (clear errors over a late MethodError).
 function _check_backend(b::SimBackend, prob)
     if b isa Serial && _is_hetero(prob.model)
-        throw(ArgumentError("Heterogeneous / MultiModel models require `backend = Fused()` (or Auto); the per-phase Serial engine cannot resolve a per-neuron model"))
+        throw(ArgumentError("Serial cannot resolve a per-neuron model. Use Fused() or Auto() for Heterogeneous and MultiModel models."))
     end
     if b isa Turbo
         _turbo_available() ||
@@ -157,8 +157,16 @@ function _check_backend(b::Differentiable, prob)
     prob.schedule == default_schedule() ||
         throw(ArgumentError("backend = Differentiable() requires the canonical schedule"))
     any(p -> p.plasticity !== nothing, prob.projections) &&
-        throw(ArgumentError("backend = Differentiable() does not support plastic (STDP) projections: the plastic scatter is a separately-gated path. Train weights via the surrogate-weighted scatter instead (Dual-typed connectome weights)."))
-    _is_hetero(prob.model) &&
-        throw(ArgumentError("backend = Differentiable() does not yet support Heterogeneous / MultiModel models"))
+        throw(ArgumentError("backend = Differentiable() does not support plastic projections (STDP or STD). Train the weights with static projections."))
+    return _foreach_tuple!(_check_threshold, _cell_groups(prob.model, 1:prob.n))
+end
+
+function _check_threshold((model, rows))
+    isempty(rows) && return nothing
+    m = _scalar(model)    # _resolve returns this type, and init checks array lengths later
+    if !applicable(threshold_voltage, m)
+        name = nameof(typeof(m))
+        throw(ArgumentError("backend = Differentiable() needs the threshold voltage of $name. Define it for your model, for example `Dewdrop.threshold_voltage(m::$name) = m.Vθ`."))
+    end
     return nothing
 end

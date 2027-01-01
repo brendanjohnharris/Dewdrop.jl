@@ -81,14 +81,14 @@ end
         m, 64; input = 18.0, tspan = (0.0, 200.0),
         projection = Projection(FrozenDualExpSynapse(; τr = 1.0, τd = 6.0, Erev = 0.0), conn)
     )
-    cpu = init(prob, FixedStep(dt))
+    cpu = init(prob, FixedStep(dt); backend = Serial())
     gpu = adapt(JLArray, init(prob, FixedStep(dt)))
     for _ in 1:2000
         step!(cpu); step!(gpu)
     end
     @test sum(cpu.spike_count) > 0
     @test Array(gpu.spike_count) == cpu.spike_count
-    @test Array(gpu.state.state.V) ≈ cpu.state.state.V
+    @test isequal(Array(gpu.state.state.V), cpu.state.state.V)
 end
 
 @testitem "frozen dual-exp: batched ≡ scalar reference" tags = [:fast] setup = [Frozendualexp] begin

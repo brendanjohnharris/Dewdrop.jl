@@ -4,11 +4,9 @@ CurrentModule = Dewdrop
 
 # Turbo & model specialization
 
-The [`Turbo`](@ref) backend is the fastest CPU path: it vectorises the dense per-neuron update
-(notably the membrane `exp`) with [LoopVectorization](https://github.com/JuliaSIMD/LoopVectorization.jl)'s
-`@turbo`, reaching compiled-C++ throughput. It is **opt-in** because it adds the LoopVectorization
-dependency and is not bit-identical to the other backends (SIMD `exp` differs from scalar `libm` at
-the ULP level: results are *spike*-identical, not byte-identical).
+[`Turbo`](@ref) uses a model-specific `@turbo` loop for the voltage, threshold, reset and spike count
+on one CPU thread. Its exponential rounds differently from Julia's `exp`. In the tests the spike counts
+match those of [`Serial`](@ref), but a rounding difference near threshold can change a spike.
 
 ```julia
 using Dewdrop
@@ -17,10 +15,9 @@ using LoopVectorization          # activates the DewdropLoopVectorizationExt ext
 solve(prob, FixedStep(0.1); backend = Turbo())
 ```
 
-`Turbo` only the **dense** phase is vectorised; the synaptic deliver / accumulate / decay and the
-sparse scatter stay scalar (ring buffers and the projection tuple do not vectorise). So `Turbo` wins
-most when the per-neuron compute dominates the synaptic work (dense-dominated networks); when the
-network is synapse-heavy, the bit-identical [`Fused`](@ref) backend is usually just as fast.
+The compiler also vectorizes the loop of [`Fused`](@ref), which gives the bits of `Serial` and divides the neurons
+among threads. In our [benchmarks](../benchmarks.md) `Turbo` is up to 3 times faster on one thread, for `AdEx` and for
+`LIF` with a conductance synapse, and slower than `Fused` on four threads with 64,000 neurons. Time both on your network.
 
 ## Which built-in models support Turbo
 
@@ -33,11 +30,11 @@ extension). Requesting `Turbo()` for an unsupported model errors at `init` with 
 | [`AdEx`](@ref) | ✅ | the exponential-IF membrane; CUBA & COBA |
 | `AdaptLIF` | ❌ | not yet; use `Fused` (contributions welcome) |
 | `FNSNeuron` | ❌ | not yet; use `Fused` |
-| `Heterogeneous` / `MultiModel` | ❌ | per-neuron / per-group resolution is not vectorised; use `Fused` |
+| `Heterogeneous` / `MultiModel` | ❌ | use `Fused` |
 | `@neuron` models | ❌ by default | add a specialization (below) |
 
 Constraints for the `Turbo` backend (checked at `init`): the **canonical schedule**, **no
-`WhiteNoise`** (the SIMD kernel is deterministic), and the CPU architecture. A `Float16` network runs the scalar loop of
+`WhiteNoise`** (the SIMD kernel is deterministic), and the CPU architecture. A `Float16` network runs the loop of
 [`Fused`](@ref) instead of the kernel.
 
 ## Adding a Turbo specialization to a model
@@ -48,8 +45,8 @@ stays in the core; you write only the per-neuron membrane/threshold/reset kernel
 
 The kernel receives the integrator. Read the accumulated current/conductance from `integ.itot` /
 `integ.gtot` (filled by the core before the kernel runs), and write the SoA state. Keep the body
-**branch-free** (`ifelse`, `min`/`max`) so `@turbo` can vectorise it, and **replicate the model's
-scalar math exactly** so it stays spike-identical.
+**branch-free** (`ifelse`, `min`/`max`) so `@turbo` can vectorize it, and follow the same order of operations
+as the model.
 
 ```julia
 using LoopVectorization

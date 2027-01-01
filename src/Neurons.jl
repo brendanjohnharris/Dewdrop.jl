@@ -119,16 +119,18 @@ One exact linear-propagator update toward the fixed point `V∞`:
 """
 @inline subthreshold_step(V, V∞, decay) = V∞ + (V - V∞) * decay
 
-# COBA-capable exact subthreshold step (shared by LIF and the adaptation models): conductances
-# set an effective leak (`denom`) and reversal drive, while `itot` carries every current term
-# (external input, synaptic current, and (for the adaptation models) the adaptation current
-# `-w` and AdEx's exponential term). With no conductance (gtot = 0) this is the plain exact
-# propagator. Lives here (not in Engine.jl) so the adaptation models in Adaptation.jl can reuse it.
-@inline function _coba_step(V, EL, R, τ, gtot, itot, dt, decay = exp)
+# Inlined, an exponential no longer stops the loop over neurons from vectorizing, with the same bits.
+@inline _inline_exp(x) = @inline exp(x)
+
+# Exact step of a linear membrane, shared by the built-in and `@neuron` models. A conductance `gtot` sets an effective
+# leak `denom`, which scales both the fixed point and the decay rate. `V∞I` is the asymptote for the current alone.
+@inline function _linear_membrane_step(V∞I, R, τ, V, gtot, dt)
     denom = 1 + R * gtot
-    V∞ = (EL + R * itot) / denom
-    return V∞ + (V - V∞) * decay(-dt * denom / τ)
+    V∞ = V∞I / denom
+    return V∞ + (V - V∞) * _inline_exp(-dt * denom / τ)
 end
+# `itot` includes any adaptation current, reversal drive and spike current of `AdEx`.
+@inline _coba_step(V, EL, R, τ, gtot, itot, dt) = _linear_membrane_step(EL + R * itot, R, τ, V, gtot, dt)
 
 # Threshold / reset / refractory
 """

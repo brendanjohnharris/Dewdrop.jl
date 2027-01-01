@@ -89,3 +89,47 @@ end
     @test (@inferred Dewdrop._resting(_Leaky(-60.0))) == -60.0
     @test (@inferred Dewdrop._resting(LIF(; τ = 20.0, EL = -65.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0))) == -65.0
 end
+
+@testsnippet Voltage begin
+    function _coba(V, EL, R, τ, gtot, itot, dt)
+        denom = 1 + R * gtot
+        V∞ = (EL + R * itot) / denom
+        return V∞ + (V - V∞) * exp(-dt * denom / τ)
+    end
+end
+
+@testitem "voltage steps keep the bits of the formula with exp" tags = [:fast] setup = [Voltage] begin
+    function check(::Type{T}) where {T}
+        p = (; τ = T(4), EL = T(-65), Vθ = T(-50), Vr = T(-61), R = T(0.5), tref = T(1))
+        a = (; a = T(0.03), b = T(0.23), τw = T(20))
+        lif = LIF(; p...)
+        adapt = AdaptLIF(; p..., a...)
+        adex = AdEx(; C = T(8), gL = T(2), EL = p.EL, VT = T(-52), ΔT = T(2), Vr = p.Vr, Vpeak = p.Vθ, tref = p.tref, a...)
+        fns = FNSNeuron(; C = adex.C, gL = adex.gL, VL = p.EL, VK = T(-80), Vθ = p.Vθ, Vr = p.Vr, tref = p.tref, τK = T(20), ΔgK = T(0.01))
+        w = T(0.03)
+        function compare(V, g, i, dt)
+            plain(g, i) = _coba(V, p.EL, p.R, p.τ, g, i, dt)
+            @test Dewdrop.membrane_step(lif, V, g, i, dt) === plain(g, i)
+            @test Dewdrop._step_V(adapt, V, w, g, i, dt) === plain(g, i - w)
+            @test Dewdrop._step_V(fns, V, w, g, i, dt) === plain(g + w, i + w * fns.VK)
+            current = adex.gL * adex.ΔT * exp(min((V - adex.VT) / adex.ΔT, T(50)))
+            v = plain(g, i + current - w)
+            @test Dewdrop._adex_voltage(adex, V, w, g, i, dt) === v
+            @test Dewdrop._step_V(adex, V, w, g, i, dt) === ifelse(v ≥ p.Vθ, p.Vθ, v)
+        end
+        for k in 0:120
+            compare(T(k - 100), T(k / 16), T(3k - 100), T(0.1))
+        end
+        cap = adex.VT + T(50) * adex.ΔT
+        for x in (prevfloat(cap), cap, nextfloat(cap), T(100), -floatmax(T), floatmax(T), T(-Inf), T(Inf), T(NaN))
+            compare(x, T(1), T(30), T(0.1))
+            compare(p.Vr, x, T(30), T(0.1))
+            compare(p.Vr, T(1), x, T(0.1))
+        end
+        # Set the asymptote to zero so a subnormal decay survives the addition.
+        dt = p.τ * (one(T) - log(floatmin(T)))
+        @test issubnormal(exp(-dt / p.τ))
+        compare(one(T), zero(T), -p.EL / p.R, dt)
+    end
+    foreach(check, (Float16, Float32, Float64))
+end

@@ -273,13 +273,78 @@ end
     end
 end
 
+@testitem "each synaptic input is evaluated once per target, step and member" setup = [Synapticinput] begin
+    using LoopVectorization
+    dual = (; τr = 1.0, τd = 5.0, Erev = 0.0)
+    synapses = (DeltaSynapse(), CurrentSynapse(5.0), ConductanceSynapse(5.0, 0.0), DualExpSynapse(; dual...), FrozenDualExpSynapse(; dual...))
+    runs = ((; backend = Serial()), (; backend = Fused()), (; backend = Turbo()), (; backend = Differentiable()), (; batch = 2))
+    @testset "$(nameof(typeof(syn))), $kw" for syn in synapses, kw in runs
+        calls = zeros(Int, 6, 60, get(kw, :batch, 1))
+        stimulus = FunctionalKick() do i, t, b
+            calls[i, Int(t) + 1, b] += 1
+            return 0.01
+        end
+        solve(_innet(syn, stimulus; targets = 2:5), FixedStep(1.0); progress = false, kw...)
+        @test all(isone, calls[2:5, :, :])
+        @test all(iszero, calls[[1, 6], :, :])
+    end
+end
+
+@testitem "an input leaves the sign of zero outside its targets alone" setup = [Synapticinput] begin
+    struct Hold <: Dewdrop.AbstractNeuronModel end
+    Dewdrop.float_type(::Hold) = Float64
+    Dewdrop.statevars(::Type{Hold}) = (:V, :refrac)
+    Dewdrop.membrane_step(::Hold, v, g, i, dt) = v
+    Dewdrop.threshold(::Hold, v) = false
+    Dewdrop.reset_value(::Hold) = -0.0
+    Dewdrop.refractory(::Hold) = 0.0
+
+    input(s, v) = SynapticInput(s, FunctionalKick(t -> v), 2:2)
+    projections = (input(DeltaSynapse(), -0.0), input(CurrentSynapse(1.0), 1.0))
+    net = DewdropNetwork(Hold(), 3; input = -0.0, projections, tspan = (0, 1))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+        sol = solve(net, FixedStep(1.0); record = (; I = Trace(:itot)), progress = false, kw...)
+        @test all(isequal(-0.0), sol.state.state.V)
+        @test isequal(vec(sol.record.I.data), repeat([-0.0, 1.0, -0.0], get(kw, :batch, 1)))
+    end
+end
+
+@testitem "a device schedule keeps the arrivals of each phase separate" setup = [Synapticinput] begin
+    using Adapt: adapt
+    GPUArrays.allowscalar(false)
+    dual = DualExpSynapse(; τr = 1.0, τd = 5.0, Erev = 0.0)
+    projections = (
+        SynapticInput(dual, TimedArray(fill(0.1, 6, 10); as = :kick), 2:4),
+        SynapticInput(DeltaSynapse(), ReadsV(), 3:5),
+    )
+    stimuli = (FunctionalKick(t -> 0.3), ReadsV(), FunctionalConductance(t -> 0.1; Erev = -4.0), WhiteNoise(0.1))
+    net(schedule) = DewdropNetwork(_inlif(), 6; input = 1.0, projections, stimuli, tspan = (0, 1), schedule)
+    start(schedule) = init(net(schedule), FixedStep(0.1))
+    for phases in ((:deliver, :integrate), (:integrate, :deliver), (:integrate,))
+        cpu = start(Schedule(phases..., :record))
+        device = adapt(JLArray, cpu)
+        ref = start(Dewdrop.default_schedule())
+        for _ in 1:10
+            step!(cpu)
+            step!(device)
+            step!(ref)
+            V = Array(device.state.state.V)
+            @test isequal(V, cpu.state.state.V)
+            @test isequal(V[[1, 5, 6]], ref.state.state.V[[1, 5, 6]])
+        end
+        phases == (:deliver, :integrate) && @test isequal(cpu.state.state.V, ref.state.state.V)
+    end
+end
+
 @testitem "every jump of a step is taken from the voltage at its start" setup = [Synapticinput] begin
     jumps = (_input(DeltaSynapse(), FunctionalKick(t -> 1.0), 1:6, 6), _input(DeltaSynapse(), ReadsV(), 1:6, 6))
     net(projections) = DewdropNetwork(_inlif(), 6; input = 150.0, tspan = (0.0, 60.0), projections)
     ref = _involts(net(jumps); backend = Fused())
     @test _involts(net(jumps); batch = 2)[:, 1, :] == ref
-    for order in (jumps, reverse(jumps))                      # `≈`: the paths add the jumps in another order
-        @test _involts(net(order); backend = Serial()) ≈ ref rtol = 1.0e-12
+    for order in (jumps, reverse(jumps))
+        @test isequal(_involts(net(order); backend = Serial()), ref)
+        direct = _innet(DeltaSynapse(), order[1].synapse.stimulus; stimuli = order[2].synapse.stimulus)
+        @test isequal(_involts(direct; backend = Serial()), _involts(direct; backend = Fused()))
     end
 end
 

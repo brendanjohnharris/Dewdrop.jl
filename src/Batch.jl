@@ -4,25 +4,9 @@
 # device axis. The chosen strategy is the shared-connectivity tensor batch: one
 # SparseCSR + one ring length L are broadcast across all B instances (read-only), while the
 # per-neuron state gains a trailing batch dimension: V/refrac/spiked/spike_count/Isyn/g go
-# (N,) → (N,B) and the delay ring (N_post,L) → (N_post,B,L). Each (neuron,batch) is independent,
-# so the dense work is one fused KernelAbstractions megakernel over a 2-D (N,B) ndrange and the
-# sparse scatter is one kernel over (pre,B) into the shared CSR.
-#
-# limitations (the BrainPy wall, by design): connectivity structure and per-synapse delays must
-# be identical across the batch (probabilistic connectivity construction is variable-size and
-# cannot be tensorised; the ring length L is sized once). Under shared structure you may sweep
-# initial V, the external input, and the per-instance drive stream (and, later, synaptic
-# weights). For per-instance topology use block-diagonal concatenation (one bigger network).
-#
-# Independence comes from the counter RNG's free batch axis: each column draws its drive from
-# stream `streams[b]` (the Philox high counter word), so the B instances are independent and
-# bit-reproducible. With `streams` all-zero the columns share the scalar (B=1) drive, which is
-# the bit-exact reference: column b then equals a scalar solve with that column's input/v0.
-#
-# This is a separate path: the scalar B=1 engine (DewdropIntegrator + the broadcast/fused step)
-# is untouched, so the existing suite stays bit-for-bit identical. The batched path uses KA
-# kernels on every backend (CPU threads, JLArrays, CUDA), so it is correctness-testable without
-# a GPU and delivers the ensemble throughput win on the device.
+# (N,) → (N,B) and the delay ring (N_post,L) → (N_post,B,L). The loop or kernel of
+# Fused.jl visits each cell (i,b), drawing on stream streams[b]. With stream 0 the
+# member draws as in a single run. Each column scatters into its own ring slots.
 
 using KernelAbstractions: @kernel, @index, get_backend, synchronize
 import Atomix
@@ -72,61 +56,29 @@ struct BatchedSyn{S <: AbstractSynapseModel, ACC <: NamedTuple, R, C, K} <: Abst
 end
 Adapt.@adapt_structure BatchedSyn
 
-# Per-column coefficients (a per-member sweep): a NamedTuple of length-B device vectors, resolved to a
-# per-member scalar NamedTuple at column `b`. A plain NamedTuple (the no-sweep default) ignores `b`; the
-# same seam shape as `_resolve(m, i, b) = m` on the neuron side (bit-identical, zero-cost, GPU-uniform).
+# A sweep holds one value of each coefficient per member.
 struct ColCoeffs{NT <: NamedTuple}
     cols::NT
 end
 Adapt.@adapt_structure ColCoeffs
-@inline _resolve_coeffs(c::NamedTuple, b) = c
-@inline _resolve_coeffs(c::ColCoeffs, b) = map(col -> (@inbounds col[b]), c.cols)
+@inline _cellcoeffs(c::ColCoeffs, x) = _cellcoeffs(_changes(c.cols, x.i, x.b), x)
 
-# (N,B) accumulator read/write at cell (i,b); the batched analogue of the scalar `_read_acc`/`_write_acc!`.
-@inline _read_acc(acc::NamedTuple, i, b) = map(a -> (@inbounds a[i, b]), values(acc))
-@inline function _write_acc!(acc::NamedTuple, i, b, vals::Tuple)
-    map((a, x) -> (@inbounds a[i, b] = x), values(acc), vals)
-    return nothing
-end
-
-# Batched streaming Poisson drive: the (N,B) analogue of `PoissonSourceState` (src/PoissonSource.jl).
-# Generates the `n_ext` virtual sources' Poisson events once per step (shared across the B columns; `srcidx`
-# is the source row, so the counter-RNG draw ignores the column) and scatters them through `extconn` into
-# the wrapped synapse's (N,B,L) ring (all columns), so every member is driven by the same realization (the
-# right default for a parameter sweep at fixed connectome). The constructor (dispatching on `PoissonSource`)
-# lives in src/PoissonSource.jl, included after this file.
-struct BatchedPoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, IDX, T} <: AbstractSynapseState
+# The virtual sources fire together in all members. Each member holds a copy of the firing mask.
+struct BatchedPoissonSourceState{IS <: AbstractSynapseState, EC, CC, BUF, MV, T} <: AbstractSynapseState
     inner::IS        # batched inner synapse state (its (N,B,L) ring is the deposit target)
     extconn::EC      # n_ext virtual sources → post (per-edge weights + delays)
     conn::CC         # empty outer CSR → the per-state network scatter is a no-op
     buf::BUF         # === inner.buf (BatchedRing)
     spiked::MV       # (n_ext, B) per-source firing mask
-    srcidx::IDX      # (n_ext,) source-row index; the draw is shared across columns, so it is drawn once
     p_spike::T
     seed::UInt64
 end
 function Adapt.adapt_structure(to, s::BatchedPoissonSourceState)   # `buf` as in `PoissonSourceState`
     inner = adapt(to, s.inner)
     return BatchedPoissonSourceState(
-        inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), adapt(to, s.srcidx), s.p_spike, s.seed
+        inner, adapt(to, s.extconn), adapt(to, s.conn), inner.buf, adapt(to, s.spiked), s.p_spike, s.seed
     )
 end
-
-# Once per step: which virtual sources fire (counter RNG keyed by (seed, step, source); the same draw in
-# every column), then scatter their events through `extconn` into the wrapped synapse's (N,B,L) ring.
-@inline function _batched_synprestep!(s::BatchedPoissonSourceState, integ)
-    n = integ.n
-    # one draw per source, broadcast across the B columns: keying on the source row makes the draw
-    # column-independent, so drawing it per (source, column) would repeat identical work B times
-    @. s.spiked = draw_uniform(Float64, s.seed, n, s.srcidx) < s.p_spike
-    batched_scatter!(s.buf, s.extconn, s.spiked, n; sync = false)          # deposit into all B columns of the inner ring
-    return nothing
-end
-@inline _batched_synprestep!(::AbstractSynapseState, integ) = nothing       # non-drive synapses have no prestep
-@inline _batched_synprestep_all!(s::Tuple, integ) = _foreach_tuple!(_batched_synprestep!, s, integ)
-
-# deliver/accumulate/decay delegate to the wrapped (batched) synapse, exactly like the scalar PoissonSource.
-@inline _bsyn_one(s::BatchedPoissonSourceState, i, b, n, v0, vj, gtot, itot) = _bsyn_one(s.inner, i, b, n, v0, vj, gtot, itot)
 
 # Batched SpikeSourceArray: the deterministic sibling of the batched Poisson source. The replay pattern is
 # shared across the B columns (like the Poisson source's shared draw); each step broadcasts this step's firing
@@ -148,14 +100,6 @@ end
 _step_limit(s::BatchedSpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 # `_make_batched_synstate(::SpikeSourceArray)` lives in PoissonSource.jl (which defines the model type, included
 # after this file); it constructs this state, exactly as the Poisson-source builder does.
-
-@inline function _batched_synprestep!(s::BatchedSpikeSourceArrayState, integ)
-    n = integ.n
-    s.spiked .= view(s.spikes, :, n + 1)                              # broadcast this step's column across all B columns
-    batched_scatter!(s.buf, s.extconn, s.spiked, n; sync = false)
-    return nothing
-end
-@inline _bsyn_one(s::BatchedSpikeSourceArrayState, i, b, n, v0, vj, gtot, itot) = _bsyn_one(s.inner, i, b, n, v0, vj, gtot, itot)
 
 # One generic batched synapse-state builder: allocate the `(N,B)` accumulators named by `_syn_accumulators`,
 # size the batched ring, and build the coefficients: uniform when nothing is swept, else per-column.
@@ -213,44 +157,7 @@ function _check_syn_overrides(over, nproj::Int, B::Int)
     end
     return nothing
 end
-# Per-projection synaptic contribution for cell (i,b): deliver (read+clear the ring slot due at
-# step n) → accumulate (gtot/itot) → decay, unrolled over the projection tuple at compile time. `x` is the context
-# of the cell's stimuli, as in `_syn_contribute`.
-@inline _bsyn_contribute(::Tuple{}, x, vj, gtot, itot) = (vj, gtot, itot)
-@inline function _bsyn_contribute(syns::Tuple, x, vj, gtot, itot)
-    vj, gtot, itot = _bsyn_one(first(syns), x, vj, gtot, itot)
-    return _bsyn_contribute(Base.tail(syns), x, vj, gtot, itot)
-end
-@inline _bsyn_one(s::AbstractSynapseState, x, vj, gtot, itot) = _bsyn_one(s, x.i, x.b, x.n, x.v, vj, gtot, itot)
-# Generic batched per-cell contribution: read + clear the ring slot, resolve this member's coefficients
-# (uniform → the shared NamedTuple; swept → the per-column values), then apply the same `_syn_kinetics`
-# the scalar `_syn_one` uses, so the two paths cannot drift.
-@inline function _bsyn_one(s::BatchedSyn, i, b, n, v0, vj, gtot, itot)
-    slot = mod(n, s.buf.L) + 1
-    @inbounds due = _fp_value(s.buf.slots[i, b, slot], s.buf.scale)
-    @inbounds s.buf.slots[i, b, slot] = zero(eltype(s.buf.slots))
-    return _bsyn_apply(_syn_couple(typeof(s.model)), s, i, b, due, v0, vj, gtot, itot)
-end
-@inline _bsyn_apply(::Val{:jump}, s, i, b, due, v0, vj, gtot, itot) = (vj + due, gtot, itot)
-@inline function _bsyn_apply(::Union{Val{:current}, Val{:conductance}}, s, i, b, due, v0, vj, gtot, itot)
-    # Resolve the ensemble axis first, then the per-neuron axis: a swept coefficient becomes this
-    # column's scalar, and a per-postsynaptic-neuron vector then becomes this cell's entry. Both
-    # fold away for uniform scalar coefficients.
-    c = _cellcoeffs(_resolve_coeffs(s.coeffs, b), i)
-    Δg, Δi, newacc = _syn_kinetics(s.model, _read_acc(s.acc, i, b), due, c, v0)
-    _write_acc!(s.acc, i, b, newacc)
-    return (vj, gtot + Δg, itot + Δi)
-end
-
-# `_binputval` (the per-cell input reader) lives in src/Stimuli.jl, shared with `ConstantCurrent`. Every
-# external input (input / drive / noise) is a stimulus in `integ.stimuli`, applied per cell via the ctx unrolls
-# below; the per-column stream is `streams[b]` (the counter-RNG batch axis) so the B instances stay independent
-# and reproducible (`streams` all-zero → column b reproduces the scalar batch-0 draw, the bit-exact reference).
-
-# Fused Mode A: per-member model parameters in the (N,B) megakernel. A `BatchedModel` carries per-member
-# override arrays (each length B); the kernel resolves the column's scalar model via `_resolve(m, i, b)`:
-# the same seam Heterogeneous uses per-neuron, here indexed by the batch column `b`. The connectome is the
-# single shared CSR, so memory stays O(edges) and the dynamics are fused (one launch over (N,B)).
+# Resolve overrides for a member just as Heterogeneous resolves them for a neuron.
 struct BatchedModel{M <: AbstractNeuronModel, NT <: NamedTuple, F} <: AbstractNeuronModel
     base::M
     params::NT
@@ -265,10 +172,9 @@ Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
 statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
-@inline _is_hetero(::BatchedModel) = false                   # allowed in batched init; resolved per-column in the kernel
 
 # Member values take precedence over per-neuron values, including at the initial voltage.
-@inline _resolve_member(bm::BatchedModel, i, b) = _resolved(bm.make, _resolve(bm.base, i), bm.params, i, b)
+@inline _resolve(bm::BatchedModel, i, b) = _resolved(bm.make, _resolve(bm.base, i), bm.params, i, b)
 # The kernel ignores an override whose name matches no field and reads the arrays unchecked, so check both here.
 _check_batched_model(m::AbstractNeuronModel, N::Int, B::Int) = _check_hetero(m, N)
 function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
@@ -285,51 +191,8 @@ function _check_batched_model(bm::BatchedModel, N::Int, B::Int)
     per_neuron = bm.base isa Heterogeneous ? bm.base.params : (;)
     return _check_updates(base, bm.params, N, B, per_neuron)
 end
-@inline _resolve(bm::BatchedModel, i, b) = _resolve_member(bm, i, b)
-@inline _resolve(bm::BatchedModel, i) = bm.base
-# 3-arg seam: a scalar / per-neuron model ignores the batch column.
 @inline _resolve(m::AbstractNeuronModel, i, b) = _resolve(m, i)
-
-# The batched fused dense step: deliver + drive + accumulate + membrane + decay + threshold +
-# reset + count for every (neuron,batch), in one launch over a 2-D (N,B) ndrange. A `MultiModel` has one launch
-# per group, whose rows start after `offset` (as in `_fused_kernel!`).
-@kernel function _batched_fused_kernel!(V, refrac, spiked, spike_count, itotarr, gtotarr, stimuli, syns, m, dt, n, t, streams, aux, offset)
-    I = @index(Global, Cartesian)
-    i = I[1] + offset
-    b = I[2]
-    @inbounds begin
-        v0 = V[i, b]
-        r = refrac[i, b]
-        z = zero(r)
-        gtot = zero(eltype(V))
-        str = streams[b]                            # this column's counter-RNG stream (batch axis)
-        m_i = _resolve(m, i, b)                     # per-(neuron, member) model; `= m` for a scalar model
-        x0 = stim_ctx(m_i, v0, i, b, n, t, dt, str) # :current/:kick/:conductance ctx for cell (i,b)
-        itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))          # itot base: first :current assigns
-        vj, gtot, itot = _bsyn_contribute(syns, x0, false, gtot, itot)   # accumulate against frozen v0
-        Δg, Δi = _stim_gtot(stimuli, x0)            # prescribed :conductance g(t); a strong-zero identity when absent
-        gtot = _addcond(gtot, Δg)
-        itot = _addcond(itot, Δi)
-        _store_accum!(itotarr, i, b, itot)   # materialised only when a monitor reads them back
-        _store_accum!(gtotarr, i, b, gtot)   # (`_accum_sinks`, Fused.jl); register-only otherwise
-        v = (v0 + vj) + _stim_kick(stimuli, x0)      # :jump synapses, then :kick stimuli → v
-        # subthreshold (V, aux) advance + per-column SDE noise (refractory clamps V, no noise);
-        # `aux` is `nothing` for a V-only model, which then reduces to a plain `membrane_step`.
-        w0 = _aux_read(aux, i, b)
-        v_adv, w_adv = _advance_unit(m_i, v, w0, gtot, itot, dt)
-        v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, b, n, t, dt, str)))
-        r = _refrac_tick(r, dt)
-        s = (r ≤ z) & threshold(m_i, v)
-        v = ifelse(s, reset_value(m_i), v)
-        w_new = _spike_aux(m_i, w_adv, s)
-        r = s ? _refrac_arm(refractory(m_i), dt) : r         # a branch: the division runs for spiking neurons alone
-        V[i, b] = v
-        refrac[i, b] = r
-        _aux_write!(aux, w_new, i, b)
-        spiked[i, b] = s
-        spike_count[i, b] += s
-    end
-end
+_threads_pay(m::BatchedModel, syns, stimuli, N, nt) = _threads_pay(m.base, syns, stimuli, N, nt)
 
 # Batched edge-parallel scatter: one thread per (synapse, batch). The shared CSR is broadcast
 # across B; the presynaptic source of edge e is read from the materialised `src` field (like the
@@ -352,7 +215,7 @@ end
 function batched_scatter!(buf::BatchedRing, conn::SparseCSR, spiked, now::Integer; sync::Bool = false)
     backend = get_backend(buf.slots)
     ne = nedges(conn)
-    if ne > 0
+    if ne > 0 && !isempty(spiked)
         _batched_scatter_edge_kernel!(backend)(
             buf.slots, spiked, conn.src, conn.post, conn.weight, conn.delay, Int(now), buf.L, buf.scale;
             ndrange = (ne, size(spiked, 2)),
@@ -394,8 +257,8 @@ function batched_scatter!(
     return nothing
 end
 
-@inline _bpropagate!(syn::AbstractSynapseState, integ) = (batched_scatter!(syn.buf, syn.conn, integ.spiked, integ.n; sync = false); nothing)
-@inline _bpropagate_all!(s::Tuple, integ) = _foreach_tuple!(_bpropagate!, s, integ)
+@inline _scatter_nosync!(buf::BatchedRing, conn, spiked, integ) =
+    batched_scatter!(buf, conn, spiked, integ.n; sync = false)
 
 # Batched compacted scatter (the per-column analogue of src/Compaction.jl)
 # Each batch column has its own spiking set, so the compacted list is per-column: `active` is
@@ -454,16 +317,15 @@ function batched_compacted_scatter!(buf::BatchedRing, conn::SparseCSR, active, n
 end
 
 @inline function _bcompacted_propagate!(syn::AbstractSynapseState, active, na, max_na, integ)
-    _compacts(syn.conn, max_na) || return _bpropagate!(syn, integ)       # the launch is as wide as the busiest member
+    _compacts(syn.conn, max_na) || return _propagate_nosync!(syn, integ)       # the launch is as wide as the busiest member
     batched_compacted_scatter!(syn.buf, syn.conn, active, na, max_na, integ.n; sync = false)
     return nothing
 end
 @inline _bcompacted_propagate_all!(s::Tuple, active, na, max_na, integ) =
     _foreach_tuple!(_bcompacted_propagate!, s, active, na, max_na, integ)
 
-# Propagate dispatched on the batched compaction scratch (mirrors the scalar `_propagate_step!`).
-@inline _batched_propagate_step!(::Nothing, integ) = _bpropagate_all!(integ.syns, integ)
-function _batched_propagate_step!(c::BatchedCompactionScratch, integ)
+function _propagate_step!(c::BatchedCompactionScratch, integ)
+    isempty(integ.spiked) && return nothing
     backend = get_backend(integ.spiked)
     fill!(c.na, 0)
     _batched_compactify_kernel!(backend)(c.active, c.na, integ.spiked; ndrange = size(integ.spiked))
@@ -487,8 +349,8 @@ mutable struct BatchedIntegrator{M, ST, SM, A, T, BL, C, IT, GT, SY, MO, STR, CO
     const arch::A
     const spiked::BL
     const spike_count::C
-    const itot::IT               # (N,B) input-current accumulator, materialised in-kernel (records :itot)
-    const gtot::GT               # (N,B) conductance accumulator, materialised in-kernel (records :gtot)
+    const itot::IT               # (N,B) input-current accumulator, stored when recorded
+    const gtot::GT               # (N,B) conductance accumulator, stored when recorded
     const syns::SY
     const monitors::MO
     const streams::STR
@@ -516,9 +378,9 @@ _init_batched_voltage_model!(V, m, v0, ::Type{T}, seed, streams) where {T} =
 _init_batched_voltage_model!(V, bm::BatchedModel, v0, ::Type{T}, seed, streams) where {T} =
     _init_batched_voltage_model!(V, bm.base, v0, T, seed, streams)
 # With no explicit v0 each cell starts at its own resolved resting potential, so a swept `EL` sets its
-# member's initial condition instead of every column starting at the unswept base's. `_resolve_member`
-# is the same function the megakernel uses, so this stays GPU-safe.
-@inline _resting_member(bm::BatchedModel, i, b) = _resting(_resolve_member(bm, i, b))
+# member's initial condition instead of every column starting at the unswept base's. `_resolve`
+# is the same function the cell step uses, so this stays GPU-safe.
+@inline _resting_member(bm::BatchedModel, i, b) = _resting(_resolve(bm, i, b))
 function _init_batched_voltage_model!(V, bm::BatchedModel, ::Nothing, ::Type{T}, seed, streams) where {T}
     V .= T.(_resting_member.(bm, 1:size(V, 1), reshape(1:size(V, 2), 1, :)))
     return V
@@ -545,13 +407,14 @@ function _init_batched_voltage!(V, EL, v0::AbstractMatrix, ::Type{T}, seed, stre
     return V
 end
 function _init_batched_voltage!(V, EL, v0::Tuple{<:Real, <:Real}, ::Type{T}, seed, streams) where {T}
+    isempty(V) && return V
     backend = get_backend(V)
     _batched_v0_kernel!(backend)(V, T(v0[1]), T(v0[2]), domain_seed(seed, DOMAIN_INITIALV), streams; ndrange = size(V))
     applicable(synchronize, backend) && synchronize(backend)
     return V
 end
 
-function _batched_init(
+Base.@constprop :aggressive function _batched_init(
         prob::DewdropNetwork, alg::FixedStep, B::Int;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
@@ -563,7 +426,7 @@ function _batched_init(
     dt = T(alg.dt)
     _check_drive(prob.drive, dt)
     _is_hetero(prob.model) && _check_hetero_schedule(prob.schedule)
-    # the megakernel runs the phases of the canonical schedule in one pass
+    # the fused step runs the phases of the canonical schedule in one pass
     prob.schedule == default_schedule() ||
         throw(ArgumentError("a batched run (`batch = B`) requires the canonical schedule; run the members one by one, or with `mode = :multirun` of a `batch([nets…])`"))
     # STDP in the ensemble batch needs per-column (nedges,B) weights + traces (a follow-on); the
@@ -596,8 +459,8 @@ function _batched_init(
     _init_batched_voltage_model!(state.state.V, model, v0, T, v0_seed, str)
     spiked = fill!(allocate(arch, Bool, N, B), false)
     spike_count = fill!(allocate(arch, Int, N, B), 0)
-    itot = fill!(allocate(arch, T, N, B), zero(T))      # materialised by the kernel so Trace(:itot)/:gtot
-    gtot = fill!(allocate(arch, T, N, B), zero(T))      # record real values per (neuron, member)
+    itot = fill!(allocate(arch, T, N, B), zero(T))
+    gtot = fill!(allocate(arch, T, N, B), zero(T))
     # per-projection batched synapse states; `syn_overrides[j]` (a NamedTuple like `(; a = avec)`) makes
     # chosen scalar params of projection j vary per member (the generic synaptic sweep, e.g. `delta`).
     _check_syn_overrides(syn_overrides, length(prob.projections), B)
@@ -614,8 +477,7 @@ function _batched_init(
         c isa AbstractVector && length(c) != N && throw(ArgumentError("input vector length $(length(c)) ≠ N = $N"))
     end
     nsteps = round(Int, (prob.tspan[2] - prob.tspan[1]) / dt)
-    monitors = _make_batched_monitors(record, arch, T, N, B, nsteps, alg.dt, prob.subpops)
-    foreach(m -> _check_source(m, syns), monitors)
+    monitors = _make_monitors(record, prob, alg, size(spiked), nsteps, syns)
     # fail at init, not mid-solve: the compacted scatter has no plastic variant (STD deposits w·x)
     scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
         throw(ArgumentError("scatter = :compacted is not supported with plasticity (STD); use scatter = :edge (the default)"))
@@ -632,28 +494,12 @@ function _batched_init(
     )
 end
 
-@inline function _launch_group!(backend, m, integ::BatchedIntegrator, st, offset::Int, len::Int)
-    ia, ga = _accum_sinks(integ)
-    _batched_fused_kernel!(backend)(
-        st.V, st.refrac, integ.spiked, integ.spike_count, ia, ga, integ.stimuli,
-        integ.syns, m, integ.dt, integ.n, _step_time(integ), integ.streams, _aux_col(st, m), offset;
-        ndrange = (len, integ.batch),
-    )
-    return nothing
-end
-
-function _batched_step!(integ::BatchedIntegrator)
-    _batched_synprestep_all!(integ.syns, integ)         # streaming drives → fill the (N,B) ring (shared across columns)
-    st = integ.state.state
-    _launch_groups!(get_backend(st.V), integ.model, integ, st)       # one launch per group of a `MultiModel` (Fused.jl)
-    _batched_propagate_step!(integ.compaction, integ)   # edge-parallel, or compacted per column
-    _record_all!(integ.monitors, integ)
-    return nothing
-end
+@inline _streams(integ::BatchedIntegrator) = integ.streams
+@inline _threaded(::BatchedIntegrator, ::ThresholdSpikes) = true
 
 function CommonSolve.step!(integ::BatchedIntegrator)
     integ.n < integ.nsteps || _check_extra_step(integ)
-    _batched_step!(integ)
+    _fused_step!(integ)
     integ.n += 1
     integ.t = _step_time(integ)
     _maybe_sync!(integ)
@@ -675,9 +521,10 @@ end
 """
     BatchedSolution
 
-The result of a batched run: final `(N,B)` SoA state, `(N,B)` per-cell `spike_count`, the batch
-size, and `record` (a NamedTuple of batched monitor results). Column `b` is the b-th ensemble
-instance. The network's named subpopulations travel along, so `firing_rate(sol, :E)` restricts to
+A batched run returns the final `(N,B)` state, per-cell `spike_count`, the batch size and
+`record` (a named tuple of monitor results). Each column holds one member. All members
+use the cell step of [`Fused`](@ref), in a CPU loop or a GPU kernel per model group.
+The network's named subpopulations travel along, so `firing_rate(sol, :E)` restricts to
 one of them (as on a scalar [`DewdropSolution`](@ref)). See [`firing_rate`](@ref).
 """
 struct BatchedSolution{ST, C, T, R, SP}
@@ -709,247 +556,3 @@ Per-cell firing rate of named subpopulation `name`, as a `(|name|, B)` array.
 """
 firing_rate(sol::BatchedSolution, name::Symbol) =
     view(sol.spike_count, _subrange(sol.subpops, name), :) ./ duration(sol)
-
-# Batched recording
-# A batched monitor inserts B as a middle axis with time trailing: per-unit window/store are
-# (n_out, B, Wcols)/(n_out, B, ncols), aggregate are (B, Wcols)/(B, ncols). Because time stays
-# the last axis the windowed device→host flush is the same rank-generic bulk copy as the scalar
-# path. The spec types (Trace/Spikes/Aggregate), source descriptors, `_read`, `_resolve_idx`,
-# and `RecordResult` are reused verbatim; only the buffer rank and the (n,b) selection differ.
-
-@inline _lead(::AbstractArray{<:Any, Nd}) where {Nd} = ntuple(_ -> Colon(), Nd - 1)   # all axes but time
-@inline _timecol(A, c) = @inbounds view(A, _lead(A)..., c)
-@inline _timerange(A, r) = @inbounds view(A, _lead(A)..., r)
-
-mutable struct BatchedWindow{W <: AbstractArray, H <: AbstractArray}
-    const window::W      # arch-resident staging (…, Wcols), time trailing
-    const store::H        # host-resident result (…, ncols)
-    const Wcols::Int
-    filled::Int
-    flushed::Int
-    host::Union{Nothing, H}   # reusable landing buffer for a device window; allocated on first flush
-end
-# adapt only the device window; the host store stays a host Array (the device-window/host-store split)
-Adapt.adapt_structure(to, wb::BatchedWindow) =
-    BatchedWindow(adapt(to, wb.window), wb.store, wb.Wcols, wb.filled, wb.flushed, wb.host)
-function BatchedWindow(arch, ::Type{E}, leaddims::Dims, ncols::Integer) where {E}
-    Wcols = min(Int(ncols), _DEFAULT_WINDOW)
-    window = fill!(allocate(arch, E, leaddims..., Wcols), zero(E))
-    store = fill!(Array{E}(undef, leaddims..., Int(ncols)), zero(E))
-    return BatchedWindow(window, store, Wcols, 0, 0, nothing)
-end
-@inline _bwcol(wb::BatchedWindow) = wb.filled + 1
-@inline _bwindowslice(wb::BatchedWindow{<:Array}) = _timerange(wb.window, 1:wb.filled)
-function _bwindowslice(wb::BatchedWindow)                    # device → host, one bulk copy of the full window
-    wb.host === nothing && (wb.host = similar(wb.store, size(wb.window)))   # reused across flushes
-    copyto!(wb.host, wb.window)
-    return _timerange(wb.host, 1:wb.filled)
-end
-function flush!(wb::BatchedWindow)
-    wb.filled == 0 && return wb
-    @inbounds copyto!(_timerange(wb.store, (wb.flushed + 1):(wb.flushed + wb.filled)), _bwindowslice(wb))
-    wb.flushed += wb.filled
-    wb.filled = 0
-    return wb
-end
-@inline function _badvance!(wb::BatchedWindow)
-    wb.filled += 1
-    wb.filled == wb.Wcols && flush!(wb)
-    return nothing
-end
-@inline _bdue(m, integ) = (integ.n % m.every == 0) && (m.buf.flushed + m.buf.filled < size(m.buf.store)[end])
-
-# unit selection on a batched (N,B) source: all rows, or a row subset (batch axis kept)
-@inline _bselect(arr, ::Colon) = arr
-@inline _bselect(arr, idx) = @inbounds @view arr[idx, :]
-
-struct BatchedPerUnit{S, I, W <: BatchedWindow}
-    src::S
-    idx::I
-    buf::W
-    every::Int
-    bin::Int
-end
-Adapt.@adapt_structure BatchedPerUnit
-struct BatchedAgg{S, I, W <: BatchedWindow, R, A}
-    src::S
-    idx::I
-    buf::W
-    every::Int
-    n::Int
-    bin::Int
-    acc::A               # (1, B) arch-resident scratch: the device reduction's destination
-end
-function Adapt.adapt_structure(to, m::BatchedAgg{S, I, W, R}) where {S, I, W, R}
-    src, idx, buf, acc = adapt(to, m.src), adapt(to, m.idx), adapt(to, m.buf), adapt(to, m.acc)
-    return BatchedAgg{typeof(src), typeof(idx), typeof(buf), R, typeof(acc)}(
-        src, idx, buf, m.every, m.n, m.bin, acc
-    )
-end
-
-@inline _broom(m) = m.buf.flushed + m.buf.filled < size(m.buf.store)[end]
-_step_limit(m::Union{BatchedPerUnit, BatchedAgg}, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
-
-@inline function record!(m::BatchedPerUnit, integ)
-    m.bin > 1 && return _brecord_binned!(m, integ)
-    _bdue(m, integ) || return nothing
-    @inbounds _timecol(m.buf.window, _bwcol(m.buf)) .= _bselect(_read(m.src, integ), m.idx)
-    _badvance!(m.buf)
-    return nothing
-end
-
-# The batched mirror of `_record_binned!`: accumulate every step, close on the bin's last step.
-@inline function _brecord_binned!(m::BatchedPerUnit, integ)
-    _broom(m) || return nothing
-    r = integ.n % m.bin
-    w = @inbounds _timecol(m.buf.window, _bwcol(m.buf))
-    vals = _bselect(_read(m.src, integ), m.idx)
-    r == 0 ? (w .= vals) : (w .+= vals)
-    if r == m.bin - 1
-        _closebin!(w, m.src, m.bin)
-        _badvance!(m.buf)
-    end
-    return nothing
-end
-
-# aggregate: reduce the selected units to one scalar per batch member. `sum!` folds the (n_out, B)
-# slice down its unit axis with the backend's own tree reduction, where one thread per column b would
-# walk all n_out units serially -- B threads is as under-parallel on a GPU as the scalar path's one was.
-# Measured on an L40S at B = 32, the reduction's whole-run cost falls from 1.5s to 0.11s at 10k units
-# (the solve itself 1.95x faster) and from 7.9s to 0.10s at 50k; it is flat in N, since two launches per
-# step dominate the reduction itself. The CPU backend gains 5-16x too (a plain reduction beats a
-# launch). Isolated, the kernel's single launch is cheaper below ~2k units, but not by enough to show up
-# in a run, and gating on size would make the summation order depend on N. The scratch is what
-# makes this safe: `sum!(slot; init = false)` would accumulate the destination once per block, so the
-# reduction can never read the running window slot directly.
-function _baggregate!(buf::BatchedWindow, vals, m::BatchedAgg{S, I, W, R}, col, ncells, accum::Bool = false) where {S, I, W, R}
-    T = eltype(buf.window)
-    sum!(m.acc, vals)                                   # (1, B): init = true, the only shape `sum!` gets right here
-    slot = @inbounds view(buf.window, :, col)
-    if R === :mean                                      # divide, matching the scalar CPU `_finalize` (Monitors.jl)
-        d = T(ncells)
-        accum ? (slot .+= vec(m.acc) ./ d) : (slot .= vec(m.acc) ./ d)
-    else
-        accum ? (slot .+= vec(m.acc)) : (slot .= vec(m.acc))
-    end
-    return nothing
-end
-@inline function record!(m::BatchedAgg, integ)
-    m.bin > 1 && return _brecord_binned!(m, integ)
-    _bdue(m, integ) || return nothing
-    _baggregate!(m.buf, _bselect(_read(m.src, integ), m.idx), m, _bwcol(m.buf), m.n)
-    _badvance!(m.buf)
-    return nothing
-end
-
-@inline function _brecord_binned!(m::BatchedAgg, integ)
-    _broom(m) || return nothing
-    r = integ.n % m.bin
-    col = _bwcol(m.buf)
-    _baggregate!(m.buf, _bselect(_read(m.src, integ), m.idx), m, col, m.n, r != 0)
-    if r == m.bin - 1
-        _closebin!(@inbounds(_timecol(m.buf.window, col)), m.src, m.bin)
-        _badvance!(m.buf)
-    end
-    return nothing
-end
-
-# spec → batched monitor (mirrors scalar `_materialize`, reusing _srcof/_resolve_idx/_nsel/_ncols). `dt`
-# (the solve step as given, ms) is threaded so time-aware monitors can resolve a sampling rate (Welch) and
-# window edges (Fano, which `T(dt)` would misplace); the per-unit/aggregate monitors ignore it.
-function _bmaterialize(spec::Trace, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)   # :itot/:gtot are materialised per (neuron, member) in the batched kernel
-    buf = BatchedWindow(arch, T, (_nsel(N, idx), Int(B)), _ncols(nsteps, spec.every, spec.bin))
-    return BatchedPerUnit(_srcof(spec), idx, buf, spec.every, spec.bin)
-end
-function _bmaterialize(spec::Spikes, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    buf = BatchedWindow(
-        arch, _spiketype(spec.bin), (_nsel(N, idx), Int(B)),
-        _ncols(nsteps, spec.every, spec.bin)
-    )
-    return BatchedPerUnit(SpikeSrc(), idx, buf, spec.every, spec.bin)
-end
-function _bmaterialize(spec::Aggregate, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.inner.of, subpops)
-    buf = BatchedWindow(arch, T, (Int(B),), _ncols(nsteps, spec.every, spec.bin))
-    src = spec.inner isa Spikes ? SpikeSrc() : _srcof(spec.inner)
-    acc = fill!(allocate(arch, T, 1, Int(B)), zero(T))
-    return BatchedAgg{typeof(src), typeof(idx), typeof(buf), spec.reducer, typeof(acc)}(
-        src, idx, buf, spec.every, _nsel(N, idx), spec.bin, acc
-    )
-end
-_bmaterialize(::Probe, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} =
-    error("Probe is not supported in batched runs (needs an (n,B) batched layout); use Trace/Spikes/Aggregate")
-
-_result(m::BatchedPerUnit{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
-_result(m::BatchedPerUnit) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
-_result(m::BatchedAgg{S, I, W, R}) where {S, I, W, R} = _aggregate_result(m, R)
-
-# Batched streaming temporal monitors (MADev / Welch). Fold each step's selected (n_out, B) slice into a
-# streaming reducer (TemporalReducers.jl): no window/store, so memory is O(maxlag)/O(nfft), not O(nsteps), but
-# for the table of window edges of `Fano`.
-# Skip the first `start` steps of the run (transient), then record every `every`-th step, indexing recorded
-# samples 1, 2, …. `update!`/`result` run host-orchestrated (kernel launch / batched rfft + broadcasts), so
-# the monitor is never passed into a kernel; its reducer arrays are already arch-resident (adapt is identity).
-_srcof_var(var::Symbol) = var in (:gtot, :itot) ? AccumSrc{var}() : StateSrc{var}()
-
-mutable struct BatchedTemporalMonitor{R, S, I}
-    reducer::R
-    src::S
-    idx::I
-    start::Int       # transient: ignore steps with integ.n < start
-    every::Int
-    k::Int           # recorded-sample counter (1-based index handed to the reducer)
-    kind::Symbol     # :madev | :welch
-end
-
-# Which batched monitors read `integ.itot` / `integ.gtot` (see `_accum_sinks`, Fused.jl): the batched
-# megakernel materialises the accumulators only for these.
-_reads_accum(::Type{<:BatchedPerUnit{<:AccumSrc}}) = true
-_reads_accum(::Type{<:BatchedAgg{<:AccumSrc}}) = true
-_reads_accum(::Type{<:BatchedTemporalMonitor{R, <:AccumSrc}}) where {R} = true
-
-function _bmaterialize(spec::MADev, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    red = StreamingMADev(arch, T, _nsel(N, idx), Int(B), spec.lags)
-    return BatchedTemporalMonitor(red, _srcof_var(spec.var), idx, spec.transient, spec.every, 0, :madev)
-end
-function _bmaterialize(spec::Welch, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    fs = 1 / (T(dt) * spec.every)            # recorded sampling rate
-    red = StreamingWelch(arch, T, _nsel(N, idx), Int(B), fs, spec.f_min)
-    return BatchedTemporalMonitor(red, _srcof_var(spec.var), idx, spec.transient, spec.every, 0, :welch)
-end
-# SpikeRate / Fano consume the (N,B) spike mask (`SpikeSrc`); their recorded rate is fs = 1/(every·dt).
-function _bmaterialize(spec::SpikeRate, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    red = StreamingRate(arch, T, _nsel(N, idx), Int(B), float(dt) * spec.every)
-    return BatchedTemporalMonitor(red, SpikeSrc(), idx, spec.transient, spec.every, 0, :rate)
-end
-function _bmaterialize(spec::Fano, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    red = StreamingFano(arch, T, _nsel(N, idx), Int(B), spec.taus, float(dt) * spec.every, fld(Int(nsteps), spec.every) + 2)
-    return BatchedTemporalMonitor(red, SpikeSrc(), idx, spec.transient, spec.every, 0, :fano)
-end
-
-@inline function record!(m::BatchedTemporalMonitor, integ)
-    # `integ.n` is 0-based here (incremented after `_record_all!`), matching the Trace monitor's `_bdue`:
-    # record n = start, start+every, … (`start` = transient steps skipped; start = 0 skips none).
-    (integ.n >= m.start && (integ.n - m.start) % m.every == 0) || return nothing
-    m.k += 1
-    update!(m.reducer, _bselect(_read(m.src, integ), m.idx), m.k)
-    return nothing
-end
-@inline _finalize!(::BatchedTemporalMonitor) = nothing      # streaming reducer: nothing to flush
-_step_limit(::BatchedTemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # its window edges are tabulated for the run
-
-function _result(m::BatchedTemporalMonitor)
-    r = result(m.reducer, m.k)
-    data = m.kind === :welch ? permutedims(r, (2, 3, 1)) : r   # welch (nfreq,n_out,B) → (n_out,B,nfreq); madev already (n_out,B,nlags)
-    return RecordResult(data, adapt(Array, m.idx), m.every, m.kind)
-end
-
-_make_batched_monitors(::Nothing, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} = (;)
-_make_batched_monitors(record::NamedTuple, arch, ::Type{T}, N, B, nsteps, dt, subpops) where {T} =
-    map(spec -> _bmaterialize(spec, arch, T, N, B, nsteps, dt, subpops), record)

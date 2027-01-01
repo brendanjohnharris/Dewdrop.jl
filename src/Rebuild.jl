@@ -92,24 +92,23 @@ _host_model(m) = isbits(m) ? m : _move_fields(m, adapt(Array, _fields(m)), "Adap
 _private(host) = _stored(host, deepcopy(_fields(host)))
 function _roundtrips(m)
     return try
-        host = _host_model(m)
-        own = _private(host)
-        _constructs(own) && _same(own, host)
+        _keeps_fields(m)
     catch e
         e isa InterruptException && rethrow()
         false
     end
 end
+# A constructor that takes the fields of the base and throws for others objects to a value, so let its error through.
+function _keeps_fields(m)
+    host = _host_model(m)
+    own = _private(host)
+    return _constructs(own) && _same(own, host)
+end
 # Whether the constructor keeps the fields of `own`. An array that it changes in place still equals itself, so compare
 # `own` with the original afterwards.
 function _constructs(own)
-    return try
-        copy = typeof(own)(values(_fields(own))...)
-        typeof(copy) === typeof(own) && _same(copy, own)
-    catch e
-        e isa InterruptException && rethrow()
-        false
-    end
+    copy = typeof(own)(values(_fields(own))...)
+    return typeof(copy) === typeof(own) && _same(copy, own)
 end
 _custom(m) = applicable(rebuild, m, _fields(m))
 _can_update(m) = _custom(m) || _roundtrips(m)
@@ -131,7 +130,7 @@ function _setparams(m, nt::NamedTuple)
     fields === _fields(m) && return m
     _custom(m) && return rebuild(m, fields)::M
     new = rebuild(M, fields)
-    _roundtrips(m) && _roundtrips(new) || throw(_update_error(m))
+    _roundtrips(m) && _keeps_fields(new) || throw(_update_error(m))
     return new
 end
 

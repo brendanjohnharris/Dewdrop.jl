@@ -76,6 +76,8 @@ Experimental, but broad. Implemented and tested:
   (`Auto` chooses `Fused` or `Serial`), optional SIMD with `Turbo`, a CUDA GPU path via a fused
   megakernel, and ensemble + block-diagonal batching.
 - **Training** with `backend = Differentiable()` on the CPU uses real spikes and a logistic derivative.
+  Fit connection weights and neuron parameters. Each neuron can have its own parameters or share them
+  with a group, even when groups use different models.
   Use `Differentiable(; smooth = true)` for fractional spikes and checks by finite differences.
 - **Outputs**: opt-in windowed monitors (`Trace`/`Spikes`/`Aggregate`/`Probe`), named
   subpopulations (`sol[:E]`), `Unitful` inputs, labelled
@@ -102,10 +104,9 @@ items, `runtests("stats")` one file, and `runtests()` everything. Tag an item `:
 
 ## Benchmarks
 
-On an identical recurrent E/I AdEx network (same connectome, verified statistics), Dewdrop's `Fused`
-backend is the **fastest CPU simulator at scale** (3.4× faster than Brian2's compiled C++ and 15.6×
-faster than NEST at N=512k) and the **fastest on the GPU** (2.2× brian2cuda, 8× GeNN), while staying
-competitive with both at small sizes. Full methodology and tables are in the
-[benchmarks documentation](https://brendanjohnharris.github.io/Dewdrop.jl/dev/benchmarks).
+On the same recurrent network of AdEx neurons, Dewdrop is the fastest of seven simulators for large networks: with
+512,000 neurons, it takes 3.8 s on 16 CPU cores and 0.18 s on a GPU for 500 ms, against 16.8 s for Brian2 (one core)
+and 0.42 s for BrainPy, the next fastest. Brian2 on the CPU and GeNN on the GPU are faster up to 8,000 neurons. See
+the [benchmarks](https://brendanjohnharris.github.io/Dewdrop.jl/dev/benchmarks) for the method and all numbers.
 
 ![Simulation time and peak memory versus network size, on CPU and GPU, across simulators.](docs/src/assets/comparison.png)

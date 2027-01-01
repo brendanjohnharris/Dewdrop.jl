@@ -6,8 +6,8 @@
 """
     SynapticInput(synapse, stimulus, targets)
 
-An external input that arrives through a synapse. In each step, `stimulus` gives the weight delivered to each neuron of
-the range `targets`, and `synapse` turns it into a conductance, a current, or a voltage jump, with its own decay and
+An external input that arrives through a synapse. Each step evaluates `stimulus` once per neuron in `targets`.
+The `synapse` turns that weight into a conductance, a current, or a voltage jump, with its own decay and
 reversal potential. The `stimulus` is one that would otherwise kick the voltage: a [`PoissonDrive`](@ref), an
 [`InhomogeneousPoisson`](@ref), a [`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`. Its values are plain
 numbers in the unit of the synapse's weights, converted to the float type of the neurons. Give a weight without a unit:
@@ -59,48 +59,54 @@ function _check_synapse(s::SynapticInput, N, nsteps, dt)
 end
 
 # The state of a single or batched run: that of the wrapped synapse, whose delay ring stays empty, and the stimulus.
-struct SynapticInputState{IS <: AbstractSynapseState, ST, C, BUF, J} <: AbstractSynapseState
+struct SynapticInputState{IS <: AbstractSynapseState, ST, C, BUF} <: AbstractSynapseState
     inner::IS
     stimulus::ST
     targets::UnitRange{Int}
     conn::C          # empty: the scatter of the network's spikes finds no edges
     buf::BUF         # === inner.buf
-    jump::J          # Serial and Turbo: the voltage jumps of the step, for a voltage-jump synapse; else `nothing`
 end
-_input_state(s::SynapticInput, conn, inner, jump = nothing) =
-    SynapticInputState(inner, s.stimulus, s.targets, conn, inner.buf, jump)
+_input_state(s::SynapticInput, conn, inner) =
+    SynapticInputState(inner, s.stimulus, s.targets, conn, inner.buf)
 function Adapt.adapt_structure(to, s::SynapticInputState)      # `buf` as in `PoissonSourceState`
     inner = adapt(to, s.inner)
-    return SynapticInputState(inner, adapt(to, s.stimulus), s.targets, adapt(to, s.conn), inner.buf, adapt(to, s.jump))
+    return SynapticInputState(inner, adapt(to, s.stimulus), s.targets, adapt(to, s.conn), inner.buf)
 end
-function _make_synstate(arch, s::SynapticInput, conn, ::Type{T}, N, dt) where {T}
-    jump = _syn_couple(typeof(s.synapse)) === Val(:jump) ? fill!(allocate(arch, T, Int(N)), zero(T)) : nothing
-    return _input_state(s, conn, _make_synstate(arch, s.synapse, conn, T, N, dt), jump)
-end
+_make_synstate(arch, s::SynapticInput, conn, ::Type{T}, N, dt) where {T} =
+    _input_state(s, conn, _make_synstate(arch, s.synapse, conn, T, N, dt))
 _make_batched_synstate(arch, s::SynapticInput, conn, ::Type{T}, N, B, dt, over) where {T} =       # the ring is never read
     _input_state(s, conn, _make_batched_synstate(arch, s.synapse, conn, T, N, B, dt, over; ringrows = 0))
 _step_limit(s::SynapticInputState, nsteps) = _step_limit(s.stimulus, nsteps)
 _check_rates(s::SynapticInputState, columns, dt) = _check_rates(s.stimulus, columns, dt)
-@inline _syn_acc(s::SynapticInputState) = _syn_acc(s.inner)
 
-# the weight that arrives in the cell of context `x` (`stim_ctx`)
-@inline _arriving(s::SynapticInputState, x) = _arriving(s.stimulus, s.targets, x)
-@inline _arriving(stimulus, targets, x) = x.i in targets ? oftype(x.v, stim_kick(stimulus, x)) : zero(x.v)
-@inline _syn_one(s::SynapticInputState, x, vj, gtot, itot) =
-    _syn_apply(_syn_couple(typeof(s.inner.model)), s.inner, x.i, _arriving(s, x), x.v, vj, gtot, itot)
-@inline _bsyn_one(s::SynapticInputState, x, vj, gtot, itot) =
-    _bsyn_apply(_syn_couple(typeof(s.inner.model)), s.inner, x.i, x.b, _arriving(s, x), x.v, vj, gtot, itot)
-
-# Serial and Turbo: broadcast into every accumulator. A voltage-jump synapse takes its jumps before any jump of the
-# step reaches `V`, as the kernels do, so a stimulus that reads the voltage gets that of the start of the step.
-@inline function _arrivals(s, integ)                           # lazy; a closure, since a `Ref(s)` would allocate
-    m, n, t, dt, V = integ.model, integ.n, _step_time(integ), integ.dt, integ.state.state.V
-    stimulus, targets = s.stimulus, s.targets
-    return Base.broadcasted((v, i) -> _arriving(stimulus, targets, stim_ctx(m, v, i, 1, n, t, dt, 0)), V, eachindex(V))
+# Only targets take part. Even adding zero to a non-target can change the sign of its voltage or current.
+@inline _arriving(stimulus, x) = oftype(x.v, stim_kick(stimulus, x))
+@inline function _syn_one(s::SynapticInputState, x, vj, gtot, itot)
+    x.i in s.targets || return (vj, gtot, itot)
+    return _syn_one(s.inner, x, vj, gtot, itot, _arriving(s.stimulus, x))
 end
-@inline _arrive!(a, s, integ) = (a .+= _arrivals(s, integ); nothing)
-@inline _deliver!(s::SynapticInputState, integ) = _foreach_tuple!(_arrive!, values(s.inner.acc), s, integ)
-@inline _stage_jump!(s::SynapticInputState, integ) = s.jump === nothing ? nothing : (s.jump .= _arrivals(s, integ); nothing)
-@inline _deliver_jump!(s::SynapticInputState, integ) = s.jump === nothing ? nothing : (integ.state.state.V .+= s.jump; nothing)
-@inline _accumulate!(s::SynapticInputState, gtot, itot, V) = _accumulate!(s.inner, gtot, itot, V)
-@inline _decay!(s::SynapticInputState) = _decay!(s.inner)
+
+@inline _transmission(s::SynapticInputState) = s.inner
+@inline _shared_arrivals(s::SynapticInputState) = length(_syn_acc(s)) > 1
+@inline function _arrivals(s, integ)
+    step = _StimStep(integ, s.stimulus)
+    V = view(integ.state.state.V, s.targets)
+    return Base.broadcasted(_stim_at, _arriving, step, V, s.targets)
+end
+@inline _target_views(acc, r) = map(a -> view(a, r), acc)
+@inline function _deliver_to!(s::SynapticInputState, acc, integ)
+    due = _arrivals(s, integ)
+    if _shared_arrivals(s)
+        weights = view(integ.arrivals, s.targets)
+        weights .= due
+    else
+        weights = due
+    end
+    return _foreach_tuple!(_add_arrivals!, _target_views(acc, s.targets), weights)
+end
+
+@inline function _accumulate!(s::SynapticInputState, gtot, itot, V)
+    r = s.targets
+    acc = _target_views(values(_syn_acc(s)), r)
+    return _accumulate!(s.inner, view(gtot, r), view(itot, r), view(V, r), acc)
+end

@@ -419,6 +419,79 @@ end
     end
 end
 
+@testitem "one step adds each kind of input in its own order" setup = [Stimuli] begin
+    # The spacing at a is 2. Ties round to even, so (a + 1) + 3 is a + 6, (a + 3) + 1 is a + 2
+    # and a + (1 + 3) is a + 4.
+    a = 2.0^53 + 2
+    conductance(g) = FunctionalConductance(t -> g; Erev = -1.0)
+    kick(v) = TimedArray(reshape(v, :, 1); as = :kick)
+    jump(v) = SynapticInput(DeltaSynapse(), kick(v), 1:4)
+    projections = (jump([1.0, 0, 1, 0]), jump([3.0, 0, 0, 0]))
+    stimuli = (
+        ConstantCurrent(1.0), ConstantCurrent(3.0), conductance(a), conductance(1.0), conductance(3.0),
+        kick([0.0, a, 3, 0]), kick([0.0, 1, 0, 0]), kick([0.0, 3, 0, 0]),
+        _Given(:noise, -a), _Given(:noise, -1.0), _Given(:noise, -3.0),
+    )
+    m = LIF(; τ = Inf, EL = 0.0, Vθ = Inf, Vr = 0.0, R = 0.0, tref = 0.0)  # no drift
+    net = DewdropNetwork(m, 4; input = a, tspan = (0, 1), projections, stimuli)
+    record = (; I = Trace(:itot), g = Trace(:gtot))
+    for backend in (Serial(), Fused())
+        sol = solve(net, FixedStep(1.0); backend, v0 = [a, 0, a, 0], record, progress = false)
+        # Currents add from the left, conductances from the right. Each reversal is -1.
+        @test vec(sol.record.g.data) == fill(a + 4, 4)
+        @test vec(sol.record.I.data) == fill(2.0, 4)
+        # Two jumps, three kicks, one of each, or neither. Noise adds -(a + 4) to all four.
+        @test isequal(sol.state.state.V, [0.0, 0, 2, -(a + 4)])
+    end
+end
+
+@testitem "Serial and Fused agree at every step for combined stimuli and projections" setup = [Stimuli] begin
+    function same_steps(net)
+        alg = FixedStep(0.1)
+        a = init(net, alg; backend = Serial())
+        b = init(net, alg; backend = Fused())
+        for _ in 1:a.nsteps
+            step!(a)
+            step!(b)
+            isequal(a.state.state.V, b.state.state.V) || return false
+            isequal(a.state.state.refrac, b.state.state.refrac) || return false
+            a.spiked == b.spiked || return false
+        end
+        return a.spike_count == b.spike_count && minimum(a.spike_count) > 5
+    end
+    # Each combination runs in one of the two number types, since each takes seconds to compile.
+    @testset "$T" for (T, single) in ((Float32, true), (Float64, false))
+        N = 16
+        m = LIF(; τ = T(5), EL = T(-65), Vθ = T(-50), Vr = T(-60), R = T(1), tref = T(0.7))
+        net(ps, stimuli) = DewdropNetwork(m, N; input = T.(35 .+ (1:N)), tspan = (0, 60), projections = ps, stimuli)
+        dual = (; τr = T(1), τd = T(5), Erev = T(-4))
+        synapses = (DeltaSynapse(), CurrentSynapse(T(4)), ConductanceSynapse(T(4), T(-4)), DualExpSynapse(; dual...), FrozenDualExpSynapse(; dual...))
+        conn = fixed_prob(CPU(), N, N, 0.25; weight = T(0.013), delay = steps(2), seed = 3)
+        proj(s) = Projection(s, conn)
+        sources = (
+            PoissonSource(DeltaSynapse(), conn; rate = 600, seed = 4),
+            SpikeSourceArray(DeltaSynapse(), conn, [iszero((i + n) % 13) for i in 1:N, n in 1:600]),
+            Projection(DeltaSynapse(), conn; plasticity = STD()),
+            SynapticInput(DeltaSynapse(), FunctionalKick(t -> T(-0.019)), 2:N),
+        )
+        groups = (
+            ntuple(j -> FunctionalCurrent((i, t) -> T(0.11j) * i), 3),
+            ntuple(j -> FunctionalConductance((i, t) -> T(0.00013j) * i; Erev = T(-7j)), 3),
+            ntuple(j -> PoissonDrive(; rate = T(2.7j), weight = T(0.17j), seed = j), 3),
+            ntuple(j -> WhiteNoise(T(0.37j); seed = j), 3),
+        )
+        together = (map(proj, synapses)..., sources...)
+        @testset "$n of $(nameof(typeof(first(group))))" for group in groups, n in 1:3
+            @test same_steps(net(isodd(n) == single ? together : (), group[1:n]))
+        end
+        mixed = (groups[1]..., groups[2]..., groups[3]..., groups[4]...)
+        @test same_steps(net(single ? together : (), mixed))
+        @testset "all stimuli with $(nameof(typeof(syn)))" for syn in synapses[(1 + single):2:end]
+            @test same_steps(net((proj(syn),), mixed))
+        end
+    end
+end
+
 @testitem "phase by phase, conductances add in order on the CPU and the device" setup = [Stimuli] begin
     schedule = Schedule(:integrate, :record)
     GPUArrays.allowscalar(false)
@@ -427,7 +500,7 @@ end
             a = T(2)^precision(T)                         # a + 1 rounds to a
             large = FunctionalConductance(t -> a; Erev = -one(T))
             small = FunctionalConductance(t -> one(T); Erev = one(T))
-            for (stimuli, g, I) in (((large, small, small), a, 2), ((small, small, large), a + 2, 0))
+            for (stimuli, g, I) in (((large, small, small), a + 2, 2), ((small, small, large), a, 2))
                 net = DewdropNetwork(convertfloat(T, _slif()), 3; input = a, tspan = (0, 1), schedule, stimuli)
                 cpu = init(net, FixedStep(0.1))
                 for integ in (cpu, adapt(JLArray, cpu))

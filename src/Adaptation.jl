@@ -2,9 +2,8 @@
 # alongside the membrane potential `V`. `AdaptLIF` is fully linear; `AdEx` adds the exponential
 # spike-initiation term. Both advance `(V, w)` by the "w-first" symplectic split: `w` from the
 # old `V` (exact exponential relaxation), then `V` from the old V and the new `w` (the exact
-# COBA propagator, with `-w` and AdEx's `Iexp` folded into the current). This split makes the
-# broadcast path (two `@.` passes) and the per-neuron fused/batched kernels bit-identical, and
-# it needs no refractory special-case for `w` (a refractory unit's old V is already clamped to Vr).
+# COBA propagator, with `-w` and AdEx's `Iexp` folded into the current). This split needs no
+# refractory special case for `w` (a refractory unit's old V is already clamped to Vr).
 #
 # The whole multi-state machinery is dispatched on whether the model carries `w` (`_has_w`), so
 # LIF and every linear `@neuron` model take the V-only fast path (the empty-aux methods below compile
@@ -81,11 +80,11 @@ float_type(::AdEx{T}) where {T} = T
 # fixpoint a·(V−EL) over τw, at the old V (the w-first split). FNSNeuron's gK uses its own `_step_w`.
 @inline function _step_w(m::Union{AdaptLIF, AdEx}, V, w, dt)
     w∞ = m.a * (V - m.EL)
-    return w∞ + (w - w∞) * exp(-dt / m.τw)
+    return w∞ + (w - w∞) * _inline_exp(-dt / m.τw)
 end
 @inline function _adex_voltage(m, V, w, gtot, itot, dt)
-    Iexp = m.gL * m.ΔT * exp(min((V - m.VT) / m.ΔT, oftype(V, _ADEX_EXP_CAP)))   # exp term as a forcing current
-    return _coba_step(V, m.EL, inv(m.gL), m.C / m.gL, gtot, itot + Iexp - w, dt)
+    Iexp = m.gL * m.ΔT * _inline_exp(min((V - m.VT) / m.ΔT, oftype(V, _ADEX_EXP_CAP)))
+    return _coba_step(V, m.EL, inv(m.gL), _tau(m), gtot, itot + Iexp - w, dt)
 end
 @inline _adex_cutoff(m, v) = ifelse(v ≥ m.Vpeak, m.Vpeak, v)  # clamp at the cutoff (no Inf)
 @inline _step_V(m::AdEx, V, w, gtot, itot, dt) = _adex_cutoff(m, _adex_voltage(m, V, w, gtot, itot, dt))
@@ -126,19 +125,11 @@ float_type(::FNSNeuron{T}) where {T} = T
 
 # gK relaxes to 0 with τK (no V-coupling, w∞ = 0); the membrane folds gK in as an extra conductance
 # with reversal drive gK·VK (w-first split: gK from old, V from old V + new gK).
-@inline _step_w(m::FNSNeuron, V, w, dt) = w * exp(-dt / m.τK)
+@inline _step_w(m::FNSNeuron, V, w, dt) = w * _inline_exp(-dt / m.τK)
 @inline _step_V(m::FNSNeuron, V, w, gtot, itot, dt) =
-    _coba_step(V, m.VL, inv(m.gL), m.C / m.gL, gtot + w, itot + w * m.VK, dt)
+    _coba_step(V, m.VL, inv(m.gL), _tau(m), gtot + w, itot + w * m.VK, dt)
 
-# The shared (V,w) advance, w-first: used by every execution path
-# `advance_state` is the per-neuron scalar step for an adaptation model: w from old V, V from new w.
-@inline function advance_state(m, V, w, gtot, itot, dt)
-    w2 = _step_w(m, V, w, dt)
-    V2 = _step_V(m, V, w2, gtot, itot, dt)
-    return (V2, w2)
-end
-
-# The aux-state seam: route on whether the model carries a `w` column
+# Models with adaptation carry a `w` column.
 # `_has_w` is a compile-time bool from the model's statevars; the `st.w` accesses below appear only
 # in the carries-`w` methods, so a V-only model (LIF / @neuron) never instantiates them. The
 # carries-`w` value is `nothing` for V-only, a scalar otherwise.
@@ -153,37 +144,44 @@ end
 @inline _resting(m, ::Val{true}) = m.EL
 @inline _resting(m, ::Val{false}) = reset_value(m)
 
-# select the adaptation column for the kernels (or `nothing`); dispatched so `st.w` never compiles
+# Select the adaptation column once per group. The access to `st.w` never compiles
 # for a V-only model.
 @inline _aux_col(st, m::AbstractNeuronModel) = _aux_col(st, Val(_has_w(typeof(m))))
 @inline _aux_col(st, ::Val{false}) = nothing
 @inline _aux_col(st, ::Val{true}) = st.w
 
-@inline _aux_read(::Nothing, idx::Vararg{Integer}) = nothing
-@inline _aux_read(w::AbstractArray, idx::Vararg{Integer}) = @inbounds w[idx...]
-@inline _aux_write!(::Nothing, val, idx::Vararg{Integer}) = nothing
-@inline _aux_write!(w::AbstractArray, val, idx::Vararg{Integer}) = (@inbounds w[idx...] = val; nothing)
+# Read or write the cell of context `x` in a column, which is `nothing` where a model or run does without it.
+@inline _read_cell(::Nothing, x) = nothing
+@inline _read_cell(a, x) = @inbounds a[x.index...]
+@inline _write_cell!(::Nothing, val, x) = nothing
+@inline _write_cell!(a, val, x) = (@inbounds a[x.index...] = val; nothing)
 
-# per-neuron subthreshold advance: V-only (w === nothing) is exactly `membrane_step`; otherwise the
-# (V,w) co-step. Keeps the V-only fast path bit-identical.
-@inline _advance_unit(m, V, ::Nothing, gtot, itot, dt) = (membrane_step(m, V, gtot, itot, dt), nothing)
-@inline _advance_unit(m, V, w, gtot, itot, dt) = advance_state(m, V, w, gtot, itot, dt)
+# Advance adaptation before voltage. A spike rule can change how the voltage approaches threshold.
+@inline _advance_unit(rule, m, v, ::Nothing, gtot, itot, dt) = (membrane_step(m, v, gtot, itot, dt), nothing)
+@inline function _advance_unit(rule, m, v, w, gtot, itot, dt)
+    w = _step_w(m, v, w, dt)
+    return _step_V(rule, m, v, w, gtot, itot, dt), w
+end
+@inline _step_V(rule, m, v, w, gtot, itot, dt) = _step_V(m, v, w, gtot, itot, dt)
 
 # spike-triggered increment on the auxiliary state (no-op for V-only)
 @inline _spike_aux(m, ::Nothing, spiked) = nothing
 @inline _spike_aux(m, w, spiked) = ifelse(spiked, w + spike_increment(m), w)
 
-# Broadcast-path helpers (called from Engine.jl's :integrate / :reset phases)
-# V-only: the exact prior single broadcast (byte-identical). Carries-w: the two-pass w-first split.
-@inline function _integrate_membrane!(::Val{false}, step_V, m, st, gtot, itot, dt, refrac, Vr, z)
+# Separate :integrate and :reset phases for Serial and nondefault schedules.
+@inline function _integrate_membrane!(::Val{false}, m, st, gtot, itot, dt, refrac, Vr, z)
     V = st.V
     @. V = ifelse(refrac > z, Vr, membrane_step(m, V, gtot, itot, dt))
     return nothing
 end
-@inline function _integrate_membrane!(::Val{true}, step_V, m, st, gtot, itot, dt, refrac, Vr, z)
-    @. st.w = _step_w(m, st.V, st.w, dt)                                        # w from old V
-    @. st.V = ifelse(refrac > z, Vr, step_V(m, st.V, st.w, gtot, itot, dt))    # V from old V, new w
+@inline function _integrate_membrane!(::Val{true}, m, st, gtot, itot, dt, refrac, Vr, z)
+    cells = StructArray((; st.V, st.w))
+    cells .= _advance_held.(m, cells, gtot, itot, dt, refrac, Vr, z)
     return nothing
+end
+@inline function _advance_held(m, cell, gtot, itot, dt, r, Vr, z)
+    v, w = _advance_unit(ThresholdSpikes(), m, cell.V, cell.w, gtot, itot, dt)
+    return (; V = ifelse(r > z, Vr, v), w)
 end
 
 # spike-triggered increment in the :reset phase (no-op for V-only models)

@@ -117,9 +117,9 @@ one integer per step and timescale, and one more per step, for all neurons toget
 analogues of the corresponding `TimeseriesTools` estimators, and run on CPU or GPU through the same code.
 
 Use them when the trace itself is too large to store (a long run over many (neuron, member) cells)
-and you only want the temporal statistic. They are available on the batched solve path (see
-[batching](batching.md)); the result is shaped `(n_out, B)` over the selected units and batch
-members, with a trailing axis for the per-lag / per-frequency / per-timescale parameter.
+and you only want the temporal statistic. Each result has one row per selected neuron and
+one column per member. A single run keeps the same shape as a [batch](batching.md) of one
+(`B = 1`). Lags, frequencies, or timescales occupy the last axis.
 
 | reducer | computes | result |
 |---|---|---|
@@ -145,6 +145,8 @@ Common keywords: `of` restricts to a subpopulation; `transient` skips the first 
 `Fano` `taus` are in the same time units as `dt`, and each must be at least `dt`. Window `j = 0, 1, …`
 of width `τ` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
 that is a multiple of `dt` gives windows of `τ/dt` steps. Every window that the run completes counts.
+
+The FFT in `Welch` requires a `Float32` or `Float64` network.
 
 The two groups answer different questions. Reach for the host observables when you have the trace and
 want a spatial or population summary after the fact; reach for the reducers when storing the trace is

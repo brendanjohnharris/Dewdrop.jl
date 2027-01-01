@@ -72,11 +72,9 @@ A change may extend this table, but not take anything out of it.
 
 These gaps break principle 2 or 3.
 
-- **Training of varied networks, and training on a GPU.** Any network that Dewdrop can simulate should be trainable,
-  on any device. Today [`Differentiable`](@ref) runs on the CPU alone, and refuses populations with distributed
-  parameters, several neuron models, or projections with `STDP`.
-- **Training of custom models.** An `@neuron` model fails with a bare `MethodError` until the user adds a method of
-  `Dewdrop.threshold_voltage`.
+- **Training with plasticity or on a GPU.** [`Differentiable`](@ref) trains networks with distributed parameters
+  and several neuron models. It requires a single CPU run with the default schedule and static projections.
+  It refuses both `STDP` and `STD`.
 - **Custom models with adaptation.** A model with a further state variable, such as an adaptation current, uses
   methods that are not public yet.
 - **Learning in a shared batch.** The keyword `batch = B` and the modes `:shared` and `:fused` refuse `STDP`; the
@@ -112,11 +110,11 @@ checks. [`Auto`](@ref), the default, selects `Fused` or `Serial`.
 | Comparison | Promise |
 |---|---|
 | A run and its repeat on the same device | Same bits |
-| `Serial` and `Fused`, with any number of threads | Same bits, apart from the [listed exceptions](guide/backends.md#Reproducibility) |
-| A batch member and its own solve, with the same inputs and random stream | Same spikes |
+| `Serial` and `Fused`, with any number of threads | Same bits, except for [fused multiply-add on some CPUs](guide/backends.md#Reproducibility) |
+| A batch member and its own solve, with the same inputs and random stream | Same spikes. On the CPU, the same bits for an `Aggregate` with the same unit selection |
 | `Turbo` and `Serial` | Same number of spikes per neuron in the tests; voltages differ in the last digits |
-| CPU and GPU | Same wiring and random numbers, up to the rounding of `exp` and `log`; a long run can diverge, with a similar number of spikes |
-| `Differentiable` and `Serial` | Same spikes and state bits with plain numbers. With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
+| CPU and GPU | Same wiring and random numbers, up to the rounding of `exp`, `log`, and sums over neurons; a long run can diverge, with a similar number of spikes |
+| `Differentiable` and `Serial` (or `Fused` for varied models) | Same spikes and state bits with plain numbers. With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
 | Two releases | Same spikes, unless the changelog says otherwise |
 
 ## Rules for changing the package
@@ -163,7 +161,7 @@ The numbers continue from the core principles.
 | 2 | Batching applied a constructor twice, which turned a percentage into a fraction of a fraction ([#8](https://github.com/brendanjohnharris/Dewdrop.jl/pull/8)). Models without a field `EL` failed ([#7](https://github.com/brendanjohnharris/Dewdrop.jl/pull/7)) | "members keep their models, although the constructor changes its arguments" (`blockbatch.jl`) |
 | 3 | Plasticity knew a source of replayed spikes that batching did not, which silenced all members but the first (`8973104`) | "a member is the same in every mode, whatever drives it" (`blockbatch.jl`); no test covers every pair of scales |
 | 4 | Batch members after the first ran with the synapses, wiring, or random draws of the first (`18dcf35`, [#7](https://github.com/brendanjohnharris/Dewdrop.jl/pull/7)) | "a network gives its spikes, however it is run" (`regressions.jl`), "a member is the same in every mode, whatever drives it" (`blockbatch.jl`) |
-| 5 | Ten state types for synapses became two (`66f9acf`) | "every synapse model is classified" (`blockbatch.jl`); stimuli and monitors have no such test |
+| 5 | Ten state types for synapses became two (`66f9acf`) | "every synapse model is classified" (`blockbatch.jl`); recordings of each member are checked in `recording.jl` and `temporal_reducers.jl` |
 | 6 | Noise and Poisson drive shared a random word (`8973104`). Drives without a seed shared their wiring and spikes ([#7](https://github.com/brendanjohnharris/Dewdrop.jl/pull/7)) | Domain and stream tests (`rng.jl`) |
 | 7 | Refractory periods were a step too long ([#7](https://github.com/brendanjohnharris/Dewdrop.jl/pull/7) and [#8](https://github.com/brendanjohnharris/Dewdrop.jl/pull/8)), and pulses switched a step late ([#8](https://github.com/brendanjohnharris/Dewdrop.jl/pull/8)) | Step counts (`behavior.jl`, `stimuli.jl`) |
 | 8 | A difference in the last bit moved a spike 3.4 s into a run of 25 s, and the rest of the run changed (`0ccb00a`). Room for large weights rounded small ones away ([#8](https://github.com/brendanjohnharris/Dewdrop.jl/pull/8)) | `reproducibility.jl`, "a parameter counts by its value, whatever its number type" (`regressions.jl`) |

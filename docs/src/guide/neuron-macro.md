@@ -52,7 +52,7 @@ A leaky integrator with a constant bias current folded into the resting drive. T
 fixed point but not its slope, so `@resistance` stays `R` (the bias is a constant, not a
 function of `I`):
 
-```julia
+```@example custom
 using Dewdrop
 
 @neuron BiasLIF begin
@@ -65,6 +65,7 @@ using Dewdrop
     @reset       Vr
     @refractory  tref
 end
+nothing # hide
 ```
 
 The macro returns the type. Construct it with keywords (defaults from `@parameters`); every
@@ -83,15 +84,36 @@ sol = solve(net, FixedStep(0.1))
 firing_rate(sol)                                                     # about 0.05 spikes per ms in each neuron
 ```
 
-For [`Differentiable`](@ref), give the voltage where the logistic derivative peaks.
+## Training a custom model
 
-```julia
-Dewdrop.threshold_voltage(m::BiasLIF) = m.Vθ
+[`@neuron`](@ref) defines [`threshold_voltage`](@ref), the center of the logistic derivative, for a threshold that
+compares `V` with an expression `x` without `V`: `V ≥ x`, `V > x`, `x ≤ V`, or `x < V`.
+
+Here one gradient step adjusts the bias to give four spikes in 100 ms. Build the model
+inside the loss so its parameters carry the derivative. Check the result with [`Serial`](@ref).
+
+```@example custom
+using ForwardDiff
+
+function spikes(bias, backend = Differentiable(; β = 0.3))
+    m = BiasLIF(; Ibias = bias)
+    net = DewdropNetwork(m, 1; input = 15.0, tspan = (0, 100))
+    return only(solve(net, FixedStep(0.1); backend).spike_count)
+end
+
+loss(bias) = (spikes(bias) - 4)^2
+bias = 0.0
+bias -= 0.25 * ForwardDiff.derivative(loss, bias)
+@assert spikes(0.0, Serial()) == 3 && spikes(bias, Serial()) == 4 # hide
+spikes(bias, Serial())
 ```
 
-The `@threshold` predicate still decides whether the neuron fires, including at equality. A model
-written by hand supplies the same two methods, `threshold` and `threshold_voltage`. [`Turbo`](@ref)
-needs a [per-model SIMD kernel](#Turbo-for-a-custom-model).
+For another threshold, or a model written by hand, define the method yourself. A model `ShiftedLIF` with
+`@threshold V + offset ≥ Vθ` needs
+
+```julia
+Dewdrop.threshold_voltage(m::ShiftedLIF) = m.Vθ - m.offset
+```
 
 ## The hand-written path
 
@@ -121,6 +143,7 @@ float_type(::QuadIF{T}) where {T} = T
     V + dt * ((V - m.Vc)^2 + m.R * itot) / m.τ
 
 @inline threshold(m::QuadIF, V)  = V ≥ m.Vθ
+Dewdrop.threshold_voltage(m::QuadIF) = m.Vθ   # for training
 @inline reset_value(m::QuadIF)   = m.Vr
 @inline refractory(m::QuadIF)    = m.tref
 

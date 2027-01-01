@@ -3,7 +3,12 @@
 # tight single-pass loop (CPU) / megakernel (GPU), bit-identical and faster; `Turbo` = SIMD
 # (LoopVectorization ext, opt-in); `Auto` = the advisor picks. See src/Backends.jl.
 
-@testitem "execution backends" begin
+@testitem "execution backends" setup = [Macro] begin
+    struct ByHand <: Dewdrop.AbstractNeuronModel end          # its cost is not known
+    Dewdrop.float_type(::ByHand) = Float64
+    Dewdrop.statevars(::Type{ByHand}) = (:V, :refrac)
+    Dewdrop.reset_value(::ByHand) = 0.0
+
     let
         m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
         N = 64
@@ -108,12 +113,12 @@
             @test !threads(m, 256 * nt; synapses = (CurrentSynapse(; τ = 5.0),))
             @test !threads(m, 2; synapses = fill(DeltaSynapse(), 32))             # nor does the decision itself allocate
             if nt > 1                                            # and they do start where they pay
-                group = 192 * nt
+                group = 250 * (10 + nt)   # enough work together, too little per group
                 @test !threads(MultiModel([adex, adex], [group, group]), 2 * group)
                 @test threads(adex, 2 * group)
                 many = 4000 * (10 + nt)
                 @test threads(m, many) && threads(m, many; synapses = (coba,))
-                @test threads(adex, 256 * nt) && threads(m, 256 * nt; drive = PoissonDrive(; rate = 1.0, weight = 0.1))
+                @test !threads(adex, 256 * nt) && threads(m, 256 * nt; drive = PoissonDrive(; rate = 1.0, weight = 0.1))
             else
                 @test !threads(adex, 1024)
             end
@@ -125,8 +130,9 @@
                 return (N, nt) -> Dewdrop._threads_pay(g.model, g.syns, g.stimuli, N, nt)
             end
             each(arrays) = [f for a in arrays for f in (pays(m; input = a), pays(Heterogeneous(m; EL = a)))]
+            adapt = AdaptLIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0, a = 0.1, b = 1.0, τw = 10.0)
             cheap = (
-                pays.((m, varied(:Vθ), varied(:EL), varied(:Vr)))...,
+                pays.((m, MacroLIF(), adapt, varied(:Vθ), varied(:EL), varied(:Vr)))...,
                 pays(Dewdrop.convertfloat(Float32, m); input = 0.0f0),
                 each((ones(8), ones(Int, 8), range(0.0, 1.0; length = 8), 1:8, view(ones(8, 2), :, 2)))...,
             )
@@ -135,18 +141,21 @@
             source = PoissonSource(DeltaSynapse(), ext; rate = 1.0)
             replay = SpikeSourceArray(DeltaSynapse(), ext, trues(1, 10))
             costly = (
-                pays.((adex, half, Heterogeneous(adex; b = fill(80.0, 8))))..., each(slow)...,
+                pays(half), pays(ByHand()), each(slow)...,
                 pays(Heterogeneous(m; Vθ = fill(m.Vθ, 8), EL = Real[ones(8);])),
                 pays(m; synapses = (source,)), pays(m; synapses = (DeltaSynapse(), replay)),
                 pays(m; stimuli = ConstantCurrent(1.0)),
             )
+            adapting = pays.((adex, FNSNeuron(), Heterogeneous(adex; b = fill(80.0, 8))))
             middling = (
+                adapting...,
                 pays.(varied.((:τ, :R, :tref)))..., pays(m; synapses = (coba,)),
                 pays(Heterogeneous(m; Vθ = fill(m.Vθ, 8), τ = fill(m.τ, 8))),
             )
             for nt in (2, 4, 8, 16, 32, 64, 128)
                 @test !any(f -> f(256 * nt - 1, nt), (cheap..., costly..., middling...))
                 @test all(f -> f(256 * nt, nt), costly)
+                @test !any(f -> f(256 * nt, nt), adapting)
                 @test all(f -> f(max(256 * nt, 1000 * (10 + nt)), nt), middling)
                 @test !any(f -> f(1000 * (10 + nt), nt), cheap) && all(f -> f(4000 * (10 + nt), nt), cheap)
             end
@@ -156,7 +165,10 @@
             @testset "each projection adds work and a conductance adds more" begin
                 first_threaded(f) = first(n for n in 512:64:65536 if f(n, 4))
                 starts(synapses...) = first_threaded(pays(m; synapses))
-                @test first_threaded(pays(adex)) < starts(current, coba) < starts(coba)
+                @test first_threaded(pays(adex)) < starts(current, coba) < starts(coba) < starts()
+                for model in (adapt, adex, FNSNeuron(), MacroLIF())
+                    @test first_threaded(pays(model; synapses = (coba,))) < first_threaded(pays(model))
+                end
                 @test starts(coba) == starts(dual)
                 @test starts(coba) < starts(delta, delta) < starts(delta) < starts()
                 @test starts(current) == starts(delta) == starts(frozen)

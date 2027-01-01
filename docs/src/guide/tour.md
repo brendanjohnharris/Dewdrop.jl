@@ -128,7 +128,9 @@ The whole sweep is one launch: slower excitatory synapses integrate more input, 
 ## 4. Training a connected network
 
 [`Differentiable`](@ref) uses the model's own spikes. It takes their derivatives from a logistic curve
-centered at the threshold. Each synapse transmits `weight * spike`, so even when a presynaptic neuron
+centered at [`threshold_voltage`](@ref). [Custom models](neuron-macro.md#Training-a-custom-model) declared
+with [`@neuron`](@ref) supply this method for direct comparisons such as `V ≥ Vθ`.
+Each synapse transmits `weight * spike`, so even when a presynaptic neuron
 falls just short of threshold, its voltage can affect the gradient. The refractory timer counts whole
 steps and has no derivative. Use `spike_count` or `Aggregate(Spikes(), sum)` for a loss that depends on
 spikes. Individual spike rasters store only the events.
@@ -205,11 +207,49 @@ changes in jumps. For a numerical check, use `Differentiable(; β = 0.3, smooth 
 the derivative and the finite differences. This mode uses fractional spikes and a partial reset.
 Set `tref = 0` for this check because a fractional spike starts the refractory timer too.
 
+### One threshold per neuron
+
+Two excitatory `AdaptLIF` neurons drive an inhibitory `LIF` neuron that feeds back to both.
+We want them to fire six, six and seven times in 100 ms. Give every group the number type
+of the thresholds, including the base model of [`Heterogeneous`](@ref). Its array spans the
+whole network, so the excitatory group reads `θ[1]` and `θ[2]`. The inhibitory neuron uses `θ[3]`.
+
+```@example tour
+function ei_counts(θ, backend = Differentiable(; β = 0.3))
+    T = eltype(θ)
+    base = AdaptLIF(; τ = 10, EL = 0, Vθ = T(20), Vr = 0, R = 1, tref = 0, a = 0, b = 1, τw = 30)
+    exc = Heterogeneous(base; Vθ = θ)
+    inh = LIF(; τ = 8, EL = 0, Vθ = θ[3], Vr = 0, R = 1, tref = 0)
+    cells = MultiModel((exc, inh), (2, 1))
+    edges = [(1, 3, T(1), 1), (2, 3, T(1), 1), (3, 1, T(-1), 1), (3, 2, T(-1), 1)]
+    conn = SparseCSR(CPU(), edges; npre = 3, npost = 3)
+    net = DewdropNetwork(cells, 3; input = [24, 26, 22], tspan = (0, 100),
+                         projection = Projection(DeltaSynapse(), conn))
+    return solve(net, FixedStep(0.5); backend).spike_count
+end
+
+ei_loss(θ) = sum(abs2, ei_counts(θ) - [6, 6, 7])
+θ = fill(20.0, 3)
+losses = [ei_loss(θ)]
+for _ in 1:2
+    θ .-= 0.5 .* ForwardDiff.gradient(ei_loss, θ)
+    push!(losses, ei_loss(θ))
+end
+losses, ei_counts(θ, Fused())
+```
+
+The loss falls from 9 to 1 to 0. The ordinary run gives `[6, 6, 7]`.
+For many parameters, use Enzyme in reverse mode as below, with tuples for `MultiModel`,
+wiring built outside the loss and a local `copy` of any fixed weight array inside it.
+
 ### One weight per connection
 
 Enzyme computes the gradient for all 479 weights in one reverse pass. Reuse the wiring and call
 `solve` inside the loss so the delay buffer carries derivatives. With Julia 1.13.1 and Enzyme
-0.13.236, pass `advise = false` to `solve` to avoid an LLVM debug location error in the advisor.
+0.13.236, `project!`, `build` and the `SparseCSR` constructor that takes an edge list can fail
+during differentiation. For a builder network with one projection, set `net = build(nb)` and
+`wiring = only(net.projections).conn` outside the loss. Pass `advise = false` to `solve` to avoid
+an LLVM debug location error in the advisor.
 
 ```julia
 using Dewdrop, Enzyme, ForwardDiff

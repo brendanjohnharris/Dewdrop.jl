@@ -140,15 +140,13 @@ end
             m, 64; input = 16.0, tspan = (0.0, 50.0),
             noise = WhiteNoise(2.0; seed = UInt64(99))
         )
-        # draw_normal is a pure function and JLArrays is CPU-backed, so the fused megakernel matches
-        # the broadcast path (same libm exp/log/cos/sqrt): bit-identical spikes, V within ULPs.
-        cpu = init(prob, FixedStep(dt))
+        cpu = init(prob, FixedStep(dt); backend = Serial())
         gpu = adapt(JLArray, init(prob, FixedStep(dt)))
         for _ in 1:500
             step!(cpu); step!(gpu)
         end
         @test Array(gpu.spike_count) == cpu.spike_count
-        @test Array(gpu.state.state.V) ≈ cpu.state.state.V
+        @test isequal(Array(gpu.state.state.V), cpu.state.state.V)
         @test sum(cpu.spike_count) > 0   # the regime actually fires (noise-driven)
 
         # allocation-free hot loop with noise active
