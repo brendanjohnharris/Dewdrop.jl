@@ -79,6 +79,7 @@ end
 # Not exported: TimeseriesBase exports a `coarsegrain` that means something else (take every second
 # element and stack them into a new dimension), so exporting this would make the bare name ambiguous
 # for anyone using both. Call it as `Dewdrop.coarsegrain`.
+public coarsegrain
 
 """
     susceptibility(S) -> χ

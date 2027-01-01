@@ -19,6 +19,7 @@ The default backend: [`Fused`](@ref) at every network size, or [`Serial`](@ref) 
 other than the default. Override explicitly with `Serial`/`Fused`/`Turbo`.
 """
 struct Auto <: SimBackend end
+public Auto
 
 """
     Serial()
@@ -123,6 +124,7 @@ model gains `Turbo` support by defining one (see the model-support table in the 
 `supports_turbo(M)` reports availability.
 """
 turbo_kernel(::Type) = nothing
+public turbo_kernel
 @inline supports_turbo(::Type{M}) where {M} = turbo_kernel(M) !== nothing
 # the extension is loaded iff `Base.get_extension` resolves it (returns `nothing` when unloaded).
 _turbo_available() = Base.get_extension(@__MODULE__, :DewdropLoopVectorizationExt) !== nothing

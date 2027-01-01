@@ -546,11 +546,14 @@ end
 # silent no-op. `nothing` → edge-parallel scatter; a CompactionScratch → the compacted scatter.
 @inline run_phase!(::Val{:propagate}, integ::DewdropIntegrator) = _propagate_step!(integ.compaction, integ)
 
-# Per-neuron subthreshold membrane update, dispatched on the model: advance V over `dt` given
-# the accumulated conductance `gtot` and current `itot`. The engine calls this rather than
-# inlining any particular model's fields, so a model defined by hand or by `@neuron` plugs in
-# by providing its own method.
+"""
+    membrane_step(model, V, gtot, itot, dt) -> V
+
+Advance the membrane potential `V` of one neuron by a step, below the threshold, for the summed conductance `gtot` and
+current `itot` of its inputs. Part of the neuron-model interface. An adaptation variable takes further methods.
+"""
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
+public membrane_step
 
 # Synapses and kicks read the voltage at the start of the step.
 @inline function _accum_base!(integ, V, step)
@@ -741,6 +744,7 @@ _state_units(integ) =
 Simulated duration (`nsteps · dt`).
 """
 duration(sol::DewdropSolution) = sol.nsteps * sol.dt
+public duration
 
 """
     firing_rate(sol)

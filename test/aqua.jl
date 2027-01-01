@@ -17,3 +17,20 @@
         # add the bound in the same commit as the weakdep or this check fails.
     )
 end
+
+@testitem "documentation reaches its names" tags = [:fast] begin
+    # A comment between a docstring and its function leaves the text as a string that Julia drops.
+    dropped(ex) = ex isa String || ex isa Expr && ex.head in (:toplevel, :module, :block) && any(dropped, ex.args)
+    sources(dir) = filter(endswith(".jl"), readdir(joinpath(pkgdir(Dewdrop), dir); join = true))
+    @test dropped(Meta.parseall("\"text\"\n# comment\nf() = 1")) && !dropped(Meta.parseall("\"text\"\nf() = 1"))
+    @test filter(file -> dropped(Meta.parseall(read(file, String))), [sources("src"); sources("ext")]) == []
+
+    # The guides send users to names of Dewdrop, which are then public.
+    guides = joinpath(pkgdir(Dewdrop), "docs", "src", "guide")
+    text = join(read.(readdir(guides; join = true), String))
+    linked = [Symbol(m[1]) for m in eachmatch(r"\[`([A-Za-z]\w*!?)`\]\(@ref\)", text)]
+    written = [Symbol(m[1]) for m in eachmatch(r"\bDewdrop\.([A-Za-z]\w*!?)", text)]
+    names = filter(n -> isdefined(Dewdrop, n), unique([linked; written]))
+    @test length(names) > 50
+    @test filter(n -> !Base.ispublic(Dewdrop, n), names) == []
+end
