@@ -62,10 +62,9 @@ Plot one row of the voltage trace per neuron, keeping the neuron numbers from Br
 function voltages!(panel, sol; title = "")
     ax = Axis(panel; title, xlabel = "Time (ms)", ylabel = "Voltage (dimensionless)",
               xticks = range(0, sol.tspan[2]; length = 6), yticks = 0:0.2:1)
-    colors = (Fathom.chernoe, Fathom.baikal, Fathom.qinghai)
     t = (1:sol.nsteps) .* sol.dt
     for (i, v) in enumerate(eachrow(sol.record.V.data))
-        lines!(ax, t, v; color = colors[i], label = "Neuron $(i - 1)", linewidth = 2)
+        lines!(ax, t, v; label = "Neuron $(i - 1)")
     end
     return ax
 end
@@ -167,7 +166,7 @@ V(t) = \frac{w}{C(1/\tau_s - 1/\tau)}
 
 Panel (a) shows the four currents, labeled by decay time. Since the membrane equation is
 linear below threshold, we sum the four responses to predict the voltage of neuron 5
-(thin line in b).
+(dashed line in b).
 
 ```@example synapses
 function response(t, w, τs, τ, C)
@@ -179,15 +178,14 @@ exact = sum(response.(t .- t[1] .- delays[j], weights[j], τs[j], τ, C) for j i
 fig = TwoPanel()
 ax1 = Axis(fig[1, 1]; title = "Synaptic currents",
            xlabel = "Time (ms)", ylabel = "Current (pA)", yticks = 0:10:50)
-colors = (Fathom.baikal, Fathom.qinghai, Fathom.ianthina, Fathom.seohae)
 for j in 1:4
-    lines!(ax1, t, sol.record.I.data[j, :]; color = colors[j], label = "$(Int(τs[j])) ms")
+    lines!(ax1, t, sol.record.I.data[j, :]; label = "$(Int(τs[j])) ms")
 end
 axislegend(ax1; position = :rt)
 ax2 = Axis(fig[1, 2]; title = "Combined response",
            xlabel = "Time (ms)", ylabel = "Voltage (mV)", yticks = 0:0.5:2.5)
-lines!(ax2, t, sol.record.V.data[5, :]; color = Fathom.baikal, label = "Simulation")
-lines!(ax2, t, exact; color = Fathom.chernoe, linewidth = 1, label = "Formula")
+lines!(ax2, t, sol.record.V.data[5, :]; label = "Simulation")
+lines!(ax2, t, exact; linestyle = :dash, label = "Formula")
 axislegend(ax2; position = :rt)
 addlabels!(fig)
 fig
@@ -244,7 +242,7 @@ for j in 1:4
     panel = Axis(panels[j]; title = titles[j], xlabel = "Time (ms)",
                  ylabel = "Fraction of peak", limits = (0, 40, -0.05, 1.05))
     ΔV = sol.record.V.data[j, :] .- rest
-    lines!(panel, t, ΔV ./ maximum(ΔV); color = Fathom.baikal)
+    lines!(panel, t, ΔV ./ maximum(ΔV))
 end
 addlabels!(fig)
 fig
@@ -287,7 +285,7 @@ sol = solve(prob, FixedStep(dt); record = (V = Trace(:V),))
 
 fig = Figure(size = (720, 280))
 ax = Axis(fig[1, 1]; xlabel = "Time (ms)", ylabel = "Voltage of neuron 2 (mV)")
-lines!(ax, 1:1500, sol.record.V.data[2, 10:10:end]; color = Fathom.baikal)
+lines!(ax, 1:1500, sol.record.V.data[2, 10:10:end])
 fig
 ```
 

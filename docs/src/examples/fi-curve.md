@@ -81,7 +81,7 @@ to 83 Hz at 20 mV.
 ```@example fi
 fig = OnePanel()
 ax = Axis(fig[1, 1]; xlabel = "Input v₀ (mV)", ylabel = "Firing rate (Hz)")
-lines!(ax, v0, rate_hz; color = Fathom.baikal, linewidth = 1.6)
+lines!(ax, v0, rate_hz)
 fig
 ```
 
@@ -106,8 +106,8 @@ T = @. m.tref + m.τ * log(v / (v - m.Vθ))
 fig = OnePanel()
 ax = Axis(fig[1, 1]; xlabel = "Input v₀ (mV)", ylabel = "Firing rate (Hz)",
           yticks = 76:84)
-scatter!(ax, v, rate_hz[high]; color = Fathom.baikal, markersize = 3.5)
-lines!(ax, v, 1000 ./ T; color = Fathom.chernoe, linewidth = 1.2)
+scatter!(ax, v, rate_hz[high]; markersize = 4)
+lines!(ax, v, 1000 ./ T; color = Cycled(2))
 fig
 ```
 

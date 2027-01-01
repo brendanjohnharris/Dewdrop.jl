@@ -115,13 +115,11 @@ for (col, I) in enumerate(currents)
         title = row == 1 ? "RI = $I, without noise" : "RI = $I, with noise"
         ax = Axis(fig[row, col]; title, xlabel = "Time (ms)",
                   ylabel = "Voltage (threshold units)", limits = (0, 200, -0.5, 2.2))
-        lines!(ax, [0, 200], [1, 1]; color = Fathom.abyad, linewidth = 1.5)
         voltage = [0; sol.record.V.data[1, :]]    # Trace starts at the end of the first step
-        lines!(ax, t, voltage; color = Fathom.baikal, linewidth = 1.3)
-        lines!(ax, t, free; color = Fathom.seohae, linestyle = :dash, linewidth = 1.8)
-        for spike in first(raster(sol))
-            lines!(ax, [spike, spike], [1, 2]; color = Fathom.baikal, linewidth = 1.5)
-        end
+        voltage[round.(Int, first(raster(sol)) ./ dt) .+ 1] .= 2    # Draw each spike
+        lines!(ax, t, voltage)
+        lines!(ax, t, free; linestyle = :dash)
+        hlines!(ax, 1; color = :gray)
     end
     ax = Axis(fig[3, col]; title = "Mean $(means[col]) ms, CV $(cvs[col])",
               xlabel = "Interspike interval (ms)", ylabel = "Density (ms⁻¹)",
@@ -129,7 +127,7 @@ for (col, I) in enumerate(currents)
     counts, centers = grand_distribution(isi[col], 100)
     width = centers[2] - centers[1]
     density = counts ./ (sum(counts) * width)
-    lines!(ax, centers, density; color = Fathom.baikal, linewidth = 1.5)
+    lines!(ax, centers, density)
 end
 addlabels!(fig)
 fig
@@ -237,11 +235,10 @@ Plot the simulated rates as points and Siegert's formula as lines.
 fig = OnePanel()
 ax = Axis(fig[1, 1]; xlabel = "Input RI (threshold units)", ylabel = "Firing rate (Hz)",
           limits = (-1, 2, 0, 200))
-colors = (Fathom.bermejo, Fathom.seohae, Fathom.qinghai, Fathom.baikal, Fathom.chernoe)
 h = -1.0:0.005:2.0
 for (i, σ) in enumerate(levels)
-    lines!(ax, h, siegert.(h, σ); color = colors[i], linewidth = 1.5, label = "σ = $σ")
-    scatter!(ax, inputs, rates[i]; color = colors[i], markersize = 8)
+    lines!(ax, h, siegert.(h, σ); label = "σ = $σ")
+    scatter!(ax, inputs, rates[i])
 end
 axislegend(ax; position = :lt)
 fig
