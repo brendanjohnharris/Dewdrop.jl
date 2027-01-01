@@ -23,6 +23,8 @@ function _threshold_voltage(name, ex)
     return :(@inline $D.threshold_voltage(m::$name) = Base.convert($D.float_type(m), $x))
 end
 
+const _NEURON_LINES = "Each line starts with @parameters, @state, @step, @jump, @asymptote, @resistance, @timeconstant, @threshold, @reset or @refractory."
+
 """
     @neuron Name begin ... end
 
@@ -34,7 +36,7 @@ For each variable in `@state` besides `V` and `refrac`, give one assignment such
 `@step u = u * exp(-dt / τu)`. Each step can read the parameters, the state, `dt`, `gtot`
 and the total current `I`. Steps run in order before the voltage step. Use the new values
 in `@asymptote`. Optional assignments such as `@jump u = u + b` run in order at a spike,
-before `@reset`. For another order, write [`step_state`](@ref) and [`spike_state`](@ref) directly.
+before `@reset`, and read the state and the parameters. For another order, write [`step_state`](@ref) and [`spike_state`](@ref) directly.
 
 The hook expressions compute with plain numbers in Dewdrop's [units](@ref Units). With `Unitful` loaded, a default such
 as `τ = 20.0u"ms"` and the values given to the constructor may have units; a parameter whose default has a unit refuses
@@ -61,7 +63,8 @@ macro neuron(name, block)
     steps, jumps = Expr[], Expr[]
     asym = Rparam = τparam = thr = rst = refr = nothing
     for line in block.args
-        (line isa Expr && line.head === :macrocall) || continue
+        line isa LineNumberNode && continue
+        Meta.isexpr(line, :macrocall) || throw(ArgumentError("@neuron $name cannot read `$line`. $_NEURON_LINES"))
         mname = line.args[1]::Symbol
         args = line.args[3:end]                      # past the macro symbol + LineNumberNode
         if mname === Symbol("@parameters")
@@ -90,15 +93,17 @@ macro neuron(name, block)
             rst = args[1]
         elseif mname === Symbol("@refractory")
             refr = args[1]
+        else
+            throw(ArgumentError("@neuron $name does not know `$mname`. $_NEURON_LINES"))
         end
     end
     any(isnothing, (asym, Rparam, τparam, thr, rst, refr)) &&
         throw(ArgumentError("@neuron $name: needs @asymptote, @resistance, @timeconstant, @threshold, @reset and @refractory"))
     # `_subparams` rewrites every parameter symbol to `m.<param>`, which would silently replace the
     # reserved hook arguments in the membrane expressions with a constant field.
-    clash = intersect(params, (:V, :I))
+    clash = intersect(params, isempty(steps) ? (:V, :I) : (:V, :I, :gtot, :dt))
     isempty(clash) ||
-        throw(ArgumentError("@neuron $name: parameter name(s) $(join(clash, ", ")) shadow the reserved `V` (membrane) and `I` (total input current)"))
+        throw(ArgumentError("@neuron $name: parameter name(s) $(join(clash, ", ")) shadow the reserved `V` (membrane), `I` (total input current), and in a `@step` `gtot` (total conductance) and `dt`. Rename them."))
 
     # Interpolate the module itself rather than the name `Dewdrop`: the whole quote is escaped into the
     # caller's scope, where `using Dewdrop: @neuron` leaves no binding for that name.
@@ -133,6 +138,10 @@ macro neuron(name, block)
             k in extra || throw(ArgumentError("@neuron $name needs a further variable from @state in `$hook $ex`. Use @reset for V."))
             k in seen && throw(ArgumentError("@neuron $name has two $hook lines for $k. Combine them in one assignment."))
             push!(seen, k)
+            absent = filter(x -> _mentions(ex.args[2], (x,)), hook == "@step" ? [:itot] : [:dt, :gtot, :itot, :I])
+            isempty(absent) || throw(
+                ArgumentError("@neuron $name cannot read $(join(absent, ", ")) in `$hook $ex`. " * (hook == "@step" ? "The total current is `I`." : "A jump has the state and the parameters alone."))
+            )
         end
         missing = setdiff(extra, seen)
         hook == "@step" && !isempty(missing) &&
@@ -141,8 +150,8 @@ macro neuron(name, block)
     model, cell = gensym(:model), gensym(:cell)
     sa, sR = _subparams(asym, params, model), _subparams(Rparam, params, model)
     st, sr, sf, sτ = map(ex -> _subparams(ex, params), (thr, rst, refr, τparam))
-    for (hook, ex, s) in (("@resistance", Rparam, sR), ("@timeconstant", τparam, sτ))
-        _mentions(s, (:V, :I, :gtot, :itot, :dt, extra...)) &&   # bound in `membrane_step`, so these would be used silently
+    for (hook, ex) in (("@resistance", Rparam), ("@timeconstant", τparam))
+        _mentions(ex, setdiff((:V, :I, :gtot, :itot, :dt, extra...), params)) &&   # bound in `membrane_step`, so these would be used silently
             throw(ArgumentError("@neuron $name: $hook must be an expression of the parameters alone (got `$ex`), since the propagator holds it constant over a step"))
     end
 

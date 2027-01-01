@@ -158,7 +158,6 @@ _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
 _normalize_subpops(nt::NamedTuple, N::Int) = merge((all = 1:N,), nt)
 _upload_projection(p, arch) = p        # its connectome is built on `arch`; a stimulus inside its synapse is not (SynapticInput)
 function DewdropNetwork(model::AbstractNeuronModel, N::Integer; arch::AbstractArchitecture = CPU(), kw...)
-    _check_state(model)
     return _network(_upload_model(arch, model), N; arch, kw...)
 end
 
@@ -169,6 +168,7 @@ function _network(
         projection = nothing, projections = nothing, drive = nothing, noise = nothing,
         subpops = nothing, positions = nothing, projlabels = nothing, stimuli = nothing
     )
+    _check_state(model)
     :record in phases(schedule) || throw(
         ArgumentError("the schedule $(phases(schedule)) has no phase `:record`, which counts the spikes and fills the monitors; add it")
     )
@@ -328,8 +328,14 @@ Base.@constprop :aggressive function _init(
     # plastic projections (STDP) build a PlasticState (mutable weights + traces); static ones the
     # base synapse state. The compacted scatter walks active sources only, so it cannot drive STDP's
     # postsynaptic-potentiation branch: plastic projections require the edge scatter.
-    scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
-        throw(ArgumentError("STDP (plastic projections) require scatter = :edge; the compacted scatter cannot drive the postsynaptic potentiation branch"))
+    for p in prob.projections
+        p.plasticity === nothing && continue
+        scatter === :compacted &&
+            throw(ArgumentError("scatter = :compacted is not supported with plasticity ($(nameof(typeof(p.plasticity)))). Use scatter = :edge or :auto."))
+        # The spikes of a source that learns pair with those of the neurons in the same step.
+        is_source_synapse(p.synapse) && filter(in((:threshold, :propagate)), phases(prob.schedule)) !== (:threshold, :propagate) &&
+            throw(ArgumentError("$(nameof(typeof(p.synapse))) with plasticity fires in the phase `:propagate`, which the schedule must have once, after `:threshold`. Got $(phases(prob.schedule))."))
+    end
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
@@ -713,19 +719,18 @@ end
 export DewdropSolution
 
 # What a variable of a run measures, as a symbol such as `:mV`, or `nothing`.
-state_unit(m::AbstractNeuronModel, var) = get((; V = :mV, refrac = :ms), var, nothing)
-state_unit(m::Union{AdaptLIF, AdEx}, var) = var === :w ? :pA : get((; V = :mV, refrac = :ms), var, nothing)
-state_unit(m::FNSNeuron, var) = var === :w ? :nS : get((; V = :mV, refrac = :ms), var, nothing)
-state_unit(h::Heterogeneous, var) = state_unit(h.base, var)
-state_unit(m, var, neurons) = state_unit(m, var)
+state_unit(::Type{<:AbstractNeuronModel}, var) = get((; V = :mV, refrac = :ms), var, nothing)
+state_unit(::Type{<:Union{AdaptLIF, AdEx}}, var) = get((; V = :mV, refrac = :ms, w = :pA), var, nothing)
+state_unit(::Type{<:FNSNeuron}, var) = get((; V = :mV, refrac = :ms, w = :nS), var, nothing)
+_state_unit(m, var, neurons = Colon()) = state_unit(typeof(_scalar(m)), var)
 # The `w` of an `AdEx` and that of an `FNSNeuron` group differ, so a unit holds for neurons of groups that agree.
-function state_unit(mm::MultiModel, var, neurons = Colon())
-    recorded(r) = neurons isa Colon || any(in(r), neurons)
-    units = Union{Nothing, Symbol}[state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r)]
+function _state_unit(mm::MultiModel, var, neurons = Colon())
+    recorded(r) = !isempty(r) && (neurons isa Colon || any(in(r), neurons))
+    units = Union{Nothing, Symbol}[_state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r) && var in statevars(typeof(m))]
     return !isempty(units) && allequal(units) ? first(units) : nothing
 end
 _source_unit(src, integ, neurons) = nothing                             # spikes, and what a `Probe` returns
-_source_unit(::StateSrc{V}, integ, neurons) where {V} = state_unit(integ.model, V, neurons)
+_source_unit(::StateSrc{V}, integ, neurons) where {V} = _state_unit(integ.model, V, neurons)
 _source_unit(::AccumSrc{V}, integ, neurons) where {V} = V === :gtot ? :nS : :pA
 function _source_unit(::SynSrc{P}, integ, neurons) where {P}
     kind = _takes(_transmission(integ.syns[P]).model)
@@ -737,7 +742,7 @@ function _result(m, integ)
     return RecordResult(r.data, r.idx, r.every, r.kind, r.bin, r.var, r.spike_reducer, _source_unit(m.src, integ, neurons))
 end
 _state_units(integ) =
-    Dict{Symbol, Union{Nothing, Symbol}}(k => state_unit(integ.model, k) for k in propertynames(integ.state.state))
+    Dict{Symbol, Union{Nothing, Symbol}}(k => _state_unit(integ.model, k) for k in propertynames(integ.state.state))
 
 """
     duration(sol)

@@ -136,8 +136,7 @@ end
 
 # a leaf model's parameters as aligned `name = value unit` tree child rows: shared by population neuron
 # models and projection synapses (with their units, `_unit_for`).
-function _param_children(m)
-    fns = fieldnames(typeof(m))
+function _param_children(m, fns = fieldnames(typeof(m)))
     isempty(fns) && return Any[]
     dims = _parameter_units(typeof(m))
     namew = maximum(f -> length(string(f)), fns)
@@ -329,7 +328,13 @@ function _proj_head(net::DewdropNetwork, i::Int)
     p = net.projections[i]
     kind = _synkind(p.synapse)
     tag = isempty(kind) ? "" : " · " * kind
-    return string(_proj_label(net, i), "  ", nameof(typeof(p.synapse)), tag, "  ", _commas(nedges(p.conn)), " edges")
+    edges = nedges(p.synapse isa Union{PoissonSource, SpikeSourceArray} ? p.synapse.extconn : p.conn)
+    return string(_proj_label(net, i), "  ", nameof(typeof(p.synapse)), tag, "  ", _commas(edges), " edges")
+end
+# The projection holds the rule, also for a source that was made with one.
+function _proj_children(p)
+    rows = _param_children(p.synapse, filter(!=(:plasticity), fieldnames(typeof(p.synapse))))
+    return p.plasticity === nothing ? rows : push!(rows, ("plasticity  " * string(nameof(typeof(p.plasticity))), Any[]))
 end
 _npops(subpops) = count(!=(:all), keys(subpops))
 
@@ -361,7 +366,7 @@ function Base.show(io::IO, ::MIME"text/plain", net::DewdropNetwork)
     isempty(popkids) || push!(children, ("populations ($(length(popkids)))", popkids))
     if !isempty(net.projections)
         projkids = Any[
-            (_proj_head(net, i), full ? _param_children(net.projections[i].synapse) : Any[])
+            (_proj_head(net, i), full ? _proj_children(net.projections[i]) : Any[])
                 for i in eachindex(net.projections)
         ]
         push!(children, ("projections ($(length(projkids)))", projkids))

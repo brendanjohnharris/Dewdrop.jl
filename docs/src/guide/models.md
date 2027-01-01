@@ -154,6 +154,7 @@ struct Scaled{T} <: Dewdrop.AbstractNeuronModel
     Scaled(τ::T, percent) where {T} = new{T}(τ, percent / 100)
 end
 
+Dewdrop.float_type(::Scaled{T}) where {T} = T
 Dewdrop.rebuild(m::Scaled, fields) = Dewdrop.rebuild(typeof(m), fields)
 
 m = Scaled(10.0, 80)

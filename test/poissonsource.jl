@@ -246,6 +246,25 @@ end
     end
 end
 
+@testitem "SpikeSourceArray refuses values that are not spikes" tags = [:fast] setup = [Poissonsource] begin
+    ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 0.5, steps(1))]; npre = 1, npost = 1)
+    start(spikes) = init(DewdropNetwork(_lif(), 1; input = 0.0, tspan = (0.0, 3.0), projection = SpikeSourceArray(DeltaSynapse(), ext, spikes)), FixedStep(1.0))
+    for spikes in ([0 1 2], trues(1, 3, 2), [0.0 0.5 1.0])
+        @test_throws "Boolean `spikes`" start(spikes)
+    end
+    @test solve!(start([0 1 1])).spike_count == solve!(start(Bool[0 1 1])).spike_count
+end
+
+@testitem "a network shows the connections and the rule of a source" tags = [:fast] setup = [Poissonsource] begin
+    nb = network(; tspan = (0.0, 3.0))
+    population!(nb, :out, _lif(), 2)
+    drive!(nb, :out, DeltaSynapse(); p = 1.0, rate = 10.0, n_ext = 3, plasticity = STD())
+    drive!(nb, :out, DeltaSynapse(); p = 1.0, rate = 10.0, n_ext = 5)
+    shown = sprint(show, MIME"text/plain"(), build(nb))
+    @test occursin("6 edges", shown) && occursin("10 edges", shown) && !occursin(" 0 edges", shown)
+    @test occursin("plasticity  STD", shown) && !occursin("plasticity =", shown)
+end
+
 @testitem "drive! distinguishes Poisson and replayed sources" tags = [:fast] setup = [Poissonsource] begin
     nb = network(; tspan = (0.0, 2.0))
     population!(nb, :out, _lif(), 2)
@@ -258,6 +277,10 @@ end
     @test_throws "n_ext" add(; rate = 15.0)
     @test_throws "rate" add(; n_ext = 3)
     @test_throws r"STD.*connection rule.*plasticity" drive!(nb, :out, DeltaSynapse(), STD(); spikes)
+    @test_throws r"FixedIndegree for `plasticity`.*fourth argument" add(; spikes, plasticity = FixedIndegree(1))
+    @test_throws r"FixedIndegree for `plasticity`.*fourth argument" drive!(nb, :out, DeltaSynapse(); spikes, plasticity = FixedIndegree(1))
+    @test_throws r"FixedIndegree for `plasticity`" project!(nb, :out => :out, DeltaSynapse(), FixedIndegree(1); weight = 1.0, delay = 1.0, seed = 1, plasticity = FixedIndegree(1))
+    @test_throws r"needs connections.*`p`" drive!(nb, :out, DeltaSynapse(); spikes)
     @test isempty(build(nb).projections)
     add(; spikes, plasticity = STD(), weight = 10.0, delay = steps(1))
     net = materialize(freeze(nb), FixedStep(1.0))

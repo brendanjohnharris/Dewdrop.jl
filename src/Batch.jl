@@ -171,7 +171,7 @@ BatchedModel(base, params) = BatchedModel(base, params, _custom(_scalar(base)) ?
 Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
 statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
-state_unit(bm::BatchedModel, var) = state_unit(bm.base, var)
+_state_unit(bm::BatchedModel, var, neurons = Colon()) = _state_unit(bm.base, var, neurons)
 _check_state(bm::BatchedModel) = _check_state(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
 

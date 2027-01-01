@@ -87,7 +87,6 @@ end
         @test r.w.data[:, 14] == fill(0.5, 3)
         @test r.w.data[:, 15] ≈ [expected[1], 0.5, 0.5]
         @test r.w.data[:, 35] == Array(s.weight)
-        @test_throws "covers only 40" step!(g)
     end
 end
 
@@ -393,9 +392,49 @@ end
         for g in (start(; batch = 2), adapt(JLArray, start(; batch = 2)))
             v = solve!(g).record.V.data
             @test v[:, 1, :] ≈ v[:, 2, :] ≈ expected
-            @test_throws "covers only 3" step!(g)
         end
     end
+end
+
+@testitem "a replay that learns ends with its spikes" tags = [:fast] setup = [Plasticity] begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    ext = SparseCSR(CPU(), [(1, 1, 2.0, steps(1))]; npre = 1, npost = 1)
+    rule = STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0)
+    # without monitors, which end with the run too
+    function further(projection; kw...)
+        g = init(DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 3.0), projection), FixedStep(1.0); kw...)
+        solve!(g)
+        return step!(g).n
+    end
+    for (plasticity, kw) in ((rule, (;)), (STD(), (;)), (STD(), (; batch = 2)))
+        @test_throws r"State\) covers only 3" further(SpikeSourceArray(DeltaSynapse(), ext, trues(1, 3); plasticity); kw...)
+        @test further(SpikeSourceArray(DeltaSynapse(), ext, trues(1, 4); plasticity); kw...) == 4
+        @test further(PoissonSource(DeltaSynapse(), ext; rate = 1000, plasticity); kw...) == 4
+    end
+end
+
+@testitem "a source learns only if it fires after the neurons" tags = [:fast] setup = [Plasticity] begin
+    m = LIF(; τ = 10.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    rule = STDP(; Aplus = 0.1, Aminus = 0.2, τplus = 2.0, τminus = 3.0, wmin = 0.0, wmax = 2.0)
+    function start(plasticity, phases...; kw...)
+        nb = network(; tspan = (0.0, 3.0))
+        population!(nb, :x, m, 1)
+        drive!(nb, :x, DeltaSynapse(); p = 1.0, spikes = Bool[1 0 0], weight = 1.2, plasticity)
+        return init(build(nb; schedule = Schedule(phases...)), FixedStep(1.0); kw...)
+    end
+    default = Dewdrop.DEFAULT_PHASES
+    g = start(rule, default...)
+    solve!(g)
+    @test only(g.syns).weight ≈ [1.2 + 0.1 * exp(-1 / 2)]
+    for plasticity in (rule, STD()), phases in (
+                (:propagate, :deliver, :integrate, :threshold, :reset, :record),
+                (:deliver, :integrate, :threshold, :reset, :record),
+                (:deliver, :integrate, :threshold, :propagate, :propagate, :reset, :record),
+            )
+        @test_throws r"SpikeSourceArray with plasticity.*`:propagate`.*after `:threshold`" start(plasticity, phases...)
+    end
+    @test solve!(start(nothing, :deliver, :integrate, :threshold, :reset, :record)).spike_count == [1]    # without a rule it fires by itself
+    @test_throws r"compacted.*\(STD\)" start(STD(), default...; scatter = :compacted)
 end
 
 @testitem "integer parameters of a plasticity rule become floats" tags = [:fast] setup = [Plasticity] begin

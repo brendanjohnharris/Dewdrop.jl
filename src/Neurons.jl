@@ -163,7 +163,8 @@ Advance one neuron by `dt` ms with total conductance `gtot` (nS) and current `it
 `s` holds the values of [`statevars`](@ref) except the refractory timer `:refrac`.
 Return the same names in the same order. Update the variables in any order within the method.
 
-Voltage jumps precede the step and noise follows it. During the refractory period the other
+The values are stored in the number type of the network ([`float_type`](@ref)), and the threshold is tested on
+what is stored. Voltage jumps precede the step and noise follows it. During the refractory period the other
 variables still advance, but Dewdrop holds `V` at [`reset_value`](@ref). A model with only
 `:V` and `:refrac` uses [`membrane_step`](@ref).
 """
@@ -174,15 +175,17 @@ function step_state end
 
 Return the state after a spike, with the same names as [`step_state`](@ref). The argument
 `s` holds the values just before reset. By default only `V` changes, to [`reset_value`](@ref).
+For the surrogate gradient, [`Differentiable`](@ref) also calls it below threshold, for neurons that are not refractory.
 """
 @inline spike_state(m::AbstractNeuronModel, s) = merge(s, (; V = reset_value(m)))
 public step_state, spike_state
 
 """
-    state_unit(model, var) -> Symbol or nothing
+    state_unit(::Type{<:Model}, var) -> Symbol or nothing
 
 Give the unit of a state variable for [`with_units`](@ref). Return `:mV`, `:ms`, `:pA`,
-`:nS` or `nothing` for a plain number. By default only `:V` and `:refrac` have units.
+`:nS` or `nothing` for a plain number. By default only `:V` and `:refrac` have units. Like
+[`statevars`](@ref), this is a method on the type, since the parameters may differ between neurons.
 """
 function state_unit end
 public state_unit
@@ -202,6 +205,11 @@ function _check_state(model)
     m = _scalar(model)
     vars = statevars(typeof(m))
     _check_names(typeof(m), vars)
+    for k in vars
+        unit = state_unit(typeof(m), k)
+        unit in (nothing, :mV, :ms, :pA, :nS) ||
+            throw(ArgumentError("Dewdrop.state_unit of $(typeof(m)) gives $(repr(unit)) for $k. Use :mV, :ms, :pA, :nS or nothing."))
+    end
     length(vars) == 2 && return nothing
     names = _cell_names(m)
     T = float_type(m)
@@ -213,7 +221,7 @@ function _check_state(model)
     # Check the names without running the model on invented initial values.
     for (f, types) in ((step_state, args), (spike_state, (typeof(m), S)))
         R = Base.promote_op(f, types...)
-        isconcretetype(R) && !(R <: NamedTuple{names}) && throw(
+        all(Q -> !isconcretetype(Q) || Q <: NamedTuple{names}, Base.uniontypes(R)) || throw(       # each branch may return its own
             ArgumentError("DewdropNetwork got $R from $f for $(typeof(m)). Return a named tuple with fields $(join(names, ", ")) in that order.")
         )
     end

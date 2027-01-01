@@ -104,7 +104,7 @@ unit `nothing` keeps its plain numbers.
 
 ```@example custom
 using Unitful
-Dewdrop.state_unit(::AdaptingCell, k) = get((; V = :mV, refrac = :ms, u = :pA), k, nothing)
+Dewdrop.state_unit(::Type{<:AdaptingCell}, k) = get((; V = :mV, refrac = :ms, u = :pA), k, nothing)
 physical = with_units(solve(net, FixedStep(0.1); record = (; u = Trace(:u))))
 last(physical.record.u.data)
 ```

@@ -51,22 +51,26 @@ end
     return ifelse(abs(r1 - counted) ≤ dt / 1000 + 2 * eps(typeof(r)) * r, counted, max(r1, zero(r1)))
 end
 
-# Fractional spikes for finite differences: value and derivative agree.
+# Only a neuron that could spike has a jump, which may be undefined at the voltage of a refractory one.
+@inline _jumped(m, cell, free) = free ? map(oftype, cell, spike_state(m, cell)) : cell
+
+# Fractional spikes for finite differences: value and derivative agree, so keep the precision of wider inputs.
+@inline _rounded(::FractionalSpikes, cell, next) = map((x, y) -> convert(promote_type(typeof(x), typeof(y)), y), cell, next)
 @inline function _reset(rule::FractionalSpikes, m, cell, r, dt)
     r = _soft_tick(r, dt)
-    s = oftype(cell.V, r ≤ zero(r)) * _logistic(rule.β * (cell.V - threshold_voltage(m)))
-    next = _fractional(m, cell, spike_state(m, cell), s)
+    free = r ≤ zero(r)
+    s = oftype(cell.V, free) * _logistic(rule.β * (cell.V - threshold_voltage(m)))
+    next = _fractional(m, cell, _jumped(m, cell, free), s)
     return next, r + s * (_refrac_arm(refractory(m), dt) - r), s
 end
 
 # Use the model's exact reset and jump, including when v - (v - Vr) would round away Vr.
 @inline function _reset(rule::SurrogateSpikes, m, cell, r, dt)
-    v = oftype(r, cell.V)    # a custom membrane step may return an integer
-    cell = merge(cell, (; V = v))
+    v = cell.V
     r1, fired, free = _hard_reset(m, _primal(r), dt, _threshold_input(m, v), _primal(refractory(m)))
     y = _logistic(rule.β * (v - threshold_voltage(m)))
     s = free ? _with_gradient(oftype(v, fired), oftype(v, y)) : zero(v)
-    reset = oftype(cell, spike_state(m, cell))
+    reset = _jumped(m, cell, free)
     next = map(_with_gradient, ifelse(fired, reset, cell), _fractional(m, cell, reset, s))
     return next, r1, s
 end
