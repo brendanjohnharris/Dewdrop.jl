@@ -1,22 +1,4 @@
-# * @neuron macro: declarative sugar for defining a linear (LIF-family) neuron model
-# without the struct + hook boilerplate. The user writes hook expressions over the model's
-# parameters plus the reserved names `I` (total input current) and `V` (membrane potential);
-# the macro rewrites every parameter symbol to a field access `m.<param>` (no equation parsing,
-# so it is robust to how the expressions are written) and emits the parameter struct plus all
-# the model hooks (`statevars`, `float_type`, `asymptote`, `membrane_step`, `threshold`,
-# `reset_value`, `refractory`). The membrane must be linear (the exact propagator applies);
-# nonlinear models (Izhikevich/AdEx) need full `dV/dt` equation parsing, which this macro does not do.
-#
-#   @neuron MyLIF begin
-#       @parameters  τ=20.0 EL=-60.0 Vθ=-50.0 Vr=-60.0 R=1.0 tref=5.0
-#       @state       V refrac
-#       @asymptote   EL + R * I        # steady-state V for total input current I (linear in I)
-#       @resistance  R                  # ∂V∞/∂I: couples conductance (COBA) synapses
-#       @timeconstant τ
-#       @threshold   V ≥ Vθ
-#       @reset       Vr
-#       @refractory  tref
-#   end
+# * @neuron: linear neuron models
 
 # Generic linear, COBA-capable subthreshold step shared by every @neuron-generated model: a
 # conductance `gtot` sets an effective leak `denom`, scaling both the fixed point and the decay
@@ -25,7 +7,7 @@
 @inline function _linear_membrane_step(V∞I, R, τ, V, gtot, dt)
     denom = 1 + R * gtot
     V∞ = V∞I / denom
-    return V∞ + (V - V∞) * exp(-dt * denom / τ)
+    return V∞ + (V - V∞) * _inline_exp(-dt * denom / τ)
 end
 
 # Rewrite parameter symbols to `m.<param>` field accesses; leave reserved args (V, I) and
@@ -35,6 +17,22 @@ _subparams(ex::Symbol, params::Vector{Symbol}) = ex in params ? :(m.$ex) : ex
 _subparams(ex::Expr, params::Vector{Symbol}) = Expr(ex.head, map(a -> _subparams(a, params), ex.args)...)
 _mentions(ex, names) = ex in names || (ex isa Expr && any(a -> _mentions(a, names), ex.args))
 
+# The method of `threshold_voltage` for a predicate that compares `V` with an expression without `V`; else `nothing`.
+function _threshold_voltage(name, ex)
+    Meta.isexpr(ex, :call, 3) || return nothing
+    op, left, right = ex.args
+    x = if left === :V && op in (:≥, :>=, :>)
+        right
+    elseif right === :V && op in (:≤, :<=, :<)
+        left
+    else
+        return nothing
+    end
+    _mentions(x, (:V,)) && return nothing
+    D = @__MODULE__
+    return :(@inline $D.threshold_voltage(m::$name) = Base.convert($D.float_type(m), $x))
+end
+
 """
     @neuron Name begin ... end
 
@@ -43,8 +41,11 @@ boilerplate. The block lists `@parameters`, `@state`, and the membrane hooks `@a
 `@resistance`, `@timeconstant`, `@threshold`, `@reset` and `@refractory`; parameter symbols in any
 expression are rewritten to field accesses `m.<param>`. The membrane must be linear in `V` (the exact
 propagator applies), so `@resistance` and `@timeconstant` are expressions of the parameters alone, such as
-`1 / g` and `C / g`. Generated models run on [`Serial`](@ref) and [`Fused`](@ref); [`Turbo`](@ref) needs a
-SIMD kernel for the model, and [`Differentiable`](@ref) a method of `Dewdrop.threshold_voltage`.
+`1 / g` and `C / g`. Generated models run on [`Serial`](@ref) and [`Fused`](@ref). [`Turbo`](@ref) needs a
+SIMD kernel for the model.
+
+For [`Differentiable`](@ref), the macro defines [`threshold_voltage`](@ref) if `@threshold` compares `V` with
+an expression without `V`, such as `V ≥ Vθ` or `Vθ < V`. For another predicate, define the method yourself.
 
     @neuron MyLIF begin
         @parameters   τ=20.0 EL=-60.0 Vθ=-50.0 Vr=-60.0 R=1.0 tref=5.0
@@ -129,6 +130,7 @@ macro neuron(name, block)
                 $D._linear_membrane_step($D.asymptote(m, itot), Base.convert($D.float_type(m), $sR), $D._tau(m), V, gtot, dt)
             @inline $D._tau(m::$name) = Base.convert($D.float_type(m), $sτ)   # SDE noise needs the membrane time constant
             @inline $D.threshold(m::$name, V) = $st
+            $(_threshold_voltage(name, st))
             @inline $D.reset_value(m::$name) = $sr
             @inline $D.refractory(m::$name) = $sf
             $name

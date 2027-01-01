@@ -171,9 +171,7 @@
     end
 
     @testset "streaming drives fire on the surrogate path too" begin
-        # A `PoissonSource` generates its events in the once-per-step `_synprestep!` hook. The surrogate
-        # step is written from `_fused_unit!`, so omitting that hook leaves the drive silent and the
-        # network trains against an input that is not there.
+        # The source must fire before the cells take their steps.
         N, next = 12, 16
         ext = Dewdrop.SparseCSR(
             Dewdrop.CPU(), [(i, j, 1.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N
@@ -260,7 +258,6 @@ end
         @reset Vr
         @refractory tref
     end
-    Dewdrop.threshold_voltage(m::StrictLIF) = m.cutoff
 
     function models(R::T, tref) where {T}
         p = (; τ = T(4), EL = T(-65), Vθ = T(-50), Vr = T(-62.3), R, tref = T(tref))
@@ -552,4 +549,15 @@ end
     end
     sol = run(Aggregate(Spikes(), sum); smooth = true)
     @test sum(sol.record.r.data) ≈ sum(sol.spike_count)
+end
+
+@testitem "training adds the sum of the kicks to the voltage" tags = [:fast] begin
+    # Adding the first kick to V would leave the second one large enough to fire.
+    a = Float32(2^24)
+    m = LIF(1.0f0, 0.0f0, 0.1f0, 0.0f0, 1.0f0, 0.0f0)
+    stimuli = (FunctionalKick(t -> -a), FunctionalKick(t -> 0.5f0))
+    net = DewdropNetwork(m, 1; input = 0.0f0, tspan = (0, 1), stimuli)
+    count(backend) = only(solve(net, FixedStep(1); v0 = a, backend).spike_count)
+    @test count(Differentiable()) == count(Fused()) == 0
+    @test count(Differentiable(; β = 1.0f0, smooth = true)) ≈ inv(1 + exp(0.1f0))
 end

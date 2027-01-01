@@ -3,24 +3,17 @@
 # excitatory + LIF inhibitory) in one engine. The groups partition `1:N` contiguously in
 # declaration order.
 #
-# State is a union SoA: the SoA carries the union of every group's `statevars` (length `N` each), and
-# a group's kernel touches only the columns its own model declares (e.g. `w` is allocated for all `N`
-# but read only by the adaptation groups; the `_aux_col` seam returns `nothing` for a V-only group,
-# so it keeps its byte-identical fast path). The waste is bounded; groups are few and overlap
-# heavily on `:V`/`:refrac`.
-#
-# A `MultiModel` is `_is_hetero` (like `Heterogeneous`), so `init` routes it through the fused
-# megakernel. The launch (Fused.jl) loops the groups, launching the same per-neuron kernel once per
-# group over its range with that group's concrete model and an index `offset`. Each launch is
-# monomorphic, so it specialises exactly like the single-model kernel; and the homogeneous path
-# (a bare model, or one group spanning `1:N`) costs nothing extra.
+# The state holds the union of the groups' columns. Each group reads only its own
+# columns. For example, _aux_col selects w for an adaptation group and nothing for LIF.
+# Fused.jl runs one CPU loop or device kernel per group with its concrete model.
 
 """
     MultiModel(models, sizes)
 
 A heterogeneous population: `models[g]` governs the `g`-th group of `sizes[g]` neurons, laid out
 contiguously over `1:sum(sizes)` in order. Groups may use different neuron model types (sharing one
-float type). Built automatically by the [`network`](@ref) builder when populations of distinct
+float type). Each group runs in one loop or device launch across all members.
+Built automatically by the [`network`](@ref) builder when populations of distinct
 model types are added; addressable via the subpop registry (`sol[:E]`).
 """
 struct MultiModel{MS <: Tuple, R <: Tuple} <: AbstractNeuronModel

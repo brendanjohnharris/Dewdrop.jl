@@ -122,8 +122,8 @@ Two orthogonal mechanisms vary models across a population.
 ### Per-neuron parameters
 
 [`Heterogeneous`](@ref) wraps one scalar model and overrides chosen parameter fields with per-neuron
-arrays (each of length `N`); fields left out keep their scalar value. The engine resolves a scalar
-base model per neuron in the fused kernel, so every other path is unchanged.
+arrays (each of length `N`). The cell step reads the parameters for that neuron and takes
+the other fields from the base model.
 
 ```julia
 N = 1000
@@ -133,8 +133,7 @@ het  = Heterogeneous(base; Vθ = per_neuron(i -> -50.0 + 2.0 * sin(i), N))
 
 [`per_neuron`](@ref) materialises the array `[f(i) for i in 1:N]`; for a block E/I split use
 `vcat(fill(xE, NE), fill(xI, NI))`, or draw from the counter RNG for a reproducible distribution. A
-`Heterogeneous` model requires the canonical schedule and runs via the fused megakernel (so
-[`Auto`](@ref) selects [`Fused`](@ref)).
+`Heterogeneous` model requires the canonical schedule and [`Fused`](@ref), which [`Auto`](@ref) selects.
 
 ### Changing fields of a custom model
 
@@ -194,10 +193,10 @@ inh = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
 mm  = MultiModel([exc, inh], [800, 200])
 ```
 
-The state is a union SoA (the union of every group's columns); each group's kernel touches only the
-columns its own model declares, so a V-only group keeps its fast path. The [`network`](networks.md)
+The state holds the union of the groups' columns. Each group runs in one CPU loop or GPU launch
+and reads only the columns its own model declares. The [`network`](networks.md)
 builder constructs a `MultiModel` automatically when populations of distinct model types are added.
-Like `Heterogeneous`, it runs through the fused per-group launch.
+Like `Heterogeneous`, it requires the canonical schedule and [`Fused`](@ref).
 
 To define a model type beyond the zoo, see [`@neuron`](@ref).
 

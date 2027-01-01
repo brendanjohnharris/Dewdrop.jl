@@ -1,7 +1,5 @@
 @testsnippet BatchedParams begin
-    # Generic per-member ("(N,B)") batched parameters: the shared-connectome ensemble extended so a
-    # parameter may carry a per-member batch axis, resolved at the EXISTING `_resolve(m,i,b)` /
-    # `_bsyn_one(s,i,b)` seams (no new kernels). Built model-agnostically. Cases:
+    # The cell resolves the model and synapse coefficients for its neuron and member.
     #   (a) a single-group `Heterogeneous` model runs in the (N,B) batch (per-neuron resolve under the batch axis);
     #   (b) `BatchedModel` wraps ANY base + per-member (B) or per-(neuron,member) (N×B) overrides;
     #   (c) synapse scalar params may be per-member (length B).

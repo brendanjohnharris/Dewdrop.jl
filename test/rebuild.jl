@@ -154,9 +154,9 @@ end
         m isa Table && @test swept.members[2].model.levels === m.levels
         @test (@inferred D._resolve(h, 2)) isa typeof(m)
         bm = D.BatchedModel(h, (; τ = [5, 10]))
-        @test (@inferred D._resolve_member(bm, 2, 1)) isa typeof(m)
+        @test (@inferred D._resolve(bm, 2, 1)) isa typeof(m)
         bytes(f, args...) = @allocated f(args...)
-        for args in ((D._resolve, h, 2), (D._resolve_member, bm, 2, 1))
+        for args in ((D._resolve, h, 2), (D._resolve, bm, 2, 1))
             bytes(args...)
             @test bytes(args...) == 0
         end

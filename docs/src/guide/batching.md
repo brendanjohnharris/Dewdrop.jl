@@ -38,11 +38,12 @@ sol.record              # NamedTuple of batched monitor results (B is the middle
 ```
 
 Each member draws its drive and SDE noise from an independent, bit-reproducible counter-based stream
-(the Philox high counter word keys per member; see [reproducibility](#Reproducibility)). The batched
-path is always the fused megakernel, so `backend` does not apply; the architecture (`CPU()`/`GPU()`
-on the [`DewdropNetwork`](@ref)) still selects where state lives. A [`SynapticInput`](@ref) also draws anew for every
-member, whereas the spikes of the virtual sources of a [`PoissonSource`](@ref) follow its seed alone and are the same
-for all members.
+(see [reproducibility](#Reproducibility)). A [`SynapticInput`](@ref) also draws anew for every member.
+The virtual sources of a [`PoissonSource`](@ref) follow its seed alone and fire together in all members.
+
+The batch uses the cell step of [`Fused`](@ref), so `backend` does not apply. The architecture of the
+network selects a CPU loop or a GPU kernel. Each model group runs once across all members. For enough
+cells, the CPU divides the work among threads, even when the batch has fewer members than threads.
 
 ### Per-member variation
 
@@ -102,9 +103,8 @@ Member `b` draws from stream `streams[b]`. The default `streams = 0:(B-1)` means
 stream `0`, which reproduces the scalar (non-batched) path bit-for-bit: a member with stream `0` and a
 given input/`v0` equals a scalar [`solve`](@ref) with that same input/`v0`. The other streams are
 collision-free and bit-reproducible regardless of architecture or thread count, because the draw is a
-pure function of `(seed, step, entity, stream)`. On the CPU the batch axis is a contention-free
-parallelisation axis (each column writes a disjoint ring slab, no atomics), so the ensemble batch is
-deterministic at any thread count.
+pure function of `(seed, step, entity, stream)`. The CPU scatters spikes by member. Each member
+writes to its own column of the delay ring, so the result is the same at any thread count.
 
 Only an `Aggregate` of a floating-point variable can differ from the scalar run, in the last digit, since the batch sums
 it in another order.

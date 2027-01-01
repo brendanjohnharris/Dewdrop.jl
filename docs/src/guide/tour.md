@@ -128,7 +128,9 @@ The whole sweep is one launch: slower excitatory synapses integrate more input, 
 ## 4. Training a connected network
 
 [`Differentiable`](@ref) uses the model's own spikes. It takes their derivatives from a logistic curve
-centered at the threshold. Each synapse transmits `weight * spike`, so even when a presynaptic neuron
+centered at [`threshold_voltage`](@ref). [Custom models](neuron-macro.md#Training-a-custom-model) declared
+with [`@neuron`](@ref) supply this method for direct comparisons such as `V ≥ Vθ`.
+Each synapse transmits `weight * spike`, so even when a presynaptic neuron
 falls just short of threshold, its voltage can affect the gradient. The refractory timer counts whole
 steps and has no derivative. Use `spike_count` or `Aggregate(Spikes(), sum)` for a loss that depends on
 spikes. Individual spike rasters store only the events.

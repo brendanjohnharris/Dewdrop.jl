@@ -32,14 +32,21 @@ All notable changes to Dewdrop.jl are documented here.
   `advise`, which has no effect there.
 - The guide states how synaptic variables are held during a step, and how the response differs from Brian2 and
   from the exact solution. It describes `bin`, defines the windows of `Fano`, and says when `Serial` and `Fused`
-  agree to the last bit: at any number of threads, except where one neuron receives several voltage jumps,
-  noises, or conductance stimuli in a step.
+  agree to the last bit.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
 - The Zenodo DOI in the README.
 
 ### Fixed
 
+- `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
+  `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
+  run some spikes. Every kick reads the voltage at the start of the step (#41).
+- A `SynapticInput` evaluates its stimulus once per neuron and step, and no longer twice for a dual-exponential
+  synapse on `Serial` and `Turbo` (#22).
+- `@neuron` defines `Dewdrop.threshold_voltage` for a threshold such as `V ≥ Vθ`, so these models train without a
+  method written by hand; remove yours if it says the same. A model without the method is refused before the run,
+  with a message that says what to define (#27).
 - `FunctionalConductance` no longer allocates a vector of pairs at every step on `Serial` and `Turbo` (#19).
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of `InhomogeneousPoisson` recognize
   functions of time alone that accept only `Float32` or another specific real type (#13). All four check the form of a
@@ -141,7 +148,7 @@ All notable changes to Dewdrop.jl are documented here.
 - `mode = :auto` runs members with `STDP` as a block batch; it chose a mode that refuses them.
 - A threaded `:multirun` runs each member on its default backend, as the member's own solve does, so plain and
   `Heterogeneous` members can be mixed. Member 1 chose the backend of all: `Serial` if its model was plain, which
-  adds several delta projections in another order, so the spikes of a long run could depend on `threads`.
+  used to add several delta projections in another order, so the spikes of a long run could depend on `threads`.
   Members start threads of their own only where the batch leaves some idle.
 - A neuron model keeps its values where its constructor changes the arguments, such as a percentage that is stored as a
   fraction. Populations of a builder and members of a `batch(…)` (modes `:auto` and `:fused`) that differ in such a
@@ -185,6 +192,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- A batch on the CPU (`batch = B`) is faster, and its members share the threads: a step of 8 `LIF` networks takes
+  1.5 instead of 12.0 ns per neuron on one thread. An `@neuron` model with a current synapse takes 1.4 instead of
+  7.8 ns on `Fused` (#43).
 - `Differentiable()` now fires, resets, adapts and counts refractory steps as `Serial()` does. The logistic
   curve supplies the spike derivative alone. A refractory period no longer nearly silences the network.
   Use `smooth = true` for the previous fractional spikes and finite difference checks (#47, #17).

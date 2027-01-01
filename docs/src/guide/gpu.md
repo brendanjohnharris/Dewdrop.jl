@@ -88,8 +88,8 @@ launch overhead and keeping the device busy:
 sol = solve(prob, FixedStep(0.1); batch = 64)         # BatchedSolution; fields are (N, B)
 ```
 
-The batched path is always the fused megakernel, so `backend` does not apply; `arch` still selects
-where the state lives. Each member draws an independent, bit-reproducible stream. See
+On the GPU the batch uses one fused kernel per model group for all members. The `backend`
+keyword does not apply. Each member draws an independent, bit-reproducible stream. See
 [batching & ensembles](batching.md) for per-member variation and the block-diagonal alternative.
 
 ## Arrays in a neuron model

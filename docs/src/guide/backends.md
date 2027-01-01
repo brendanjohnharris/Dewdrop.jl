@@ -61,15 +61,17 @@ the per-neuron compute dominates the sparse scatter.
 
 ## Reproducibility
 
-- `Serial` and `Fused` are **bit-identical** to each other, at any thread count: the dense update treats every
-  neuron by itself, and the delay ring sums integers, so the order of the threads does not matter. The exception
-  is a neuron that receives several voltage jumps (from delta synapses or kicks), several noises, or several
-  conductance stimuli in one step: the two backends add them in different orders, so the last digit of `V` can
-  differ and, in a long run, some of the spikes. They can also differ in the last bit if Julia compiled the package
-  for a CPU without fused multiply-add (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
+- On the CPU, `Serial` and `Fused` give **the same bits** in `Float32` and `Float64` at any thread count.
+  Both sum the voltage jumps of the synapses, add that sum to the starting voltage, then add the sum of
+  the kicks. Every kick reads the starting voltage. The two backends also sum currents, conductances and
+  noise in the same order. The delay ring sums integers, so the order of the threads does not matter.
+  The last bit can differ if Julia compiled the package for a CPU without fused multiply-add
+  (`JULIA_CPU_TARGET=generic`) and runs on one that has it.
 - A `Float32` network computes its steps in `Float32`, whatever the number type of its parameters: `Float64`
   coefficients of a synapse and values of a stimulus are rounded before they enter the step.
-- `Differentiable()` uses the order of `Serial` even for several jumps or noises. With ForwardDiff dual numbers,
+- In a `Float16` network, a stimulus can return a wider number. `Serial` stores the voltage and conductance
+  in `Float16` between phases. A value that `Fused` keeps at higher precision can round or overflow there.
+- `Differentiable()` runs the cell step of `Fused` on one thread. With ForwardDiff dual numbers,
   the delay ring sums weights directly to retain their derivatives. The ordinary ring sums integer counts.
   In 200 ms runs of 60 recurrent LIF neurons with current synapses, 1 ms delays, a 0.1 ms step and either
   0 or 2 ms of refractory time, every spike matched. The largest absolute voltage difference over all neurons

@@ -1,226 +1,172 @@
-# * Fused device step: the dense per-neuron phases collapsed into one launch.
-#
-# At small/medium N the per-step cost is dominated by kernel launches, not compute: the
-# broadcast-per-phase engine issues ~10 dense launches per step (deliver, drive, accumulate,
-# membrane, refrac, decay, threshold, reset, count) plus the sparse scatter and the monitors,
-# and the device `scatter!`/`_aggregate!` each `synchronize` (a host round-trip) every step.
-#
-# This module collapses the dense per-neuron phases of the canonical schedule into one
-# KernelAbstractions megakernel and removes the per-step host synchronisation, so the step
-# sequence pipelines on a single device stream (host syncs only at the windowed monitor flush
-# and at host reads). The sparse scatter stays a separate kernel (folding it in would serialise
-# it), and the monitors stay separate (they keep their own windowed device→host machinery).
-#
-# It is a device-only fast path: dispatched on `get_backend(V)`, the CPU backend keeps the
-# tuned broadcast phases (CPU is not launch-bound, and this avoids any change to the CPU
-# validation path). The fused kernel is model-generic (it calls the same `membrane_step` /
-# `threshold` / `reset_value` / `refractory` hooks), so `@neuron` models fuse too, and it is
-# numerically identical to the broadcast path (same operations, same order) up to the `exp` ULP
-# difference between CPU `libm` and CUDA `libdevice` already accounted for in the GPU tests.
+# One step per cell. The CPU loop and the device kernel own disjoint cells until
+# the scatter. Serial keeps the separate phases of the reference schedule.
 
 import KernelAbstractions as _KA
 using KernelAbstractions: @kernel, @index
 
-# Per-projection synaptic contribution for neuron `i`, unrolled over the projection tuple at
-# compile time (mirrors the broadcast path's deliver → accumulate → decay, fused per neuron):
-#   - read this projection's ring-buffer slot due at step `n` and clear it (the deliver),
-#   - fold it into the running conductance `gtot` / input-current `itot` (the accumulate),
-#   - decay the per-neuron synaptic state for the next step.
-# CUBA contributes a decaying current; COBA a conductance (effective leak + reversal drive);
-# delta an instantaneous voltage jump (added straight to `v`, no accumulator, no decay).
-# `v0` is the frozen start-of-step membrane potential: every v-reading synapse evaluates against it,
-# so the fold is independent of projection order. `vj` accumulates voltage jumps, applied by the
-# caller after the fold. Both match BrainPy (`sum_current_inputs(V)` before `sum_delta_inputs()`) and
-# Brian2 (the `groups` slot before the `synapses` slot).
-# `x` is the context of the neuron's stimuli (`stim_ctx`), whose `v` is `v0`: a `SynapticInput` reads all of it, any
-# other synapse the neuron, the step, and `v0`.
+# Each synapse sees the voltage at the start of the step. Apply the jumps only
+# after all projections have contributed their currents and conductances.
 @inline _syn_contribute(::Tuple{}, x, vj, gtot, itot) = (vj, gtot, itot)
 @inline function _syn_contribute(syns::Tuple, x, vj, gtot, itot)
     vj, gtot, itot = _syn_one(first(syns), x, vj, gtot, itot)
     return _syn_contribute(Base.tail(syns), x, vj, gtot, itot)
 end
-@inline _syn_one(s::AbstractSynapseState, x, vj, gtot, itot) = _syn_one(s, x.i, x.n, x.v, vj, gtot, itot)
 
-# Read and clear neuron `i`'s due ring-buffer slot at step `n` (the per-projection "deliver"); shared
-# by every `_syn_one` below. Both operands are nonnegative, so unsigned remainder lets LLVM
-# move the division out of the CPU loop even with an inlined exponential.
-@inline function _ring_take!(buf, i, n)
-    slot = buf.slots isa Array ? signed(unsigned(n) % unsigned(buf.L)) + 1 : _slotof(n, buf.L)
-    @inbounds due = _fp_value(buf.slots[i, slot], buf.scale)   # ring holds fixed-point counts
-    @inbounds buf.slots[i, slot] = zero(eltype(buf.slots))
+# Both operands are nonnegative. Unsigned remainder lets LLVM move the division
+# out of the CPU loop even with an inlined exponential.
+@inline function _ring_take!(buf, x)
+    slot = buf.slots isa Array ? signed(unsigned(x.n) % unsigned(buf.L)) + 1 : _slotof(x.n, buf.L)
+    @inbounds due = _fp_value(buf.slots[x.index..., slot], buf.scale)
+    @inbounds buf.slots[x.index..., slot] = zero(eltype(buf.slots))
     return due
 end
 
-# Fused per-neuron synaptic contribution, generated from the descriptor: read + clear the ring slot, then
-# apply the shared `_syn_kinetics` (deliver → membrane → decay), or the voltage-jump short-circuit for a
-# `:jump` synapse (delta). For CUBA `Δgtot` is a strong-zero `false` (gtot untouched); the dual
-# `g = a·(g_decay − g_rise)` is computed once in `_syn_membrane`; frozen injects `g·(Erev − v)` into itot only.
-@inline function _syn_one(s::SynState, i, n, v0, vj, gtot, itot)
-    due = _ring_take!(s.buf, i, n)
-    return _syn_apply(_syn_couple(typeof(s.model)), s, i, due, v0, vj, gtot, itot)
+@inline function _syn_one(s, x, vj, gtot, itot, due = _ring_take!(_transmission(s).buf, x))
+    syn = _transmission(s)
+    return _syn_apply(_syn_couple(typeof(syn.model)), syn, x, due, vj, gtot, itot)
 end
-@inline _syn_apply(::Val{:jump}, s, i, due, v0, vj, gtot, itot) = (vj + due, gtot, itot)
-@inline function _syn_apply(::Union{Val{:current}, Val{:conductance}}, s, i, due, v0, vj, gtot, itot)
-    Δg, Δi, newacc = _syn_kinetics(s.model, _read_acc(s.acc, i), due, _cellcoeffs(s.coeffs, i), v0)
-    _write_acc!(s.acc, i, newacc)
+@inline _syn_apply(::Val{:jump}, s, x, due, vj, gtot, itot) = (vj + due, gtot, itot)
+@inline function _syn_apply(::Union{Val{:current}, Val{:conductance}}, s, x, due, vj, gtot, itot)
+    index = CartesianIndex(x.index)
+    coeffs = _cellcoeffs(s.coeffs, x)
+    Δg, Δi, acc = _syn_kinetics(s.model, _read_acc(s.acc, index), due, coeffs, x.v)
+    _write_acc!(s.acc, index, acc)
     return (vj, gtot + Δg, itot + Δi)
 end
 
-# Resolve a coefficient to postsynaptic neuron `i`: a vector entry (a per-neuron τ) indexes, a scalar
-# passes through, so the `map` folds away when nothing is per-neuron. The neuron-axis counterpart of
-# `_resolve_coeffs` (Batch.jl), which resolves the ensemble axis; the two compose.
-@inline _cellcoeff(x::AbstractVector, i) = @inbounds x[i]
-@inline _cellcoeff(x, i) = x
-@inline _cellcoeffs(c::NamedTuple, i) = map(x -> _cellcoeff(x, i), c)
+# A coefficient can be shared, per neuron, or per member (ColCoeffs in Batch.jl).
+@inline _cellcoeff(c::AbstractVector, i) = @inbounds c[i]
+@inline _cellcoeff(c, i) = c
+@inline function _cellcoeffs(c::NamedTuple, x)
+    i = x.i
+    return map(a -> _cellcoeff(a, i), c)
+end
 
-# The per-neuron fused step body for neuron `i`: deliver + stimuli + accumulate + membrane + decay +
-# threshold + reset + count. Written once as a plain `@inline` function so it drives both the GPU
-# megakernel (`_fused_kernel!` below, one thread per neuron) and the CPU tight loop (`_tight_step!`,
-# a plain Julia `for`/`@threads` loop). Each neuron writes only its own state, so the loop is
-# embarrassingly parallel → bit-identical regardless of thread count or driver. Every external input is
-# a stimulus in the `stimuli` tuple, applied at its compile-time point via the ctx unrolls (Stimuli.jl):
-# `:current`/`:conductance` → itot/gtot, `:kick` → v after the synaptic fold, `:noise` → v at the membrane
-# step; an absent kind folds to a strong-zero `false`, leaving its accumulator untouched.
-# The fused step keeps `itot`/`gtot` in registers, so the array stores exist only so `Trace(:itot)` /
-# `Trace(:gtot)` (or a `Probe`, whose `f` is opaque) can read them back. `_accum_sinks` passes `nothing`
-# when nothing records them, folding both stores away: two N-length global stores per step, ~24% of a
-# 10^6-neuron GPU step. Serial and Turbo genuinely read the arrays (`_accum_all!` / `_accum_base!`),
-# so they are unaffected.
-@inline _store_accum!(::Nothing, i, v) = nothing
-@inline _store_accum!(a, i, v) = (@inbounds a[i] = v; nothing)
-@inline _store_accum!(::Nothing, i, b, v) = nothing
-@inline _store_accum!(a, i, b, v) = (@inbounds a[i, b] = v; nothing)
-@inline _accum_sinks(integ) = _accum_sinks(Val(_any_reads_accum(typeof(integ.monitors))), integ)
-@inline _accum_sinks(::Val{true}, integ) = (integ.itot, integ.gtot)
-@inline _accum_sinks(::Val{false}, integ) = (nothing, nothing)
+# Keep both totals in registers unless a monitor needs them. A Probe can read either.
+@inline function _accum_sinks(integ)
+    reads = _any_reads_accum(typeof(integ.monitors))::Bool    # every monitor answers with a Bool, even when any infers Missing
+    return reads ? (integ.itot, integ.gtot) : (nothing, nothing)
+end
 
-# Inline exp in the CPU LIF loop to avoid spilling the synapse state across a call per neuron.
-@inline _inline_exp(x) = @inline exp(x)
-@inline _fused_advance(V, m, v, w, gtot, itot, dt) = _advance_unit(m, v, w, gtot, itot, dt)
-@inline _fused_advance(::Vector, m::LIF{T}, v, ::Nothing, gtot, itot, dt) where {T <: Union{Float32, Float64}} =
-    (_coba_step(v, m.EL, m.R, m.τ, gtot, itot, dt, _inline_exp), nothing)
+# A spike rule says how a cell reaches the threshold (`_step_V`) and what happens there (`_reset`, with the tick of the
+# refractory timer). The rules of training are in Differentiable.jl.
+struct ThresholdSpikes end
 
-@inline function _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
+@inline function _hard_reset(m, v, w, r, dt, test_v, tref)
+    r = _refrac_tick(r, dt)
+    free = r ≤ zero(r)
+    fired = free & threshold(m, test_v)
+    v = ifelse(fired, reset_value(m), v)
+    w = _spike_aux(m, w, fired)
+    r = fired ? _refrac_arm(tref, dt) : r     # only spiking neurons need the division
+    return v, w, r, fired, free
+end
+@inline function _reset(::ThresholdSpikes, m, v, w, r, dt)
+    v, w, r, fired, _ = _hard_reset(m, v, w, r, dt, v, refractory(m))
+    return v, w, r, fired
+end
+
+@inline _stream(::Nothing, b) = 0
+@inline _stream(streams, b) = @inbounds streams[b]
+
+# The step of one cell, for every way to run a network but `Serial` and `Turbo`. `index` is `(i,)`, or `(i, b)` in a batch.
+@inline function _step_cell!(rule, model, state, inputs, clock, index)
     @inbounds begin
-        v0 = V[i]
-        r = refrac[i]
-        z = zero(r)
-        gtot = zero(eltype(V))
-        # the per-neuron model: `_resolve(m, i) = m` for a scalar model (bit-identical), the i-th override values
-        # for a Heterogeneous one.
-        m_i = _resolve(m, i)
-        x0 = stim_ctx(m_i, v0, i, 1, n, t, dt, 0)                    # :current/:kick/:conductance ctx (b=1, stream=0)
-        itot = oftype(gtot, _stim_itot(stimuli, gtot, x0))           # itot base: first :current assigns
-        # synaptic deliver + accumulate + decay, all against the frozen `v0`; jumps land below
-        vj, gtot, itot = _syn_contribute(syns, x0, false, gtot, itot)
-        # prescribed :conductance g(t), folded after synapse accumulation (a strong-zero identity when absent)
-        Δg, Δi = _stim_gtot(stimuli, x0)
+        m = _resolve(model, index...)
+        b = get(index, 2, 1)
+        dt = clock.dt
+        x = stim_ctx(m, state.V[index...], index, b, clock.n, clock.t, dt, _stream(inputs.streams, b))
+        stimuli = inputs.stimuli
+        # currents and conductances, at the voltage of the start of the step
+        gtot = zero(eltype(state.V))
+        itot = oftype(gtot, _stim_itot(stimuli, gtot, x))
+        jump, gtot, itot = _syn_contribute(inputs.syns, x, false, gtot, itot)
+        Δg, Δi = _stim_gtot(stimuli, x)
         gtot = _addcond(gtot, Δg)
         itot = _addcond(itot, Δi)
-        # materialise the membrane accumulators so `Trace(:itot)`/`Trace(:gtot)` record real values under
-        # the fused/GPU path too (bit-identical to what the Serial `_accum_all!` writes); one store each,
-        # negligible against the membrane `exp`.
-        _store_accum!(itotarr, i, itot)
-        _store_accum!(gtotarr, i, gtot)
-        v = (v0 + vj) + _stim_kick(stimuli, x0)                       # :jump synapses, then :kick stimuli → v
-        # subthreshold (V, aux) advance + SDE noise (refractory clamps V to reset, no noise). For a
-        # V-only model `aux` is `nothing`, which reduces to a plain `membrane_step`.
-        w0 = _aux_read(aux, i)
-        v_adv, w_adv = _fused_advance(V, m_i, v, w0, gtot, itot, dt)
-        # :noise under the refractory gate; ctx carries the advanced v
-        v = ifelse(r > z, reset_value(m_i), v_adv + _stim_noise(stimuli, stim_ctx(m_i, v_adv, i, 1, n, t, dt, 0)))
-        r = _refrac_tick(r, dt)
-        # threshold (respecting refractory), then reset + arm refractory + spike-triggered adaptation
-        s = (r ≤ z) & threshold(m_i, v)
-        v = ifelse(s, reset_value(m_i), v)
-        w_new = _spike_aux(m_i, w_adv, s)
-        r = s ? _refrac_arm(refractory(m_i), dt) : r         # a branch: the division runs for spiking neurons alone
-        V[i] = v
-        refrac[i] = r
-        _aux_write!(aux, w_new, i)
-        spiked[i] = s
-        spike_count[i] += s                                          # always-on count (firing_rate)
+        _write_cell!(state.itot, itot, x)
+        _write_cell!(state.gtot, gtot, x)
+
+        # voltage jumps, then the membrane
+        v = (x.v + jump) + _stim_kick(stimuli, x)
+        v, w = _advance_unit(rule, m, v, _read_cell(state.aux, x), gtot, itot, dt)
+        noise = _stim_noise(stimuli, merge(x, (; v)))          # drawn by refractory neurons too
+        r = _read_cell(state.refrac, x)
+        v = ifelse(r > zero(r), reset_value(m), v + noise)
+        v, w, r, s = _reset(rule, m, v, w, r, dt)
+        _write_cell!(state.V, v, x)
+        _write_cell!(state.refrac, r, x)
+        _write_cell!(state.aux, w, x)
+        _write_cell!(state.spiked, s, x)
+        state.spike_count[x.index...] += s
     end
     return nothing
 end
 
-# The GPU megakernel: one thread per neuron, `offset` shifts a group's launch into its flat range.
-# (`@index(Global)` on its own line: inlining the `+ offset` breaks KA's cartesian-context macro.)
-@kernel function _fused_kernel!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, offset)
-    g = @index(Global)
-    i = g + offset
-    _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
-end
+# One concrete model and one set of state columns per group. Keep the integrator
+# and its host data out of the kernel.
+@inline _streams(::DewdropIntegrator) = nothing
+@inline _threaded(integ::DewdropIntegrator, ::ThresholdSpikes) = integ.threaded
+@inline _cell_groups(m, rows) = ((m, rows),)
+@inline _cell_groups(mm::MultiModel, rows) = map(tuple, mm.models, mm.ranges)
 
-# Launch the fused kernel (no synchronisation: it pipelines with the scatter and monitors on
-# the device stream; host syncs happen at the windowed flush and at host reads). A single (scalar)
-# model is one launch over `1:N` (offset 0); a `MultiModel` launches the same kernel once per group
-# over the group's range with the group's concrete model (so each launch is monomorphic). The aux
-# column is selected per group; `nothing` for a V-only group keeps its byte-identical fast path.
-function _launch_fused!(integ::DewdropIntegrator)
+@inline function _launch_groups!(integ, rule)
+    groups = _cell_groups(integ.model, axes(integ.spiked, 1))
+    # Pass both destinations together so even a long tuple of monitors leaves the state type concrete.
+    return _foreach_tuple!(_launch_group!, groups, integ, rule, _accum_sinks(integ))
+end
+@inline function _launch_group!((m, rows), integ, rule, (itot, gtot))
     st = integ.state.state
-    backend = get_backend(st.V)
-    _launch_groups!(backend, integ.model, integ, st)
+    state = (; st.V, st.refrac, aux = _aux_col(st, m), integ.spiked, integ.spike_count, itot, gtot)
+    inputs = (; integ.syns, integ.stimuli, streams = _streams(integ))
+    clock = (; integ.n, integ.dt, t = _step_time(integ))
+    return _step_group!(get_backend(st.V), rule, m, state, inputs, clock, rows, _threaded(integ, rule))
+end
+
+@kernel function _fused_kernel!(rule, m, state, inputs, clock, offset)
+    I = @index(Global, Cartesian)
+    index = (I[1] + offset, Base.tail(Tuple(I))...)
+    _step_cell!(rule, m, state, inputs, clock, index)
+end
+function _step_group!(backend, rule, m, state, inputs, clock, rows, threaded)
+    ndrange = (length(rows), Base.tail(size(state.V))...)
+    any(iszero, ndrange) && return nothing        # CUDA cannot launch zero threads
+    _fused_kernel!(backend)(rule, m, state, inputs, clock, first(rows) - 1; ndrange)
     return nothing
 end
 
-@inline _launch_groups!(backend, m::AbstractNeuronModel, integ, st) =
-    _launch_group!(backend, m, integ, st, 0, size(st.V, 1))
-@inline _launch_groups!(backend, mm::MultiModel, integ, st) =
-    _launch_grouped!(backend, mm.models, mm.ranges, integ, st)
-@inline _launch_grouped!(backend, ::Tuple{}, ::Tuple{}, integ, st) = nothing
-@inline function _launch_grouped!(backend, models::Tuple, ranges::Tuple, integ, st)
-    r = first(ranges)
-    isempty(r) || _launch_group!(backend, first(models), integ, st, first(r) - 1, length(r))    # CUDA cannot launch 0 threads
-    return _launch_grouped!(backend, Base.tail(models), Base.tail(ranges), integ, st)
+# A single run has no trailing axes, so CartesianIndices visits one empty tuple.
+@inline function _step_rows!(rule, m, state, inputs, clock, rows, member)
+    @inbounds for i in rows
+        _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+    end
+    return nothing
 end
-@inline function _launch_group!(backend, m, integ, st, offset::Int, len::Int)
-    ia, ga = _accum_sinks(integ)
-    _fused_kernel!(backend)(
-        st.V, st.refrac, integ.spiked, integ.spike_count, integ.stimuli, ia, ga,
-        integ.syns, m, integ.dt, integ.n, _step_time(integ), _aux_col(st, m), offset;
-        ndrange = len,
-    )
+function _step_group!(::_KA.CPU, rule, m, state, inputs, clock, rows, threaded)
+    members = CartesianIndices(Base.tail(axes(state.V)))
+    cells = length(rows) * length(members)
+    nt = Threads.nthreads()
+    if threaded && nt > 1 && _threads_pay(m, inputs.syns, inputs.stimuli, cells, nt)
+        # Split consecutive cells evenly, including when there are fewer columns than threads.
+        Threads.@threads for worker in 1:nt
+            start = (worker - 1) * cells ÷ nt
+            stop = worker * cells ÷ nt
+            while start < stop
+                column, row = divrem(start, length(rows))
+                len = min(stop - start, length(rows) - row)
+                lo = first(rows) + row
+                _step_rows!(rule, m, state, inputs, clock, lo:(lo + len - 1), members[column + 1])
+                start += len
+            end
+        end
+    else
+        for member in members
+            _step_rows!(rule, m, state, inputs, clock, rows, member)
+        end
+    end
     return nothing
 end
 
-# Scatter without the per-step host synchronisation (the launch-bound round-trip). Stream
-# ordering keeps the next step's deliver correct; the host only reads at flush / solve-end.
-@inline _propagate_nosync!(syn::AbstractSynapseState, integ) =
-    _scatter_nosync!(syn.buf, syn.conn, integ.spiked, integ)
-@inline _propagate_all_nosync!(s::Tuple, integ) = _foreach_tuple!(_propagate_nosync!, s, integ)
-
-# One fused device step: dense megakernel → sparse scatter → monitors (the count is already in
-# the megakernel, so `:record` here is just the monitors).
-function _fused_step!(integ::DewdropIntegrator)
-    _synprestep_all!(integ.syns, integ)         # streaming drives (host-side; the fused path has no global :deliver)
-    _launch_fused!(integ)
-    _propagate_step!(integ.compaction, integ)   # edge-parallel, or compacted if scatter = :compacted
-    _record_all!(integ.monitors, integ)
-    return nothing
-end
-
-# CPU tight step (backend = Fused): the same `_fused_unit!` body as the megakernel, driven by a
-# plain Julia loop instead of KA; it drops the per-workitem KA machinery (measured ~2× over the
-# KA.CPU megakernel and the multi-pass broadcast). Threaded when >1 thread; each neuron writes only
-# its own state, so the dense loop is bit-identical regardless of thread count (only the existing
-# threaded atomic scatter remains order-dependent). One range per group (MultiModel).
-function _tight_step!(integ::DewdropIntegrator)
-    st = integ.state.state
-    _synprestep_all!(integ.syns, integ)         # streaming drives (the fused tight loop has no global :deliver)
-    _tight_groups!(integ.model, integ, st)
-    _propagate_step!(integ.compaction, integ)
-    _record_all!(integ.monitors, integ)
-    return nothing
-end
-@inline _tight_groups!(m::AbstractNeuronModel, integ, st) = _tight_range!(m, integ, st, 1, length(st.V))
-@inline _tight_groups!(mm::MultiModel, integ, st) = _tight_grouped!(mm.models, mm.ranges, integ, st)
-@inline _tight_grouped!(::Tuple{}, ::Tuple{}, integ, st) = nothing
-@inline function _tight_grouped!(models::Tuple, ranges::Tuple, integ, st)
-    r = first(ranges)
-    _tight_range!(first(models), integ, st, first(r), last(r))
-    return _tight_grouped!(Base.tail(models), Base.tail(ranges), integ, st)
-end
 # Thread the dense loop only if the work pays for the `@threads` dispatch of every step (5 µs on 2 threads, 25 µs on
 # 16). Most neurons take 7 to 40 ns each, so `_TIGHT_MIN_PER_THREAD` of them per thread are enough. The loop of a `LIF`
 # without random draws is vectorized and takes 0.5 ns, and more for each synapse and for coefficients that every neuron
@@ -230,9 +176,10 @@ end
 const _TIGHT_MIN_PER_THREAD = 256
 _threads_pay(m, syns, stimuli, N, nt) = N ≥ _TIGHT_MIN_PER_THREAD * nt
 function _threads_pay(
-        m::Union{LIF{T}, Heterogeneous{LIF{T}}}, syns::Tuple{Vararg{SynState}}, stimuli::Tuple{ConstantCurrent}, N, nt
+        m::Union{LIF{T}, Heterogeneous{LIF{T}}}, syns::Tuple, stimuli::Tuple{ConstantCurrent}, N, nt
     ) where {T <: Union{Float32, Float64}}
     N ≥ _TIGHT_MIN_PER_THREAD * nt || return false
+    syns isa Tuple{Vararg{Union{SynState, BatchedSyn}}} || return true
     pays(ns) = N * ns ≥ 1000 * (10 + nt)
     ns = 0.5 + 0.85 * length(syns)
     (pays(ns) || !(_plain(m) && _plain(only(stimuli).input))) && return true
@@ -243,22 +190,19 @@ _plain(a::AbstractArray) = a isa Union{StridedArray, AbstractRange} && isbitstyp
 _plain(h::Heterogeneous) = all(_plain, values(h.params))
 _varies(::LIF) = false
 _varies(h::Heterogeneous) = any(k -> k in (:τ, :R, :tref), keys(h.params))
-_shunts(s::SynState) = _syn_couple(typeof(s.model)) === Val(:conductance)
+_shunts(s) = _syn_couple(typeof(s.model)) === Val(:conductance)
 
-function _tight_range!(m, integ::DewdropIntegrator, st, lo::Int, hi::Int)
-    V, refrac, spiked, spike_count = st.V, st.refrac, integ.spiked, integ.spike_count
-    stimuli, syns, dt, n = integ.stimuli, integ.syns, integ.dt, integ.n
-    itotarr, gtotarr = _accum_sinks(integ)
-    t, aux = _step_time(integ), _aux_col(st, m)
-    if integ.threaded && Threads.nthreads() > 1 && _threads_pay(m, syns, stimuli, hi - lo + 1, Threads.nthreads())
-        Threads.@threads for i in lo:hi
-            _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
-        end
-    else
-        @inbounds for i in lo:hi
-            _fused_unit!(V, refrac, spiked, spike_count, stimuli, itotarr, gtotarr, syns, m, dt, n, t, aux, i)
-        end
-    end
+# Device stream ordering keeps the scatter visible to the next step without a host sync.
+@inline _propagate_nosync!(syn::AbstractSynapseState, integ) =
+    _scatter_nosync!(syn.buf, syn.conn, integ.spiked, integ)
+@inline _propagate_all_nosync!(s::Tuple, integ) = _foreach_tuple!(_propagate_nosync!, s, integ)
+@inline _propagate_step!(::ThresholdSpikes, integ) = _propagate_step!(integ.compaction, integ)
+
+function _fused_step!(integ, rule = ThresholdSpikes())
+    _synprestep_all!(integ.syns, integ)
+    _launch_groups!(integ, rule)
+    _propagate_step!(rule, integ)
+    _record_all!(integ.monitors, integ)
     return nothing
 end
 
@@ -270,10 +214,7 @@ end
 # model + a loaded extension, so `turbo_kernel(...)` is non-`nothing` here.
 function _turbo_step!(integ::DewdropIntegrator)
     run_phase!(Val(:deliver), integ)                       # ring → synaptic accumulators
-    st = integ.state.state
-    _accum_base!(integ, st.V)                              # itot ← input, gtot ← 0, + per-projection accumulate
-    _deliver_jump_all!(integ.syns, integ)                  # :jump synapses → V, after the accumulate
-    _apply_kicks!(integ.stimuli, st.V, integ.model, integ.n, _step_time(integ), integ.dt)
+    _accum_base!(integ, integ.state.state.V, _StimStep(integ))
     turbo_kernel(typeof(integ.model))(integ)               # the SIMD dense membrane/threshold/reset/count kernel
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     _propagate_step!(integ.compaction, integ)              # sparse scatter (scalar / threaded as usual)
@@ -287,16 +228,16 @@ _run_step!(::Schedule{DEFAULT_PHASES}, integ::DewdropIntegrator) =
     _step_backend!(integ.backend, get_backend(integ.state.state.V), integ)
 @inline _step_backend!(::SimBackend, ::_KA.GPU, integ::DewdropIntegrator) = _fused_step!(integ)  # GPU = megakernel
 @inline _step_backend!(::Serial, ::_KA.CPU, integ::DewdropIntegrator) = run_phases!(integ.schedule, integ)
-@inline _step_backend!(::Fused, ::_KA.CPU, integ::DewdropIntegrator) = _tight_step!(integ)
+@inline _step_backend!(::Fused, ::_KA.CPU, integ::DewdropIntegrator) = _fused_step!(integ)
 @inline _step_backend!(::Turbo, ::_KA.CPU, integ::DewdropIntegrator) =
-    integ.dt isa Float16 ? _tight_step!(integ) : _turbo_step!(integ)                 # no SIMD in `Float16`
+    integ.dt isa Float16 ? _fused_step!(integ) : _turbo_step!(integ)                 # no SIMD in `Float16`
 
 # Periodic device synchronisation (safety valve for long runs)
 # The fused/batched device steps pipeline on one stream with no per-step host sync, so a long
 # run with no monitor flush (which would otherwise drain the stream every window) can deep-queue
 # kernels and pressure the driver's command buffer. Draining every `sync_every` steps bounds the
 # queue at negligible cost (one round-trip per ~1000 steps). `sync_every = 0` disables it; on the
-# CPU backend the broadcast step is synchronous, so there is nothing to drain (true no-op).
+# CPU the loop is synchronous, so there is nothing to drain.
 @inline _device_sync!(::_KA.CPU) = nothing
 @inline _device_sync!(backend) = (applicable(synchronize, backend) && synchronize(backend); nothing)
 @inline function _maybe_sync!(integ)

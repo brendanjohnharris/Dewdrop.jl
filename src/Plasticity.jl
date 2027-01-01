@@ -127,23 +127,18 @@ function _make_synstate(arch, syn, conn, rule::AbstractPlasticityRule, ::Type{T}
     return PlasticState(base, w, xpre, xpost, rule, T(trace_decay_pre(rule, dt)), T(trace_decay_post(rule, dt)))
 end
 
-# phase dispatch: transmission delegates to the base; learning is layered on
-@inline _deliver!(syn::PlasticState, integ) = _deliver!(syn.base, integ)
-@inline _deliver_jump!(syn::PlasticState, integ) = _deliver_jump!(syn.base, integ)
-@inline _accumulate!(syn::PlasticState, gtot, itot, V) = _accumulate!(syn.base, gtot, itot, V)
-# broadcast-path decay (:integrate): decay the base synaptic state and the eligibility traces
+# The traces decay with the synapse: for all neurons in a phase, or for one cell in the shared step.
 @inline function _decay!(syn::PlasticState)
     _decay!(syn.base)
     @. syn.x_pre *= syn.dpre
     @. syn.x_post *= syn.dpost
     return nothing
 end
-# fused-path per-neuron contribution: decay this neuron's traces in-kernel, then the base's
-# deliver+accumulate+decay (so the trace decay matches the broadcast path; once per neuron per step)
-@inline function _syn_one(s::PlasticState, i, n, v0, vj, gtot, itot)
-    @inbounds s.x_pre[i] *= s.dpre
-    @inbounds s.x_post[i] *= s.dpost
-    return _syn_one(s.base, i, n, v0, vj, gtot, itot)
+
+@inline function _decay_cell!(::AbstractPlasticityRule, s, x)
+    @inbounds s.x_pre[x.index...] *= s.dpre
+    @inbounds s.x_post[x.index...] *= s.dpost
+    return nothing
 end
 
 # the plastic scatter: deposit (current weight) + STDP weight update, one thread per edge
@@ -277,14 +272,11 @@ function _make_synstate(arch, syn, conn, rule::STD, ::Type{T}, N, dt) where {T}
 end
 
 # Recovery 1 − (1−x)·e^(−dt/τD) replaces the trace decay, on both engine paths.
+@inline _recover(x, decay) = 1 - (1 - x) * decay
 @inline function _decay!(s::STDState)
     _decay!(s.base)
-    @. s.x_pre = 1 - (1 - s.x_pre) * s.dpre
+    @. s.x_pre = _recover(s.x_pre, s.dpre)
     return nothing
-end
-@inline function _syn_one(s::STDState, i, n, v0, vj, gtot, itot)
-    @inbounds s.x_pre[i] = 1 - (1 - s.x_pre[i]) * s.dpre
-    return _syn_one(s.base, i, n, v0, vj, gtot, itot)
 end
 
 # Deposit w·x, with x read before this step's depletion: the scatter runs before the bump.
@@ -339,10 +331,6 @@ end
 end
 
 # * Batched STD: the shared-CSR ensemble batch (src/Batch.jl) plus a per-member (N,B) resource.
-# Wraps the generic `BatchedSyn` (transmission untouched); recovery folds into `_bsyn_one` (called
-# exactly once per (i,b) per step by the megakernel, matching the scalar integrate-before-propagate
-# order), the deposit is an STD variant of the edge scatter reading pre-depletion x, and depletion
-# is a GPU-safe (N,B) broadcast after the scatter.
 struct BatchedSTDState{BS <: AbstractSynapseState, X, R, T} <: AbstractSynapseState
     base::BS     # BatchedSyn: (N,B) accumulators + (N,B,L) ring + shared CSR
     x::X         # (N,B) presynaptic resource, initialised to one
@@ -359,11 +347,19 @@ function _make_batched_synstate(arch, m, conn, rule::STD, ::Type{T}, N, B, dt, o
     return BatchedSTDState(base, x, rule, T(exp(-dt / rule.τD)))
 end
 
-# in-kernel recovery, then delegate transmission to the base
-@inline function _bsyn_one(s::BatchedSTDState, i, b, n, v0, vj, gtot, itot)
-    x = getfield(s, :x)
-    @inbounds x[i, b] = 1 - (1 - x[i, b]) * getfield(s, :dpre)
-    return _bsyn_one(getfield(s, :base), i, b, n, v0, vj, gtot, itot)
+@inline _resource(s::STDState) = s.x_pre
+@inline _resource(s::BatchedSTDState) = s.x
+@inline function _decay_cell!(::STD, s, x)
+    resource = _resource(s)
+    @inbounds resource[x.index...] = _recover(resource[x.index...], s.dpre)
+    return nothing
+end
+
+@inline _transmission(s::Union{PlasticState, BatchedSTDState}) = s.base
+# Decay the traces or recover the resource before the scatter uses it.
+@inline function _syn_one(s::Union{PlasticState, BatchedSTDState}, x, vj, gtot, itot)
+    _decay_cell!(s.rule, s, x)
+    return _syn_one(s.base, x, vj, gtot, itot)
 end
 
 # STD edge scatter: `_batched_scatter_edge_kernel!` depositing weight[e]·x[pre,b]
@@ -385,7 +381,7 @@ end
 function _batched_std_scatter!(buf::BatchedRing, conn::SparseCSR, x, spiked, now::Integer)
     backend = get_backend(buf.slots)
     ne = nedges(conn)
-    if ne > 0
+    if ne > 0 && !isempty(spiked)
         _batched_std_scatter_kernel!(backend)(
             buf.slots, spiked, conn.src, conn.post, conn.weight, conn.delay, x,
             Int(now), buf.L, buf.scale; ndrange = (ne, size(spiked, 2)),
@@ -426,20 +422,15 @@ function _batched_std_scatter!(
     return nothing
 end
 
-# :propagate seam: scatter (reads pre-depletion x), then deplete once per spiking (neuron, member).
-function _bpropagate!(syn::BatchedSTDState, integ)
-    base = getfield(syn, :base)
-    x = getfield(syn, :x)
+# Scatter before depleting the resource of each firing cell.
+function _propagate_nosync!(syn::BatchedSTDState, integ)
+    base = syn.base
+    x = _resource(syn)
     _batched_std_scatter!(base.buf, base.conn, x, integ.spiked, integ.n)
-    U = getfield(syn, :rule).U
+    U = syn.rule.U
     @. x *= 1 - U * integ.spiked
     return nothing
 end
 
 _bcompacted_propagate!(syn::BatchedSTDState, active, na, max_na, integ) =
     throw(ArgumentError("STD does not support scatter = :compacted; use scatter = :edge (the default)"))
-
-# monitors: `Trace(:Isyn; projection = j)` reads the projection's `.acc`; the plastic wrappers
-# (scalar and batched) keep transmission one level down, so unwrap for the monitor seam.
-@inline _syn_acc(s::PlasticState) = _syn_acc(s.base)
-@inline _syn_acc(s::BatchedSTDState) = _syn_acc(getfield(s, :base))

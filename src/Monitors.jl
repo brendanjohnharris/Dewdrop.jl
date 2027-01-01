@@ -16,7 +16,7 @@ struct ProbeSrc{F}                          # f(integ) → a vector
     f::F
 end
 @inline _read(::StateSrc{V}, integ) where {V} = getproperty(integ.state.state, V)   # StructArray column
-@inline _syn_acc(s) = s.acc                # plastic wrappers (PlasticState/BatchedSTDState) unwrap to their transmission state
+@inline _syn_acc(s) = _transmission(s).acc
 @inline _read(::SynSrc{P, V}, integ) where {P, V} = getproperty(_syn_acc(getfield(integ.syns, P)), V)   # accumulator array under `.acc`
 @inline _read(::AccumSrc{:gtot}, integ) = integ.gtot
 @inline _read(::AccumSrc{:itot}, integ) = integ.itot

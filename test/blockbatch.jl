@@ -365,7 +365,7 @@ end
     end
 
     @testset "a wrapped (Heterogeneous) model routes away from :fused" begin
-        # `:fused` diffs `fieldnames(typeof(model))`, but `_resolve_member` matches those keys against the
+        # `:fused` diffs `fieldnames(typeof(model))`, but `_resolve` matches those keys against the
         # LEAF model's fields: for a wrapper they match nothing, so every member would silently run
         # member 1's parameters. Such a sweep must route to :multirun and stay correct there.
         h(vθ) = Heterogeneous(_lif(); Vθ = fill(vθ, 6))
@@ -549,7 +549,6 @@ end
         end
 
         @testset "several jumps on one neuron add up in the same order" begin
-            # with one projection, the backends agree to the last bit; with two, only the same backend does
             two = DewdropNetwork(
                 _lif(), N; input = 0.19, tspan = (0.0, 100.0), drive = PoissonDrive(; rate = 0.5, weight = 0.7, seed = 3), projections = map(
                     (0.37, -0.23, 0.11), UInt64.((11, 12, 13))
@@ -559,7 +558,8 @@ end
             )
             volts(x; kw...) = solve(x, alg; record = (s = Trace(:V),), progress = false, kw...)
             ref = volts(two; batch = B).record.s.data
-            @test ref[:, 1, :] == volts(two).record.s.data
+            @test isequal(ref[:, 1, :], volts(two; backend = Serial()).record.s.data)
+            @test isequal(ref[:, 1, :], volts(two; backend = Fused()).record.s.data)
             for mode in _MODES, threads in (false, true)
                 bs = volts(batch(fill(two, B)); mode, threads)
                 @test all(b -> _member(bs, b) == ref[:, b, :], 1:B)
