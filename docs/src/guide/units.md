@@ -140,6 +140,8 @@ mua(sol; bin = 5u"ms")                   # `bin` takes units with or without `wi
 Variables that get a unit are copied. The record of a [`Probe`](@ref) and the additional states of your own models keep plain
 numbers, since Dewdrop does not know their units; so do positions.
 
+The [balanced random network](../examples/brunel.md) is a complete example with units, including its results and figures.
+
 ## Switching precision with `convertfloat`
 
 Models are usually written in `Float64` literals for convenience, but the state, connectome, and

@@ -66,6 +66,13 @@ pages = [
         "Analysis & observables" => "guide/analysis.md",
         "Plotting" => "guide/plotting.md",
     ],
+    "Worked examples" => [
+        "Overview" => "examples/overview.md",
+        "Rate against current" => "examples/fi-curve.md",
+        "Synaptic responses" => "examples/synapses.md",
+        "A neuron driven by noise" => "examples/noisy-neuron.md",
+        "A balanced random network + units" => "examples/brunel.md",
+    ],
     "Performance" => [
         "Choosing a backend" => "guide/backends.md",
         "Running on the GPU" => "guide/gpu.md",

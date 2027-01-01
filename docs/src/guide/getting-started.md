@@ -142,6 +142,8 @@ connectivity](connectivity.md) and the [network builder](networks.md).
 
 ## Where to go next
 
+- [Worked examples](../examples/overview.md): published simulations rebuilt step by step, from one neuron to a balanced
+  network.
 - [Building networks](networks.md): the [`network`](@ref) / [`population!`](@ref) /
   [`project!`](@ref) / [`build`](@ref) builder, named subpopulations, and spatial layouts.
 - [Inputs & stimuli](inputs.md): time-varying / functional currents, [`TimedArray`](@ref),
