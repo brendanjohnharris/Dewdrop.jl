@@ -125,12 +125,12 @@ The drive acts from the first step, whereas NEST delivers the external spikes af
 
 Use [`project!`](@ref) to connect each population to the whole network (`:all`). With `indegree`,
 every neuron gets the same number of inputs, drawn at random. As in NEST, a neuron can connect to
-itself (`allow_self`) and to the same target more than once (`allow_repeats`).
+itself (`allow_self`) and to the same target more than once (`replace`).
 A [`DeltaSynapse`](@ref) delivers the voltage jump after a delay of 1.5 ms
 (15 steps). [`build`](@ref) draws the connections using a separate seed for each projection.
 
 ```@example brunel
-equal(k) = (; indegree = k, allow_repeats = true)
+equal(k) = (; indegree = k, replace = true)
 
 function brunel(g, η; Vr, T, E = equal(CE), I = equal(CI))
     nb = populations(η, Vr, T)
@@ -197,7 +197,7 @@ order = 500
 m = LIF(; τ = 20.0u"ms", EL = 0.0u"mV", Vθ = 20.0u"mV", Vr = 0.0u"mV", R = 1.0u"GΩ", tref = 2.0u"ms")
 nb = network(m, 4 * order, order; tspan = (0.0u"s", 1.0u"s"))
 drive!(nb, PoissonDrive(; rate = 20.0u"kHz", weight = 0.1u"mV", seed = 4))
-links = (; delay = 1.5u"ms", allow_self = true, allow_repeats = true)
+links = (; delay = 1.5u"ms", allow_self = true, replace = true)
 project!(nb, :E, DeltaSynapse(); links..., indegree = 200, weight = 0.1u"mV", seed = 1)
 project!(nb, :I, DeltaSynapse(); links..., indegree = 50, weight = -0.5u"mV", seed = 2)
 s = with_units(solve(build(nb), FixedStep(0.1u"ms")))
