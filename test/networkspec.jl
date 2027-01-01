@@ -155,7 +155,7 @@ end
 
 # `adjust` works in place, so on a prebuilt connectome it used to rescale the caller's arrays at every build.
 @testitem "adjust leaves a prebuilt connectome alone" tags = [:fast] setup = [Networkspec] begin
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 3, 1.0, 1), (2, 4, 1.0, 1)]; npre = 4, npost = 4)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 3, 1.0, steps(1)), (2, 4, 1.0, steps(1))]; npre = 4, npost = 4)
     function wired(; kw...)
         nb = network(; tspan = (0.0, 50.0))
         population!(nb, :E, _lif(), 2; input = 0.3)
@@ -177,7 +177,7 @@ end
 @testitem "a frozen network keeps the arrays it was given" tags = [:fast] setup = [Networkspec] begin
     lif = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
     input, Vθ, drive = [25.0, 30.0], [-50.0, -52.0], [0.0, 5.0]
-    conn = SparseCSR(CPU(), [(1, 2, 1.0, 1)]; npre = 2, npost = 2)
+    conn = SparseCSR(CPU(), [(1, 2, 1.0, steps(1))]; npre = 2, npost = 2)
     nb = network(; tspan = (0.0, 100.0))
     population!(nb, :E, Heterogeneous(lif; Vθ), 2; input)
     project!(nb, :E => :E, CurrentSynapse(; τ = 5.0); connectivity = conn)

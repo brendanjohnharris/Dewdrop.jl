@@ -17,7 +17,7 @@ include("../comparison.jl")
 function build_prob(N::Int, arch, ::Type{T}, ::Type{IT}, tspan) where {T, IT}
     nn, sy = SPEC["neuron"], SPEC["synapse"]
     pre, post, weights = signed_edges(N, T)
-    delay = sy["delay_steps"]::Int
+    delay = steps(sy["delay_steps"]::Int)
     edges = [(pre[e] + 1, post[e] + 1, weights[e], delay) for e in eachindex(pre)]
     conn = SparseCSR(arch, edges; npre = N, npost = N, index_type = IT)
     m = AdEx(;

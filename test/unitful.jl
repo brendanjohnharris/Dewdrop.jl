@@ -58,6 +58,9 @@
             @test projected(; rule..., delay = pre -> pre * 100u"μs") ≈ projected(; rule..., delay = pre -> pre * 0.1)
         end
         @test driven(; delay = 1500u"μs") == driven(; delay = 1.5)
+        edge(delay) = SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, delay)]; npre = 2, npost = 2).delay
+        @test edge(1.5u"ms") == edge(1500u"μs") == edge(1.5) == [1.5] && edge(2u"ms") == edge(2) == [2.0]
+        @test_throws Unitful.DimensionError edge(1.5u"mV")
         @test_throws Unitful.DimensionError projected(; p = 0.5, delay = 1.5u"mV")
     end
 

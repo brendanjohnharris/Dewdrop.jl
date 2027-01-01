@@ -14,7 +14,7 @@ end
         # edges as (pre, post, weight, delay_steps); 3 -> nothing
         #   1 -> (2, 0.5, 1), (3, 0.25, 2)
         #   2 -> (3, 1.0, 1)
-        edges = [(1, 2, 0.5f0, 1), (1, 3, 0.25f0, 2), (2, 3, 1.0f0, 1)]
+        edges = [(1, 2, 0.5f0, steps(1)), (1, 3, 0.25f0, steps(2)), (2, 3, 1.0f0, steps(1))]
         conn = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3)
 
         @test conn isa Dewdrop.AbstractConnectivity
@@ -71,7 +71,7 @@ end
 
 @testitem "edge-source array + Int32 indices" tags = [:fast] setup = [Connectivity] begin
     arch = Dewdrop.CPU()
-    edges = [(1, 2, 0.5f0, 1), (1, 3, 0.25f0, 2), (2, 3, 1.0f0, 1)]
+    edges = [(1, 2, 0.5f0, steps(1)), (1, 3, 0.25f0, steps(2)), (2, 3, 1.0f0, steps(1))]
     conn = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3)
     # `src` is the inverse of rowptr: src[e] is the presynaptic neuron owning edge e (parallel to post)
     @test conn.src == [1, 1, 2]
@@ -115,8 +115,8 @@ end
     @test c.weight == c2.weight                          # reproducible from the seed
 
     # zero-in-degree convention. c3 has an isolated target (3); c2 is the same wiring with no empty target.
-    mkc3() = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, 1), (1, 2, 1.0, 1)]; npre = 1, npost = 3)  # target 3 unwired
-    mkc2() = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, 1), (1, 2, 1.0, 1)]; npre = 1, npost = 2)  # no empty target
+    mkc3() = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, steps(1)), (1, 2, 1.0, steps(1))]; npre = 1, npost = 3)  # target 3 unwired
+    mkc2() = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, steps(1)), (1, 2, 1.0, steps(1))]; npre = 1, npost = 2)  # no empty target
     # default count_empty=true (BrainPy √max(k,1)): the empty target adds √1=1 to the denominator, so
     # Σ√max(k,1) = √1+√1+√1 = 3 vs √1+√1 = 2 → J_rec (and every weight) scales by 2/3.
     c3b = mkc3(); correlate_weights!(c3b, 0.2; targets = 1:3, seed = UInt64(3))
@@ -152,20 +152,57 @@ end
 # into the delay ring, not an error; and a 0-step delay deposits into the slot the deliver phase has
 # just cleared, so it arrives a whole ring length later instead of next step.
 @testitem "SparseCSR validates its edge list" tags = [:fast] setup = [Connectivity] begin
-    ok = [(1, 2, 1.0, 1), (2, 3, 1.0, 2)]
+    ok = [(1, 2, 1.0, steps(1)), (2, 3, 1.0, steps(2))]
     @test Dewdrop.nedges(SparseCSR(Dewdrop.CPU(), ok; npre = 3, npost = 3)) == 2
-    @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(1, 9, 1.0, 1)]; npre = 3, npost = 3)   # target out of range
-    @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(9, 1, 1.0, 1)]; npre = 3, npost = 3)   # source out of range
-    @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 0)]; npre = 3, npost = 3)   # 0-step delay
-    @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, -1)]; npre = 3, npost = 3)
-    # a physical (millisecond) delay is resolved to ≥ 1 step at init, so 0.0 ms is fine
-    @test Dewdrop.nedges(SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 0.0)]; npre = 3, npost = 3)) == 1
+    @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(1, 9, 1.0, steps(1))]; npre = 3, npost = 3)   # target out of range
+    @test_throws ArgumentError SparseCSR(Dewdrop.CPU(), [(9, 1, 1.0, steps(1))]; npre = 3, npost = 3)   # source out of range
+    @test_throws "requires n ≥ 1" Dewdrop.Steps(0)                                                       # 0-step delay
     # the delays are stored in one unit, so 2 ms after a step count would be read as 2 steps
-    for (d1, d2) in ((steps(2), 2.0), (2.0, steps(2)), (2, 2.0), (2.0, 2))
+    for (d1, d2) in ((steps(2), 2.0), (2.0, steps(2)), (steps(2), 2), (2, steps(2)))
         @test_throws "delays mix milliseconds and `steps(n)`" SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, d1), (2, 3, 1.0, d2)]; npre = 3, npost = 3)
     end
-    @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, steps(2)), (2, 3, 1.0, 3)]; npre = 3, npost = 3).delay == [2, 3]
+    @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, steps(2)), (2, 3, 1.0, steps(3))]; npre = 3, npost = 3).delay == [2, 3]
     @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 2.0), (2, 3, 1.0, 0.5f0)]; npre = 3, npost = 3).delay == [2.0, 0.5]
+end
+
+# A bare number in a list of edges used to be a count of steps if it was whole, and ms otherwise.
+@testitem "a delay means the same in every function that connects neurons" tags = [:fast] setup = [Connectivity] begin
+    pos = line_positions(12)
+    common = (; weight = 1.0, seed = UInt64(1))
+    connect = (
+        delay -> SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, delay), (2, 3, 1.0, delay)]; npre = 12, npost = 12),
+        delay -> fixed_prob(Dewdrop.CPU(), 12, 12, 0.5; delay, common...),
+        delay -> distance_prob(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), delay, common...),
+        delay -> distance_fixed_count(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), count = 40, delay, common...),
+    )
+    for f in connect, dt in (0.1, 0.5)
+        taken(delay) = only(unique(Dewdrop._resolve_delays(f(delay), dt).delay))
+        @test taken(2) == taken(2.0) == taken(2 // 1) == taken(0x02) == taken(2.0f0) == round(Int, 2 / dt)
+        @test taken(steps(2)) == 2
+        @test taken(0) == taken(0.0) == 1                                     # the next step is the earliest
+        for bad in (-1, -0.5, NaN, Inf)
+            @test_throws "a delay must be a finite time" f(bad)
+        end
+    end
+    # a half step between two floats of one type is rounded in that type
+    @test Dewdrop._resolve_delays(SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0f0, 0.75f0)]; npre = 2, npost = 2), 0.1f0).delay == [8]
+    # whole and fractional times share a list
+    @test SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 1), (2, 3, 1.0, 1.5)]; npre = 3, npost = 3).delay == [1.0, 1.5]
+end
+
+# The rules call a function of the source in the order they always have: once for the types, then once per source, or per
+# edge for `distance_fixed_count`. A function that draws random numbers depends on it.
+@testitem "the connection rules call weight and delay as before" tags = [:fast] setup = [Connectivity] begin
+    pos, near = line_positions(8), box_kernel(1.5)
+    calls(connect; kw...) = (n = Ref(0); next = _ -> (n[] += 1); (connect(next; kw...).weight, n[]))
+    @test calls(w -> fixed_prob(Dewdrop.CPU(), 3, 3, 1.0; weight = w, delay = 1.0, seed = 1)) == (repeat(2:4; inner = 3), 4)
+    @test calls(w -> fixed_prob(Dewdrop.CPU(), 3, 3, 0.0; weight = w, delay = 1.0, seed = 1)) == ([], 1)
+    @test calls(w -> distance_prob(Dewdrop.CPU(), pos[1:2]; kernel = near, weight = w, delay = 1.0, seed = 1)) == ([2, 3], 3)
+    count3(w; kw...) = distance_fixed_count(Dewdrop.CPU(), pos[1:3]; kernel = d -> 1.0, sources = [1], targets = [2, 3], count = 2, weight = w, delay = 1.0, seed = 1)
+    @test sort(first(calls(count3))) == [2, 3]
+    # sources that cannot be indexed still do for the older rules
+    any_sources = (i for i in 1:2)
+    @test distance_fixed_count(Dewdrop.CPU(), pos; kernel = near, sources = any_sources, targets = 3:3, count = 1, weight = 1.0, delay = 1.0, seed = 1).src == [2]
 end
 
 @testitem "correlate_weights! rejects edges outside `targets`" tags = [:fast] setup = [Connectivity] begin

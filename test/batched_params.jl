@@ -162,7 +162,7 @@ end
         end
         for synapse in (τ -> CurrentSynapse(; τ), τ -> ConductanceSynapse(; τ, Erev = 0)), T in (Float16, Float32, Float64)
             lif = LIF(; map(T, (; τ = 20, EL = 0, Vθ = 20, Vr = 0, R = 1, tref = 2))...)      # the decay of `g` or `Isyn` alone
-            net(τ) = DewdropNetwork(lif, 1; input = T(0), tspan = (0, 8), projection = Projection(synapse(τ), SparseCSR(Dewdrop.CPU(), [(1, 1, 1.0, 1)]; npre = 1, npost = 1)))
+            net(τ) = DewdropNetwork(lif, 1; input = T(0), tspan = (0, 8), projection = Projection(synapse(τ), SparseCSR(Dewdrop.CPU(), [(1, 1, 1.0, steps(1))]; npre = 1, npost = 1)))
             function decay(τ; kw...)
                 integ = init(net(τ), FixedStep(T(1)); kw...)
                 acc = only(integ.syns[1].acc)

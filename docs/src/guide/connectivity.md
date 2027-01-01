@@ -23,7 +23,7 @@ target, the weight, and the delay. You rarely build it by hand; the rules below 
 | field | meaning |
 |---|---|
 | weight | per-synapse weight (its sign sets excitatory/inhibitory; for a conductance synapse, `Erev` does) |
-| delay | per-synapse conduction delay; ms (Float) or integer steps (Int) until resolved |
+| delay | per-synapse conduction delay; ms (`Float64`), or a number of steps (integer) if it was given with [`steps`](@ref) |
 
 (The other fields are bookkeeping for the CSR layout: `rowptr`, `post`, `src`, `maxdeg`, `npre`,
 `npost`.) `index_type` is not a stored field but a constructor keyword: passing `index_type =
@@ -125,8 +125,11 @@ step count, wrap it with [`steps`](@ref):
 
 ```julia
 delay = 1.5          # 1.5 ms; becomes 15 steps at dt = 0.1, 3 steps at dt = 0.5
+delay = 2            # 2 ms: a whole number is a time too
 delay = steps(5)     # exactly 5 steps regardless of dt
 ```
+
+The same holds for the delays in a list of edges given to [`SparseCSR`](@ref).
 
 With `Unitful` loaded, a delay may also be a quantity, such as `1500u"μs"` (see [units](units.md)).
 

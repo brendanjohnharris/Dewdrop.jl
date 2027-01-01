@@ -461,7 +461,7 @@
                     @test isempty(solve(net, alg; batch = 2, record = (; r = spec), progress = false).record.r.data)
                 end
                 N, B = 2^18, 64                      # all fire at once and one reaches all: N² threads per member if compacted
-                star = Dewdrop.SparseCSR(Dewdrop.GPU(), [(1, j, 1.0f0, 1) for j in 1:N]; npre = N, npost = N, index_type = Int32)
+                star = Dewdrop.SparseCSR(Dewdrop.GPU(), [(1, j, 1.0f0, steps(1)) for j in 1:N]; npre = N, npost = N, index_type = Int32)
                 net = DewdropNetwork(m, N; input = 1.0f4, tspan = (0.0f0, 0.5f0), arch = Dewdrop.GPU(), projection = Projection(DeltaSynapse(), star))
                 for batch in (nothing, B)
                     V(scatter) = Array(solve(net, alg; batch, scatter, progress = false).state.state.V)

@@ -174,7 +174,7 @@
         # The source must fire before the cells take their steps.
         N, next = 12, 16
         ext = Dewdrop.SparseCSR(
-            Dewdrop.CPU(), [(i, j, 1.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N
+            Dewdrop.CPU(), [(i, j, 1.5, steps(1)) for i in 1:next for j in 1:N]; npre = next, npost = N
         )
         driven(rate, bk) = sum(
             solve(
@@ -278,7 +278,7 @@ end
 
     function trajectory(m, syn, backend)
         T = Dewdrop.float_type(m)
-        c = SparseCSR(CPU(), [(1, 2, T(0.15), 1), (2, 3, T(0.12), 3), (3, 1, T(0.06), 2)]; npre = 3, npost = 3)
+        c = SparseCSR(CPU(), [(1, 2, T(0.15), steps(1)), (2, 3, T(0.12), steps(3)), (3, 1, T(0.06), steps(2))]; npre = 3, npost = 3)
         net = DewdropNetwork(m, 3; input = T[21, 24, 26], tspan = (0, 20), projection = Projection(syn, c))
         g = init(net, FixedStep(0.1); backend)
         st = g.state.state
@@ -426,7 +426,7 @@ end
         u, weight = p
         T = eltype(p)
         m = LIF(T(1), T(0), T(1), T(0), T(1), T(0))
-        conn = SparseCSR(CPU(), [(1, 2, weight, 2)]; npre = 2, npost = 2)
+        conn = SparseCSR(CPU(), [(1, 2, weight, steps(2))]; npre = 2, npost = 2)
         net = DewdropNetwork(m, 2; input = T(0), tspan = (0, 3), projection = Projection(DeltaSynapse(), conn))
         g = init(net, FixedStep(1); backend = Differentiable(; β = 2), v0 = [u, zero(u)])
         for _ in 1:3
@@ -483,7 +483,7 @@ end
 
     function first_step(R::T, backend, stimulus, dt, v0) where {T}
         m = LIF(T(1), T(0), T(0.25), T(0), R, T(0))
-        c = SparseCSR(CPU(), [(1, 1, T(1), 1)]; npre = 1, npost = 1)
+        c = SparseCSR(CPU(), [(1, 1, T(1), steps(1))]; npre = 1, npost = 1)
         p = Projection(CurrentSynapse(; τ = 3.14), c)
         net = DewdropNetwork(m, 1; input = T(0), stimuli = stimulus, projection = p, tspan = (0, 1))
         g = init(net, FixedStep(dt); backend, v0)
@@ -593,7 +593,7 @@ end
         DualExpSynapse(; τr = 1, τd = 3, Erev = -40), FrozenDualExpSynapse(; τr = 1, τd = 3, Erev = -40),
     )
     wired(weights) = map(synapses, weights) do s, w
-        Projection(s, SparseCSR(CPU(), [(1, 2, w, 1), (2, 1, w, 2)]; npre = 2, npost = 2))
+        Projection(s, SparseCSR(CPU(), [(1, 2, w, steps(1)), (2, 1, w, steps(2))]; npre = 2, npost = 2))
     end
     weights = ntuple(_ -> 0.005, 5)
     function count(m, projections = wired(weights))

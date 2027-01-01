@@ -19,9 +19,10 @@ abstract type AbstractConnectivity end
     SparseCSR(arch, edges; npre, npost)
 
 Compressed-sparse-row connectivity grouped by presynaptic neuron. `edges` is a
-collection of `(pre, post, weight, delay)` tuples, with every `delay` in steps (an integer
-or [`steps`](@ref)) or every `delay` in ms (a float); out-edges of presynaptic
-neuron `i` occupy `rowptr[i]:rowptr[i+1]-1` of the parallel `post` / `weight` /
+collection of `(pre, post, weight, delay)` tuples. As everywhere in Dewdrop, a `delay` is a
+number of milliseconds, whole or not, or [`steps(n)`](@ref steps) for a number of time steps; all
+edges use the same unit. Out-edges of
+presynaptic neuron `i` occupy `rowptr[i]:rowptr[i+1]-1` of the parallel `post` / `weight` /
 `delay` arrays, in the order given. Arrays are allocated through `arch`.
 """
 struct SparseCSR{
@@ -47,11 +48,13 @@ export SparseCSR
 
 # Delay units. A synaptic delay is a physical time (ms) by default (the same units as `dt` and
 # every other quantity), resolved to integer steps at the solve `dt`, so its meaning is dt-independent.
-# `steps(n)` is the escape for an exact step count. The connectome stores the delay as given (Float ms or
-# Int steps); `init` resolves it via [`_resolve_delays`](@ref) once `dt` is known (the per-step scatter
-# always reads the resolved integer-step connectome).
+# `steps(n)` is the escape for an exact step count. The connectome stores ms as a float and steps as an integer;
+# `init` resolves them via [`_resolve_delays`](@ref) once `dt` is known (the per-step
+# scatter always reads the resolved integer-step connectome).
 struct Steps
     n::Int
+    Steps(n::Integer) = n ≥ 1 ? new(Int(n)) :
+        throw(ArgumentError("steps(n) requires n ≥ 1 (the fixed-step engine cannot deliver within a step); got $n"))
 end
 """
     steps(n)
@@ -61,17 +64,16 @@ interpretation: e.g. `delay = steps(5)`. A bare number is a delay in millisecond
 (the fixed-step engine delivers in the next step, so it cannot represent a within-step delay). The delays of
 one connectome share a unit, so a `delay` function returns `steps(n)` for every neuron or for none.
 """
-steps(n::Integer) = n ≥ 1 ? Steps(Int(n)) :
-    throw(ArgumentError("steps(n) requires n ≥ 1 (the fixed-step engine cannot deliver within a step); got $n"))
+steps(n::Integer) = Steps(n)
 export steps
 
 @inline _ms_to_steps(ms::Real, dt::Real) = max(1, round(Int, ms / dt))   # physical ms → integer steps (≥1)
 @inline _delayval(d::Steps) = d.n           # explicit steps → stored Int (resolution is the identity)
-@inline _delayval(d::Real) = Float64(d)     # ms → stored Float (resolution converts at the solve dt)
-# At the low-level `SparseCSR(arch, edges)` boundary an edge delay is already a stored value: a raw Int
-# is a step count, a Float is ms; a `Steps` wrapper (hand-built edges) is unwrapped to its Int step count.
-@inline _edgedelay(d::Steps) = d.n
-@inline _edgedelay(d::Real) = d
+@inline _delayval(d::Real) = Float64(_check_delay(d))   # ms → stored Float (resolution converts at the solve dt)
+_check_delay(d) = 0 ≤ d < Inf ? d : throw(ArgumentError("a delay must be a finite time of 0 ms or more (got $d)"))
+# In a list of edges a float keeps its type: `0.75f0 / 0.1f0` rounds to 8 steps, but to 7 once widened.
+@inline _edgedelay(d) = _delayval(d)
+@inline _edgedelay(d::AbstractFloat) = _check_delay(d)
 # A connectome holds its delays in one unit, that of the first edge: a delay in the other would be read in it.
 _check_delay_unit(d, insteps::Bool) = (d isa Integer) == insteps || throw(
     ArgumentError(
@@ -80,30 +82,26 @@ _check_delay_unit(d, insteps::Bool) = (d isa Integer) == insteps || throw(
     )
 )
 
-function SparseCSR(
-        arch::AbstractArchitecture, edges; npre::Integer, npost::Integer,
+SparseCSR(arch::AbstractArchitecture, edges; kw...) = _csr(_edgedelay, arch, edges; kw...)
+
+# The connectome of a list of edges, where `stored(delay)` is the delay as the connectome holds it. Edges that
+# Dewdrop made or took from another connectome hold such values already, and pass `identity`.
+function _csr(
+        stored::F, arch::AbstractArchitecture, edges; npre::Integer, npost::Integer,
         index_type::Type{IT} = Int,
-    ) where {IT <: Integer}
+    ) where {F, IT <: Integer}
     Tw = isempty(edges) ? Float32 : typeof(edges[1][3])
     nE = length(edges)
 
     # Validate the edge list here, once: every scatter reads `post[e]` under `@inbounds`, so an
     # out-of-range target would be an out-of-bounds write into the delay ring rather than an error.
     counts = zeros(Int, npre)
-    insteps = isempty(edges) || _edgedelay(edges[1][4]) isa Integer
+    insteps = isempty(edges) || stored(edges[1][4]) isa Integer
     for e in edges
-        pre, p, d = e[1], e[2], _edgedelay(e[4])
+        pre, p, d = e[1], e[2], stored(e[4])
         _check_delay_unit(d, insteps)
         (1 ≤ pre ≤ npre) || throw(ArgumentError("SparseCSR: edge source $pre is outside 1:$npre"))
         (1 ≤ p ≤ npost) || throw(ArgumentError("SparseCSR: edge target $p is outside 1:$npost"))
-        # A 0-step delay deposits into the slot the deliver phase has just cleared this step, so it is
-        # next read a whole ring length later: silently the longest delay rather than the shortest.
-        (d isa Integer && d < 1) && throw(
-            ArgumentError(
-                "SparseCSR: edge delay $d is < 1 step. The fixed-step engine delivers no earlier than " *
-                    "the next step; use `steps(n)` with n ≥ 1, or a physical (millisecond) delay."
-            )
-        )
         counts[pre] += 1
     end
     # `index_type = Int32` halves the rowptr/post/delay bandwidth on the scatter (the
@@ -117,7 +115,7 @@ function SparseCSR(
         maxdeg = max(maxdeg, counts[i])
     end
 
-    Td0 = isempty(edges) ? IT : typeof(_edgedelay(edges[1][4]))
+    Td0 = isempty(edges) ? IT : typeof(stored(edges[1][4]))
     Td = Td0 <: Integer ? IT : Td0   # step (Int) delays → the narrow index type; ms (Float) keep precision
     post = Vector{IT}(undef, nE)
     weight = Vector{Tw}(undef, nE)
@@ -129,7 +127,7 @@ function SparseCSR(
         idx = fillpos[pre]
         post[idx] = p
         weight[idx] = w
-        delay[idx] = _edgedelay(d)
+        delay[idx] = stored(d)
         src[idx] = pre
         fillpos[pre] += 1
     end
@@ -148,10 +146,30 @@ npre(c::SparseCSR) = c.npre
 npost(c::SparseCSR) = c.npost
 nedges(c::SparseCSR) = length(c.post)
 
-# An empty (0-edge) CSR over the whole network, for projections whose contribution is not network-spike
+# A connectome without edges. Over the whole network, it serves projections whose contribution is not network-spike
 # driven (a prescribed/streaming external drive): makes the per-step network scatter a no-op while
 # satisfying the synapse-state interface (the real wiring, if any, lives inside the synapse model).
-_empty_csr(arch, N) = SparseCSR(arch, Tuple{Int, Int, Float64, Int}[]; npre = N, npost = N)
+_empty_csr(arch, npre, npost = npre; index_type = Int) =
+    _csr(identity, arch, Tuple{Int, Int, Float32, Int}[]; npre, npost, index_type)
+
+# Called with a source, it gives the weight and the delay of the source as a connectome stores them, from numbers or
+# functions. The first source sets the two types, and whether the delays are in ms or in steps.
+struct SourceValues{W, D, FW, FD}
+    weight::FW
+    delay::FD
+end
+_of_source(x, pre) = x isa Function ? x(pre) : x
+function SourceValues(weight, delay, sources)
+    pre = first(sources)
+    W, D = typeof(to_weight(_of_source(weight, pre))), typeof(_delayval(_of_source(delay, pre)))
+    return SourceValues{W, D, typeof(weight), typeof(delay)}(weight, delay)
+end
+function (values::SourceValues{W, D})(pre) where {W, D}
+    w, d = W(to_weight(_of_source(values.weight, pre))), _delayval(_of_source(values.delay, pre))
+    _check_delay_unit(d, D <: Integer)
+    return w, d::D
+end
+_edge_list(::SourceValues{W, D}) where {W, D} = Tuple{Int, Int, W, D}[]
 
 # The scatters index by the edge arrays under `@inbounds`, so a connectome of another size than the network's,
 # or an index outside it, would read and write out of bounds. Called once per run, at `init`.
@@ -291,7 +309,7 @@ export correlate_weights
     fixed_prob(arch, npre, npost, p; weight, delay, seed, allow_self=true, sources=1:npre, targets=1:npost)
 
 Random connectivity in which each `(pre, post)` edge is present with probability `p`,
-sampled reproducibly from the counter-based RNG keyed by `(pre, post)` (so a given `seed`
+sampled reproducibly from the counter-based RNG (so a given `seed`
 yields a fixed, copyable connectome). `weight` and `delay` may be scalars or functions of
 the presynaptic index `pre`: the latter gives excitatory/inhibitory neurons signed
 weights. `sources` / `targets` restrict the presynaptic / postsynaptic neuron sets (for
@@ -308,20 +326,14 @@ function fixed_prob(
         weight, delay, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
         index_type::Type = Int,
     )
-    # An empty source or target set admits no edges, and leaves no real index to probe the weight/delay
-    # types against (`first` would be a BoundsError from inside the builder). `SparseCSR` types an empty
-    # edge list on its own, so take the same exit `p == 0` does below.
-    (isempty(sources) || isempty(targets)) &&
-        return SparseCSR(arch, Tuple{Int, Int, Float32, Int}[]; npre = npre, npost = npost, index_type = index_type)
-    probe = first(sources)                                             # type probe: a real source index
-    wtype = typeof(to_weight(weight isa Function ? weight(probe) : weight))
-    dtype = typeof(_delayval(delay isa Function ? delay(probe) : delay))   # Int (steps) or Float (ms)
-    edges = Tuple{Int, Int, wtype, dtype}[]
     pT = Float64(p)
     # unchecked, p > 1 gives `log1p(-p)` a negative argument and the sampler fails with a DomainError
     # from inside the gap draw rather than saying which argument was wrong
     0 ≤ pT ≤ 1 || throw(ArgumentError("fixed_prob: connection probability p must be in [0, 1] (got $p)"))
-    pT > 0 || return SparseCSR(arch, edges; npre = npre, npost = npost, index_type = index_type)
+    (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npre, npost; index_type)
+    of_source = SourceValues(weight, delay, sources)
+    edges = _edge_list(of_source)
+    pT > 0 || return _csr(identity, arch, edges; npre, npost, index_type)
     ntargets = length(targets)
     sizehint!(edges, ceil(Int, 1.1 * pT * length(sources) * ntargets))
     # Geometric-gap sampling: instead of testing every (pre, post) pair (O(npre·npost)), draw
@@ -335,9 +347,7 @@ function fixed_prob(
     invlog = inv(log1p(-pT))                              # 1/log(1-p) < 0
     fseed = domain_seed(seed, DOMAIN_FIXEDPROB)           # independent of positions / other builders
     for pre in sources
-        w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
-        d = _delayval(delay isa Function ? delay(pre) : delay)   # ms (Float) or steps (Int); resolved at init
-        _check_delay_unit(d, dtype <: Integer)
+        w, d = of_source(pre)
         local_post = 0
         k = 0
         while true
@@ -350,6 +360,6 @@ function fixed_prob(
             push!(edges, (Int(pre), post, w, d))
         end
     end
-    return SparseCSR(arch, edges; npre = npre, npost = npost, index_type = index_type)
+    return _csr(identity, arch, edges; npre, npost, index_type)
 end
 export fixed_prob

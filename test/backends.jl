@@ -137,7 +137,7 @@
                 each((ones(8), ones(Int, 8), range(0.0, 1.0; length = 8), 1:8, view(ones(8, 2), :, 2)))...,
             )
             slow = (view(ones(8), [1:8;]), Real[ones(8);], Union{Float32, Float64}[ones(8);])      # these may take long to read
-            ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 0.5, 1)]; npre = 1, npost = 8)
+            ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 0.5, steps(1))]; npre = 1, npost = 8)
             source = PoissonSource(DeltaSynapse(), ext; rate = 1.0)
             replay = SpikeSourceArray(DeltaSynapse(), ext, trues(1, 10))
             costly = (

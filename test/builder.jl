@@ -170,7 +170,7 @@ end
 @testitem "a prebuilt connectome must fit its projection" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     csr(edges, npre = 4, npost = npre) =
-        Dewdrop.SparseCSR(Dewdrop.CPU(), [(e..., 1.0, 1) for e in edges]; npre, npost)
+        Dewdrop.SparseCSR(Dewdrop.CPU(), [(e..., 1.0, steps(1)) for e in edges]; npre, npost)
     function wire(pair, conn)                             # :E is 1:2, :I is 3:4
         nb = network(m, 2, 2; tspan = (0.0, 10.0))
         project!(nb, pair, DeltaSynapse(); connectivity = conn)

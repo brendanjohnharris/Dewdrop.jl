@@ -170,7 +170,7 @@
             ("LIF, integers", () -> run(net(; model = _rlif(Int))), run),
             ("LIF, unsigned beside negative", () -> run(net(; model = _rlif(Int; τ = UInt(20), R = UInt(1), tref = UInt(2)))), run),
             ("synapse, integers", () -> run(net(; synapse = CurrentSynapse(; τ = 5))), run),
-            ("weights, integers", () -> run(net(; wiring = csr([(1, 2, 3, 5), (6, 3, -2, 1)]))), () -> run(net(; wiring = csr([(1, 2, 3.0, 5), (6, 3, -2.0, 1)])))),
+            ("weights, integers", () -> run(net(; wiring = csr([(1, 2, 3, steps(5)), (6, 3, -2, steps(1))]))), () -> run(net(; wiring = csr([(1, 2, 3.0, steps(5)), (6, 3, -2.0, steps(1))])))),
             ("projections, a vector", () -> run(DewdropNetwork(_rlif(), N; input = I, tspan = (0.0, 100.0), projections = [Projection(_rcuba(), conn)])), run),
             ("tspan, integers", () -> run(net(; tspan = (0, 100))), run),
             ("tspan, another start", () -> run(net(; tspan = (50.0, 150.0))), run),

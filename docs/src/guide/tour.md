@@ -221,7 +221,7 @@ function ei_counts(θ, backend = Differentiable(; β = 0.3))
     exc = Heterogeneous(base; Vθ = θ)
     inh = LIF(; τ = 8, EL = 0, Vθ = θ[3], Vr = 0, R = 1, tref = 0)
     cells = MultiModel((exc, inh), (2, 1))
-    edges = [(1, 3, T(1), 1), (2, 3, T(1), 1), (3, 1, T(-1), 1), (3, 2, T(-1), 1)]
+    edges = [(1, 3, T(1), 0.5), (2, 3, T(1), 0.5), (3, 1, T(-1), 0.5), (3, 2, T(-1), 0.5)]   # 0.5 ms, one step
     conn = SparseCSR(CPU(), edges; npre = 3, npost = 3)
     net = DewdropNetwork(cells, 3; input = [24, 26, 22], tspan = (0, 100),
                          projection = Projection(DeltaSynapse(), conn))
