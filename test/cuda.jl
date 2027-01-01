@@ -488,3 +488,32 @@ end
         end
     end
 end
+
+# The step strips the value of a function, here inside a kernel.
+@testitem "CUDA runs functions of time that return units" begin
+    using CUDA, Unitful
+    CUDA.functional() && @testset "$T" for T in (Float32, Float64)
+        N, alg = 64, FixedStep(0.1)
+        at(x, t) = ifelse(t > 20, x, zero(x))
+        function net(arch, q)                                # `q(x, u)` is `x`, or `x` with the unit `u`
+            pA, mV, nS, kHz = q(T(70), u"pA"), q(T(0.05), u"mV"), q(T(0.5), u"nS"), q(T(1), u"kHz")
+            m = LIF(; τ = T(20), EL = T(-70), Vθ = T(-50), Vr = T(-60), R = T(0.1), tref = T(2))
+            through = SynapticInput(CurrentSynapse(; τ = T(5)), FunctionalKick((i, t) -> at(pA, t) * i / 1000), 3:40)
+            return DewdropNetwork(
+                m, N; input = T(150), tspan = (T(0), T(60)), arch, projection = through, stimuli = (
+                    FunctionalCurrent(t -> at(pA, t)), FunctionalKick((i, t) -> mV * i / 10), FunctionalConductance(t -> at(nS, t); Erev = q(0, u"mV")),
+                    InhomogeneousPoisson(t -> at(kHz, t); weight = mV, seed = 5), TimedArray(fill(pA, 600)),
+                )
+            )
+        end
+        plain, units = (x, u) -> x, (x, u) -> x * u
+        volts(arch, q; kw...) = Array(solve(net(arch, q), alg; record = (; V = Trace(:V)), progress = false, kw...).record.V.data)
+        for kw in ((;), (; batch = 2))
+            V = volts(Dewdrop.GPU(), units; kw...)
+            @test V == volts(Dewdrop.GPU(), plain; kw...)
+            @test V ≈ volts(Dewdrop.CPU(), plain; kw...) rtol = (T === Float32 ? 1.0e-3 : 1.0e-8)
+        end
+        gpu = solve(net(Dewdrop.GPU(), units), alg; record = (; V = Trace(:V)), progress = false)
+        @test unit(eltype(with_units(gpu).record.V.data)) === u"mV" && eltype(Array(with_units(gpu).state.state.V)) <: Quantity{T}
+    end
+end

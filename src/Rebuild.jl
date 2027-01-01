@@ -126,7 +126,7 @@ function _setparams(m, nt::NamedTuple)
         hasfield(M, k) ||
             throw(ArgumentError("sweep parameter `$k` is not a field of $M (its fields: $(join(fieldnames(M), ", ")))"))
     end
-    fields = _replace(m, nt)
+    fields = _replace(m, _plain(M, nt))
     fields === _fields(m) && return m
     _custom(m) && return rebuild(m, fields)::M
     new = rebuild(M, fields)

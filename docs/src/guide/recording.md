@@ -104,7 +104,8 @@ times, ids = raster(sol; of = :E)   # restricted to :E, ids rebased into 1:|E|
 [`duration`](@ref) is the simulated time and [`firing_rate`](@ref) is per-unit rate in inverse units
 of `dt`. [`raster`](@ref) flattens a recorded [`Spikes`](@ref) monitor into parallel event vectors;
 with no `name` it uses the first spike monitor, `name` picks a specific one, and `of` restricts to a
-subpopulation.
+subpopulation. [`with_units`](@ref) attaches `Unitful` units to a solution and so to what these functions return
+(see [units](units.md)).
 
 ## Named subpopulations
 
@@ -123,7 +124,8 @@ Dewdrop.duration(sub)       # same window as the parent
 ## Labelled outputs (TimeseriesBase)
 
 Loading TimeseriesBase activates an extension that wraps recorded arrays in `ToolsArray`s with real
-axes (`Time`, `Neuron`), so traces and rasters carry units and plot with proper axes:
+axes (`Time`, `Neuron`), so traces and rasters plot with proper axes. Times and values have physical units if the
+solution does ([`with_units`](@ref)):
 
 ```julia
 using TimeseriesBase

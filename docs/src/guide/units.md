@@ -16,6 +16,7 @@ plain number understood to already be in these units:
 | capacitance | pF |
 | resistance | GΩ |
 | rate | kHz |
+| length | any one unit; μm if given with a unit |
 
 The one exception is the rate of a [`PoissonSource`](@ref), and so the keyword `rate` of [`drive!`](@ref), which is in
 Hz.
@@ -32,7 +33,7 @@ step is `τ dV/dt = -(V - EL) + R·I` with no `1e-3` or `1e9` anywhere.
 
 ## Writing a model in plain floats
 
-The canonical system is the default. Pass numbers and they pass through untouched, except that integer
+The units of the table are the default. Pass numbers and they pass through untouched, except that integer
 parameters become floats:
 
 ```julia
@@ -45,11 +46,10 @@ That is `τ = 20 ms`, `EL = -70 mV`, `R = 0.1 GΩ` (= 100 MΩ), `tref = 2 ms`. T
 holds everywhere a parameter is accepted: synapse time constants and reversal potentials, drive
 rates and weights, the integration step in [`FixedStep`](@ref), and the network's `tspan`.
 
-## The Unitful boundary
+## Inputs with units
 
-Loading `Unitful` activates an extension that lets you write parameters as physical quantities.
-They are converted to the canonical unit for their dimension and stripped to a plain float at the
-construction boundary, so the stored model is byte-for-byte identical to the plain-float one:
+Load [Unitful](https://github.com/JuliaPhysics/Unitful.jl), and every input with a dimension takes physical quantities.
+Dewdrop converts them to the units of the table and stores plain numbers, so the run is the same as with plain numbers:
 
 ```julia
 using Dewdrop
@@ -58,37 +58,87 @@ using Unitful
 lif = LIF(; τ = 20u"ms", EL = -70u"mV", Vθ = -50u"mV", Vr = -60u"mV",
           R = 100u"MΩ", tref = 2u"ms")
 
-adex = AdEx(; C = 281u"pF", gL = 30u"nS", EL = -70.6u"mV", VT = -50.4u"mV",
-            ΔT = 2u"mV", Vr = -70.6u"mV", Vpeak = 20u"mV",
-            a = 4u"nS", b = 0.0805u"nA", τw = 144u"ms", tref = 2u"ms")
+nb = network(; tspan = (0u"s", 1u"s"))
+population!(nb, :E, lif, 800; input = 0.15u"nA")
+project!(nb, :E => :E, CurrentSynapse(; τ = 5u"ms"); p = 0.1, weight = 20u"pA", delay = 1500u"μs", seed = 1)
+drive!(nb, PoissonDrive(; rate = 500u"Hz", weight = 1u"mV"))
+sol = solve(build(nb), FixedStep(0.1u"ms"))
 ```
 
-`100u"MΩ"` becomes `0.1` (GΩ) and `0.0805u"nA"` becomes `80.5` (pA); you never spell out the
-conversion. Conversion happens through a small set of seams (`to_time`, `to_voltage`,
-`to_current`, `to_conductance`, `to_resistance`, `to_capacitance`, `to_rate`, `to_weight`) that are
-the identity on plain numbers and dimension-converting on `Quantity` inputs. Two consequences:
+`100u"MΩ"` becomes `0.1` (GΩ) and `0.15u"nA"` becomes `150.0` (pA). One call can mix plain numbers and quantities: a
+plain number is always in the unit of the table.
 
-- A wrong dimension is rejected at construction. `τ = 20u"mV"` throws a `DimensionError` rather
-  than silently producing garbage.
-- Units never enter a kernel. They live only at the API boundary; the SoA state, connectome, and
-  recorded traces are always plain isbits floats (the GPU requirement).
+- **A wrong dimension is an error.** `τ = 20u"mV"` throws a `DimensionError`.
+- **Arrays and functions take units too:** parameters, inputs, and starting voltages per neuron, the values of a
+  [`batch`](@ref), weights and delays as functions of the source, and tables of inputs.
+- **Lengths** become μm: positions, `period`, and the width of a [`gaussian_kernel`](@ref). Plain lengths may be in any
+  one unit, since only their ratios matter; do not mix them with lengths that have a unit.
+- **White noise** is in mV/√ms: [`WhiteNoise`](@ref)`(2u"mV/ms^(1//2)")`.
+- **The steepness** `β` of [`Differentiable`](@ref) is in 1/mV.
+- **Counts of steps** have no unit, such as `every`, `bin`, and `transient` of a monitor, or [`steps`](@ref)`(5)`.
 
-A synaptic weight has no fixed dimension of its own (it is a voltage jump for a delta synapse,
-a current for CUBA, a conductance for COBA), so `to_weight` reads the weight's *own*
-dimension to decide. A `Quantity` in mV, pA, or nS is accepted; anything else is an error.
+### Weights
+
+What a weight means depends on the synapse that takes it: mV for a [`DeltaSynapse`](@ref), pA for a
+[`CurrentSynapse`](@ref), and nS for the conductance synapses. A weight of another dimension is refused, also when it
+arrives by way of a connectome, a [`PoissonDrive`](@ref) through a synapse, or the amplitudes of [`STDP`](@ref):
 
 ```julia
-# COBA conductance weight, given in nS; CUBA would use pA, a delta synapse mV
-conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 1500u"μs", seed = 0x1)
+conn = fixed_prob(CPU(), 800, 800, 0.02; weight = 6u"nS", delay = 1.5u"ms", seed = 1)
+Projection(ConductanceSynapse(; τ = 5u"ms", Erev = 0u"mV"), conn)      # a conductance, as the synapse needs
+Projection(CurrentSynapse(; τ = 5u"ms"), conn)                         # ArgumentError: it takes weights in pA
 ```
 
-A synaptic delay converts to ms (here 1.5), in [`project!`](@ref) and [`drive!`](@ref) as well.
+Plain weights are not checked, nor is the unit of the weights for a synapse model of your own.
 
-The stimulus of a [`SynapticInput`](@ref) is the exception: its weight or values are plain numbers in the unit of the
-synapse's weights, and their dimension is not checked against the synapse.
+### Functions of time
 
-Mixing styles is fine: a unitful `τ` and a plain-float `R` in the same constructor both end up as
-canonical floats.
+The value of a function may have a unit. Its argument `t` is a plain number of ms, so give it a unit inside the function
+if you need one:
+
+```julia
+FunctionalCurrent(t -> t > 50 ? 0.2u"nA" : 0.0u"nA")
+FunctionalCurrent(t -> 0.2u"nA" * exp(-t * u"ms" / 1u"s"))
+```
+
+The step converts the value, which costs nothing if it is already in the unit of the table.
+
+### `@neuron` models
+
+The defaults of a model from [`@neuron`](@ref) may have units. A default written with a unit fixes the dimension of its
+parameter, and so does one that builds on such defaults, like `Vθ` below. Any other parameter takes a quantity of any of
+the dimensions in the table. The expressions of the model compute with plain numbers.
+
+```julia
+@neuron MyLIF begin
+    @parameters   τ=20.0u"ms" EL=-70.0u"mV" Vθ=EL+20.0u"mV" R=100.0u"MΩ" tref=2.0u"ms"
+    @state        V refrac
+    @asymptote    EL + R * I
+    @resistance   R
+    @timeconstant τ
+    @threshold    V ≥ Vθ
+    @reset        EL
+    @refractory   tref
+end
+MyLIF(; R = 0.2u"GΩ")
+```
+
+## Results with units
+
+Results are plain numbers in the units of the table. [`with_units`](@ref) attaches them to a solution, and the functions
+that read a solution then return quantities:
+
+```julia
+sol = with_units(solve(build(nb), FixedStep(0.1u"ms"); record = (V = Trace(:V), spikes = Spikes())))
+
+sol.record.V.data                        # mV
+uconvert.(u"Hz", firing_rate(sol, :E))   # from spikes per ms
+times, ids = raster(sol)                 # times in ms
+mua(sol; bin = 5u"ms")                   # `bin` takes units with or without `with_units`
+```
+
+Variables that get a unit are copied. The record of a [`Probe`](@ref) and the additional states of your own models keep plain
+numbers, since Dewdrop does not know their units; so do positions.
 
 ## Switching precision with `convertfloat`
 

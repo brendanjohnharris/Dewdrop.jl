@@ -25,7 +25,8 @@ pipeline: no precomputed conductance matrix. The postsynaptic kinetics are exact
     This is the one deliberate exception to the coherent unit system: `rate` is in **Hz**, converted
     internally (`rate·dt/1000`, with `dt` in ms), because an external drive is conventionally quoted in
     Hz. [`PoissonDrive`](@ref) and [`InhomogeneousPoisson`](@ref) take the canonical per-`dt`-unit rate
-    (kHz) instead, so 20 Hz is `rate = 20.0` here and `rate = 0.02` there.
+    (kHz) instead, so 20 Hz is `rate = 20.0` here and `rate = 0.02` there. With `Unitful`, `20u"Hz"` means the
+    same in both.
 """
 struct PoissonSource{S <: AbstractSynapseModel, C, T} <: AbstractSynapseModel
     synapse::S       # inner postsynaptic synapse model (its kinetics define the response)
@@ -35,7 +36,7 @@ struct PoissonSource{S <: AbstractSynapseModel, C, T} <: AbstractSynapseModel
 end
 # the firing stream is separated from the wiring builders, so `seed` may be reused across both
 PoissonSource(synapse::AbstractSynapseModel, extconn; rate, seed = 0x9e3779b97f4a7c15) =
-    PoissonSource(synapse, extconn, Float64(rate), domain_seed(seed, DOMAIN_POISSON))
+    PoissonSource(synapse, extconn, Float64(to_hertz(rate)), domain_seed(seed, DOMAIN_POISSON))
 export PoissonSource
 
 # A plastic wrapper (PlasticState/BatchedSTDState) would hide the event generator from
@@ -128,6 +129,7 @@ end
 export SpikeSourceArray
 
 is_source_synapse(::SpikeSourceArray) = true
+_given(s::Union{PoissonSource, SpikeSourceArray}) = _given(s.extconn)
 
 # `_synprestep!` reads column `n + 1` every step, so a pattern shorter than the run is a BoundsError
 # deep in the loop. Say so at init instead, as `stim_validate` does for TimedArray.

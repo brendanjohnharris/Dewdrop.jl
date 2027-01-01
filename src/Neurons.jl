@@ -54,11 +54,9 @@ struct LIF{T} <: AbstractNeuronModel
     R::T
     tref::T
 end
-LIF(; τ, EL, Vθ, Vr, R, tref) = LIF(
-    _promote_float(
-        to_time(τ), to_voltage(EL), to_voltage(Vθ), to_voltage(Vr), to_resistance(R), to_time(tref)
-    )...
-)
+_parameter_units(::Type{<:LIF}) =
+    (; τ = to_time, EL = to_voltage, Vθ = to_voltage, Vr = to_voltage, R = to_resistance, tref = to_time)
+LIF(; τ, EL, Vθ, Vr, R, tref) = LIF(_promote_float(_plain(LIF, (; τ, EL, Vθ, Vr, R, tref))...)...)
 export LIF
 
 statevars(::Type{<:LIF}) = (:V, :refrac)
@@ -80,7 +78,7 @@ that do not occur in the converted fields stay the same. If the fields cannot ho
 """
 convertfloat(::Type{T}, x::AbstractFloat) where {T <: AbstractFloat} = convert(T, x)
 convertfloat(::Type{<:AbstractFloat}, x::Real) = x                      # Integer / Bool / Unsigned: unchanged
-convertfloat(::Type{<:AbstractFloat}, x::Union{Symbol, AbstractString, Function, Type, AbstractRange}) = x
+convertfloat(::Type{<:AbstractFloat}, x::Union{Symbol, AbstractString, Function, Type, AbstractRange, WeightKind}) = x
 convertfloat(::Type{T}, x::Tuple) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
 convertfloat(::Type{T}, x::NamedTuple) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
 function convertfloat(::Type{T}, x::AbstractArray) where {T <: AbstractFloat}

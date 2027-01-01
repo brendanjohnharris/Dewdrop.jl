@@ -43,6 +43,7 @@ end
 
 Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-|Δt|/τplus)`, a
 pre-after-post pairing depresses by `Aminus·exp(-|Δt|/τminus)`; weights are clamped to `[wmin, wmax]`.
+`Aplus`, `Aminus`, `wmin`, and `wmax` are in the unit of the weights.
 
 The delay ring of the projection has a fixed range. `init` therefore narrows wider bounds, such as the infinite
 defaults, to the largest weight that the ring can hold on all synapses of a neuron at once: at least `2^19` (5e5)
@@ -68,11 +69,17 @@ struct STDP{T} <: AbstractPlasticityRule
     τminus::T
     wmin::T
     wmax::T
+    given::WeightKind
 end
+STDP(Aplus, Aminus, τplus, τminus, wmin, wmax) = STDP(Aplus, Aminus, τplus, τminus, wmin, wmax, any_weight)
+_parameter_units(::Type{<:STDP}) =
+    (; Aplus = to_weight, Aminus = to_weight, τplus = to_time, τminus = to_time, wmin = to_weight, wmax = to_weight)
 function STDP(; Aplus, Aminus, τplus, τminus, wmin = -1 // 0, wmax = 1 // 0)   # infinite bounds that take the type of the others
-    return STDP(_promote_float(Aplus, Aminus, to_time(τplus), to_time(τminus), wmin, wmax)...)
+    given = mapreduce(_weight_kind, _join_kinds, (Aplus, Aminus, wmin, wmax))
+    return STDP(_promote_float(_plain(STDP, (; Aplus, Aminus, τplus, τminus, wmin, wmax))...)..., given)
 end
 export STDP
+_given(rule::STDP) = rule.given
 
 @inline trace_decay_pre(r::STDP, dt) = exp(-dt / r.τplus)
 @inline trace_decay_post(r::STDP, dt) = exp(-dt / r.τminus)
@@ -251,7 +258,8 @@ struct STD{T} <: AbstractPlasticityRule
     U::T
     τD::T
 end
-STD(; U = 1 // 5, τD = 400) = STD(_promote_float(U, to_time(τD))...)   # defaults that take the type of the other
+_parameter_units(::Type{<:STD}) = (; U = to_number, τD = to_time)
+STD(; U = 1 // 5, τD = 400) = STD(_promote_float(_plain(STD, (; U, τD))...)...)   # defaults that take the type of the other
 export STD
 
 const STDState = PlasticState{<:AbstractSynapseState, <:Any, <:Any, <:Any, <:STD}

@@ -57,45 +57,23 @@ _onhost(x::SubArray) = _onhost(parent(x))          # a view is host-resident iff
 _onhost(x::Base.ReshapedArray) = _onhost(parent(x))
 _onhost(::AbstractArray) = false
 
-# units: the canonical display unit for a field, where the dimension is known (built-ins only)
-# `_field_dims(::Type)` defaults to `nothing` (e.g. @neuron models) → bare numbers, no invented units.
-_field_dims(::Type) = nothing
-_unit_of(dim::Symbol) =
-    dim === :time ? "ms" :
-    dim === :voltage ? "mV" :
-    dim === :conductance ? "nS" :
-    dim === :current ? "pA" :
-    dim === :capacitance ? "pF" :
-    dim === :resistance ? "GΩ" :
-    dim === :rate ? "kHz" : ""
-@inline _unit_for(::Nothing, ::Symbol) = nothing
-@inline _unit_for(dims::NamedTuple, f::Symbol) = haskey(dims, f) ? _unit_of(getfield(dims, f)) : nothing
-
-# the canonical-dimension tables (mirror exactly what each constructor declares in src/Units.jl terms)
-_field_dims(::Type{<:LIF}) = (τ = :time, EL = :voltage, Vθ = :voltage, Vr = :voltage, R = :resistance, tref = :time)
-_field_dims(::Type{<:AdaptLIF}) = (
-    τ = :time, EL = :voltage, Vθ = :voltage, Vr = :voltage, R = :resistance,
-    tref = :time, a = :conductance, b = :current, τw = :time,
-)
-_field_dims(::Type{<:AdEx}) = (
-    C = :capacitance, gL = :conductance, EL = :voltage, VT = :voltage, ΔT = :voltage,
-    Vr = :voltage, Vpeak = :voltage, a = :conductance, b = :current, τw = :time, tref = :time,
-)
-_field_dims(::Type{<:FNSNeuron}) = (
-    C = :capacitance, gL = :conductance, VL = :voltage, VK = :voltage,
-    Vθ = :voltage, Vr = :voltage, tref = :time, τK = :time, ΔgK = :conductance,
-)
-_field_dims(::Type{<:CurrentSynapse}) = (τ = :time,)
-_field_dims(::Type{<:ConductanceSynapse}) = (τ = :time, Erev = :voltage)
-_field_dims(::Type{<:DualExpSynapse}) = (τr = :time, τd = :time, Erev = :voltage)
-_field_dims(::Type{<:FrozenDualExpSynapse}) = (τr = :time, τd = :time, Erev = :voltage)
+# units: the display unit of a field, from the table that the constructor of its model reads (src/Units.jl). A field
+# that is not in the table (of an `@neuron` model, for instance) shows a bare number, no invented unit.
+_unit_for(units::NamedTuple, f::Symbol) = haskey(units, f) ? _unit_of(units[f]) : nothing
+_unit_of(strip) = nothing
+for (strip, unit) in (
+        to_time => "ms", to_voltage => "mV", to_conductance => "nS", to_current => "pA", to_capacitance => "pF",
+        to_resistance => "GΩ", to_rate => "kHz",
+    )
+    @eval _unit_of(::$(typeof(strip))) = $unit
+end
 
 # the aligned `name = value unit` parameter block (shared by neuron + synapse leaves). Each line is
 # newline-prefixed so the block appends after a header with no trailing newline.
 function _show_params(io::IO, m)
     fns = fieldnames(typeof(m))
     isempty(fns) && return nothing
-    dims = _field_dims(typeof(m))
+    dims = _parameter_units(typeof(m))
     namew = maximum(f -> length(string(f)), fns)
     vals = String[_fmt(getfield(m, f)) for f in fns]
     valw = maximum(length, vals)
@@ -157,11 +135,11 @@ end
 @inline _expand(io::IO) = get(io, :detail, :full) !== :compact
 
 # a leaf model's parameters as aligned `name = value unit` tree child rows: shared by population neuron
-# models and projection synapses (reuses the `_field_dims`/`_unit_for` unit table).
+# models and projection synapses (with their units, `_unit_for`).
 function _param_children(m)
     fns = fieldnames(typeof(m))
     isempty(fns) && return Any[]
-    dims = _field_dims(typeof(m))
+    dims = _parameter_units(typeof(m))
     namew = maximum(f -> length(string(f)), fns)
     return Any[
         let u = _unit_for(dims, f)
@@ -488,7 +466,7 @@ end
 # === solutions ===
 # mean firing rate (Hz) over a set of per-unit spike counts and a duration in ms (canonical time).
 # An empty selection has no rate: report 0 rather than letting 0/0 print `NaN Hz` in the banner.
-_rate_hz(counts, n, dur_ms) = n == 0 ? 0.0 : (sum(counts) / n) / dur_ms * 1000
+_rate_hz(counts, n, dur) = n == 0 ? 0.0 : (sum(counts) / n) / to_time(dur) * 1000
 
 # Host-only, like the connectome and index summaries above: device-resident counts would make `show`
 # launch a reduction per subpopulation and block the REPL on a run that is otherwise pipelined.
@@ -506,8 +484,8 @@ function Base.show(io::IO, ::MIME"text/plain", sol::DewdropSolution)
     get(io, :compact, false) && return show(io, sol)
     dur = sol.nsteps * sol.dt
     print(
-        io, "DewdropSolution · N=", length(sol.spike_count), " · ", sol.nsteps, " steps × dt=", _fmt(sol.dt),
-        " ms = ", _fmt(dur), " ms"
+        io, "DewdropSolution · N=", length(sol.spike_count), " · ", sol.nsteps, " steps × dt=", _fmt(to_time(sol.dt)),
+        " ms = ", _fmt(to_time(dur)), " ms"
     )
     children = Any[]
     pops, nw, rngs, rw = _pop_rows(sol.subpops)
@@ -520,7 +498,7 @@ function Base.show(io::IO, ::MIME"text/plain", sol::DewdropSolution)
     return nothing
 end
 Base.show(io::IO, sol::DewdropSolution) =
-    print(io, "DewdropSolution(N=", length(sol.spike_count), ", ", _fmt(sol.nsteps * sol.dt), " ms)")
+    print(io, "DewdropSolution(N=", length(sol.spike_count), ", ", _fmt(to_time(duration(sol))), " ms)")
 
 function Base.show(io::IO, ::MIME"text/plain", ss::SubSolution)
     get(io, :compact, false) && return show(io, ss)
@@ -543,7 +521,7 @@ function Base.show(io::IO, ::MIME"text/plain", bsol::BatchedSolution)
     get(io, :compact, false) && return show(io, bsol)
     N = size(bsol.spike_count, 1)
     dur = bsol.nsteps * bsol.dt
-    print(io, "BatchedSolution · N=", N, " × B=", bsol.batch, " · ", bsol.nsteps, " steps × dt=", _fmt(bsol.dt), " ms")
+    print(io, "BatchedSolution · N=", N, " × B=", bsol.batch, " · ", bsol.nsteps, " steps × dt=", _fmt(to_time(bsol.dt)), " ms")
     print(io, "\n  ")
     _styled(io, "firing rate: ", :section)
     print(
@@ -599,13 +577,13 @@ Base.show(io::IO, b::NetworkBatch) = print(io, "NetworkBatch(", length(b.members
 
 # === BatchSolution ===
 _member_rate(bs::BatchSolution, b::Integer) =
-    (sc = bs.spike_counts[b]; isempty(sc) ? 0.0 : sum(sc) / length(sc) / bs.duration * 1000)   # mean Hz
+    (sc = bs.spike_counts[b]; isempty(sc) ? 0.0 : sum(sc) / length(sc) / to_time(bs.duration) * 1000)   # mean Hz
 function Base.show(io::IO, ::MIME"text/plain", bs::BatchSolution)
     get(io, :compact, false) && return show(io, bs)
     B = length(bs.spike_counts)
     print(io, "BatchSolution · ", B, " member", B == 1 ? "" : "s", " · mode ")
     _styled(io, ":$(bs.mode)", :type)
-    print(io, " · ", _fmt(bs.duration), " ms")
+    print(io, " · ", _fmt(to_time(bs.duration)), " ms")
     print(io, "\n  ")
     _styled(io, "firing rate: ", :section)
     if B > 0 && !_onhost(bs.spike_counts[1])

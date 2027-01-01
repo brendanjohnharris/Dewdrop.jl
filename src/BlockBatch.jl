@@ -191,7 +191,7 @@ _offset_synapse(s::SynapticInput, off::Int, Ntot::Int, arch) = SynapticInput(s.s
 function _shift_post(conn::SparseCSR, off::Int, Ntot::Int, arch)
     src, post, w, d = _host_edges(conn)
     edges = [(Int(src[e]), Int(post[e]) + off, w[e], d[e]) for e in 1:nedges(conn)]
-    return _csr(identity, arch, edges; npre = npre(conn), npost = Ntot)
+    return _csr(identity, arch, edges; npre = npre(conn), npost = Ntot, given = _given(conn))
 end
 
 # `init` sees only the stacked network, where an index past the member's own neurons is one of the next member.
@@ -273,7 +273,8 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
             p = ps[first(bs)]
             edges = reduce(vcat, [_offset_edges(ps[b].conn, offs[b]) for b in bs])
             syn = _member_synapse(_offset_synapse(p.synapse, offs[first(bs)], Ntot, arch), cells)
-            return Projection(syn, _csr(identity, arch, edges; npre = Ntot, npost = Ntot); plasticity = p.plasticity)
+            given = mapreduce(b -> _given(ps[b].conn), _join_kinds, bs)
+            return Projection(syn, _csr(identity, arch, edges; npre = Ntot, npost = Ntot, given); plasticity = p.plasticity)
         end
         shared = map(1:B) do b
             p = ps[b]
@@ -315,7 +316,7 @@ The result of solving a [`NetworkBatch`](@ref): per-member per-neuron spike coun
 vector with the [`DewdropSolution`](@ref) of each member (`:multirun`), or the `DewdropSolution` of the stacked
 network, where member 2 is the subpopulation `:member2` (`:block`).
 """
-struct BatchSolution{T, D <: Real, R}
+struct BatchSolution{T, D, R}
     spike_counts::Vector{Vector{T}}   # always host-resident: every mode collects (a device run included)
     duration::D                       # the member float type, so `firing_rate` keeps the model's precision
     mode::Symbol
@@ -341,6 +342,7 @@ _materialize_member(m, alg, tspan) = throw(
 # Equality by content. Members built one by one hold equal data in distinct arrays, and on a device even the
 # same host array is uploaded once per member. `isequal`: 0.0 and -0.0 can give different results, a NaN and itself cannot.
 # So can 5.0 and 5.0f0, in an array too.
+_same(::WeightKind, ::WeightKind) = true         # 1.0 and 1.0u"mV" give the same run
 _same(a::AbstractArray, b::AbstractArray) =
     a === b || (eltype(a) === eltype(b) && size(a) == size(b) && isequal(on_architecture(CPU(), a), on_architecture(CPU(), b)))
 function _same(a, b)
@@ -604,6 +606,7 @@ function CommonSolve.solve(
     isempty(b.members) && throw(ArgumentError("a batch needs at least one member"))
     haskey(kwargs, :batch) && throw(ArgumentError("`batch` is the number of members and cannot be passed to `solve`"))
     nets = DewdropNetwork[_materialize_member(m, alg, tspan) for m in b.members]
+    v0 = to_voltage(v0)
     B = length(nets)
     str = collect(Int, streams === nothing ? (0:(B - 1)) : streams)
     length(str) == B || throw(ArgumentError("streams has length $(length(str)), but the batch has $B members"))

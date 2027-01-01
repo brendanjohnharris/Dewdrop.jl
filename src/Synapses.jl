@@ -29,6 +29,9 @@ every source model has one.
 """
 is_source_synapse(::AbstractSynapseModel) = false
 
+# The kind of weight that a synapse takes (src/Units.jl); `any_weight` for a model that does not say.
+_takes(::AbstractSynapseModel) = any_weight
+
 """
     CurrentSynapse(; τ)
 
@@ -44,7 +47,9 @@ begins one step earlier than in Brian2, and its charge is larger than the exact 
 struct CurrentSynapse{T} <: AbstractSynapseModel
     τ::T
 end
+_parameter_units(::Type{<:CurrentSynapse}) = (; τ = to_time)
 CurrentSynapse(; τ) = CurrentSynapse(float(to_time(τ)))
+_takes(::CurrentSynapse) = current_weight
 export CurrentSynapse
 
 """
@@ -63,6 +68,7 @@ postsynaptic membrane potential (a voltage jump), with no synaptic time constant
 classic Brunel (2000) synapse, where the weight IS the PSP amplitude.
 """
 struct DeltaSynapse <: AbstractSynapseModel end
+_takes(::DeltaSynapse) = voltage_weight
 export DeltaSynapse
 
 """
@@ -81,10 +87,9 @@ struct ConductanceSynapse{T} <: AbstractSynapseModel
     τ::T
     Erev::T
 end
-function ConductanceSynapse(; τ, Erev)
-    t, e = _promote_float(to_time(τ), to_voltage(Erev))
-    return ConductanceSynapse(t, e)
-end
+_parameter_units(::Type{<:ConductanceSynapse}) = (; τ = to_time, Erev = to_voltage)
+ConductanceSynapse(; τ, Erev) = ConductanceSynapse(_promote_float(_plain(ConductanceSynapse, (; τ, Erev))...)...)
+_takes(::ConductanceSynapse) = conductance_weight
 export ConductanceSynapse
 
 @inline synapse_decay(s::ConductanceSynapse, dt) = exp(-dt / s.τ)
@@ -106,8 +111,10 @@ struct DualExpSynapse{T} <: AbstractSynapseModel
     τd::T
     Erev::T
 end
+_parameter_units(::Type{<:DualExpSynapse}) = (; τr = to_time, τd = to_time, Erev = to_voltage)
+_takes(::DualExpSynapse) = conductance_weight
 function DualExpSynapse(; τr, τd, Erev)
-    r, d, e = _promote_float(to_time(τr), to_time(τd), to_voltage(Erev))
+    r, d, e = _promote_float(_plain(DualExpSynapse, (; τr, τd, Erev))...)
     r == d && throw(ArgumentError("DualExpSynapse requires τr ≠ τd (got τr = τd = $r); use an alpha synapse for equal time constants"))
     return DualExpSynapse(r, d, e)
 end
@@ -134,8 +141,10 @@ struct FrozenDualExpSynapse{T} <: AbstractSynapseModel
     τd::T
     Erev::T
 end
+_parameter_units(::Type{<:FrozenDualExpSynapse}) = _parameter_units(DualExpSynapse)
+_takes(::FrozenDualExpSynapse) = conductance_weight
 function FrozenDualExpSynapse(; τr, τd, Erev)
-    r, d, e = _promote_float(to_time(τr), to_time(τd), to_voltage(Erev))
+    r, d, e = _promote_float(_plain(FrozenDualExpSynapse, (; τr, τd, Erev))...)
     r == d && throw(ArgumentError("FrozenDualExpSynapse requires τr ≠ τd (got τr = τd = $r); use an alpha synapse for equal time constants"))
     return FrozenDualExpSynapse(r, d, e)
 end

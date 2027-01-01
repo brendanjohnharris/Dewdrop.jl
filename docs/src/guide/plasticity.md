@@ -28,7 +28,8 @@ Two per-neuron eligibility traces decay exponentially between spikes: a presynap
 
 Because the traces decay at `τplus`/`τminus`, the effective increments are `Aplus·exp(-|Δt|/τplus)`
 and `Aminus·exp(-|Δt|/τminus)` in the spike-time difference `Δt`. Every weight is clamped to
-`[wmin, wmax]` after each update. `τplus`/`τminus` accept `Unitful` times.
+`[wmin, wmax]` after each update. `Aplus`, `Aminus`, `wmin`, and `wmax` are in the unit of
+the weights. All of them take [`Unitful` quantities](units.md).
 
 The bounds are infinite by default, but the delay ring of the projection has a fixed range. [`init`](@ref)
 therefore narrows wider bounds to the largest weight that the ring can hold on all synapses of a neuron at

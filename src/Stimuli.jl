@@ -31,12 +31,13 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = error("$(nameof(S)) must d
 # (the derivative of a dual number).
 @inline _narrow(::Type{Float32}, y::Union{Float64, Signed, Unsigned, Rational}) = Float32(y)     # not `false`, no contribution
 @inline _narrow(::Type, y) = y
-@inline _current(s, x) = _narrow(typeof(x.dt), stim_current(s, x))
-@inline _kick(s, x) = _narrow(typeof(x.dt), stim_kick(s, x))
-@inline _noise(s, x) = _narrow(typeof(x.dt), stim_noise(s, x))
+# A function of time may return a value with a unit, which is stripped here; for a plain number that does nothing.
+@inline _current(s, x) = _narrow(typeof(x.dt), to_current(stim_current(s, x)))
+@inline _kick(s, x) = _narrow(typeof(x.dt), to_voltage(stim_kick(s, x)))
+@inline _noise(s, x) = _narrow(typeof(x.dt), to_voltage(stim_noise(s, x)))
 @inline function _conductance(s, x)
     g, i = stim_conductance(s, x)
-    return _narrow(typeof(x.dt), g), _narrow(typeof(x.dt), i)
+    return _narrow(typeof(x.dt), to_conductance(g)), _narrow(typeof(x.dt), to_current(i))
 end
 
 # * point-filtered tuple unrolls (compile-time, Base.tail)
@@ -254,7 +255,8 @@ _upload_f(arch::CPU, a::AbstractArray) = on_architecture(arch, a)
 An external input current evaluated LIVE at every step from `f(t)` (space-uniform), `f(i, t)` (per neuron
 `i` at simulation time `t`), or `f(i, t, b)` (also per member `b` of a batch; 1 in a single run), folded into
 `itot`. The time has the number type of the network. For example, `f(t::Float32)` works in a `Float32` network
-and `f(t::Float64)` alone raises a `MethodError` there. For untyped arguments Dewdrop picks the first available
+and `f(t::Float64)` alone raises a `MethodError` there. It is a plain number of ms; the value of `f`
+may have a unit. For untyped arguments Dewdrop picks the first available
 form in the order `f(i, t)`, `f(t)`, `f(i, t, b)`. An optional third argument or `f(args...)` gets no member.
 Keep `f` pure and stateless. It may use numbers and arrays. A network built for the GPU copies those that `f`
 captures to the device (write `f` in a `let` block or a function, since it does not capture global variables; a
@@ -297,9 +299,9 @@ struct FunctionalConductance{F, T} <: AbstractStimulus
     f::F
     Erev::T
 end
-FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(Erev))
+FunctionalConductance(f; Erev) = FunctionalConductance(_lift_it(f), float(to_voltage(Erev)))
 stim_point(::Type{<:FunctionalConductance}) = Val(:conductance)
-@inline stim_conductance(c::FunctionalConductance, x) = (g = _call_it(c.f, x); (g, g * c.Erev))
+@inline stim_conductance(c::FunctionalConductance, x) = (g = to_conductance(_call_it(c.f, x)); (g, g * c.Erev))
 export FunctionalConductance
 
 # * TimedArray (tabulated, indexed by step)
@@ -313,21 +315,25 @@ for recorded / tabulated signals; for closed-form signals prefer [`FunctionalCur
 """
 struct TimedArray{P, A} <: AbstractStimulus
     data::A
+    given::WeightKind     # of kicks, whose unit depends on the synapse that they pass through, if any
 end
+TimedArray{P, A}(data) where {P, A} = TimedArray{P, A}(data, any_weight)
+_given(ta::TimedArray) = ta.given
 function TimedArray(data; as::Symbol = :current)
     # unchecked, `as` becomes a type parameter matching no application point, so the stimulus is a
     # silent no-op (a misspelling contributes nothing and raises nothing)
     as in (:current, :kick) ||
         throw(ArgumentError("TimedArray `as` must be :current or :kick (got :$as)"))
-    return TimedArray{as, typeof(data)}(data)
+    plain = as === :kick ? to_weight(data) : to_current(data)
+    return TimedArray{as, typeof(plain)}(plain, as === :kick ? _weight_kind(data) : any_weight)
 end
-Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d))
+Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d, ta.given))
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline _timed_read(data::AbstractVector, i, n) = @inbounds data[n + 1]     # step n (0-based) → 1-based slot
 @inline _timed_read(data::AbstractMatrix, i, n) = @inbounds data[i, n + 1]
 @inline stim_current(ta::TimedArray{:current}, x) = _timed_read(ta.data, x.i, x.n)
 @inline stim_kick(ta::TimedArray{:kick}, x) = _timed_read(ta.data, x.i, x.n)
-stim_upload(ta::TimedArray{P}, arch) where {P} = (d = on_architecture(arch, ta.data); TimedArray{P, typeof(d)}(d))
+stim_upload(ta::TimedArray{P}, arch) where {P} = (d = on_architecture(arch, ta.data); TimedArray{P, typeof(d)}(d, ta.given))
 _check_table(what, table) = ndims(table) ≤ 2 || throw(
     ArgumentError(
         "$what is an array of size $(size(table)), but a table has at most one row per neuron and one column per step; " *
@@ -352,7 +358,7 @@ export TimedArray
 @inline _rate_at(r::Number, x) = r
 @inline _rate_at(r::AbstractVector, x) = @inbounds r[x.i]
 @inline _rate_at(r::AbstractMatrix, x) = @inbounds r[x.i, x.n + 1]
-@inline _rate_at(r, x) = _call_it(r, x)                          # a lifted rate function
+@inline _rate_at(r, x) = to_rate(_call_it(r, x))                          # a lifted rate function
 
 """
     InhomogeneousPoisson(rate; weight, seed = 0)
@@ -372,11 +378,14 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     rate::R
     weight::W
     seed::UInt64
+    given::WeightKind
 end
+InhomogeneousPoisson(rate, weight, seed) = InhomogeneousPoisson(rate, weight, seed, any_weight)
 function InhomogeneousPoisson(rate; weight, seed = 0)
-    r = rate isa Number ? float(rate) : rate isa AbstractArray ? rate : _lift_it(rate)
-    return InhomogeneousPoisson(r, float(weight), domain_seed(seed, DOMAIN_INHOMPOISSON))
+    r = rate isa Number ? float(to_rate(rate)) : rate isa AbstractArray ? to_rate(rate) : _lift_it(rate)
+    return InhomogeneousPoisson(r, float(to_weight(weight)), domain_seed(seed, DOMAIN_INHOMPOISSON), _weight_kind(weight))
 end
+_given(d::InhomogeneousPoisson) = d.given
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
 @inline _poisson_mean(rate, dt) = _narrow(typeof(dt), _primal(rate)) * dt
 @inline stim_kick(d::InhomogeneousPoisson, x) =
@@ -421,7 +430,7 @@ stim_upload(s::_LiveInput, arch) = _move_input(x -> _upload_f(arch, x), s, "Adap
 A linear ramp from `from` (at `t0`) to `to` (at `t1`), flat outside `[t0, t1]`.
 """
 function ramp(; t1, to, t0 = 0, from = 0)
-    t0, t1, from, to = _promote_float(t0, t1, from, to)
+    t0, t1, from, to = _promote_float(to_time(t0), to_time(t1), to_current(from), to_current(to))
     t1 == t0 && return step_input(; amplitude = to, t0, base = from)      # zero width: a step, not 0/0
     return FunctionalCurrent(t -> from + (to - from) * clamp((t - t0) / (t1 - t0), zero(t), oneunit(t)))
 end
@@ -433,17 +442,18 @@ A step from `base` to `amplitude` at time `t0`. The first simulation step with `
 or before it by no more than rounding (in `Float32`, about 2e-7 of the time) or 1e-3 of a step.
 """
 function step_input(; amplitude, t0 = 0, base = 0)
-    amplitude, t0, base = _promote_float(amplitude, t0, base)
+    amplitude, t0, base = _promote_float(to_current(amplitude), to_time(t0), to_current(base))
     return FunctionalCurrent(_Jumps((s, δ) -> ifelse(s < -δ, base, amplitude), t0))
 end
 
 """
     sinusoid(; amplitude, freq, phase = 0, offset = 0) -> FunctionalCurrent
 
-A sinusoid `offset + amplitude·sin(2π·freq·t + phase)` (`freq` in Hz when `t` is in seconds).
+A sinusoid `offset + amplitude·sin(2π·freq·t + phase)`, with `freq` in kHz since `t` is in ms: 10 Hz is `0.01`, or
+`10u"Hz"` with `Unitful`. The `phase` is in radians, or in degrees as `90u"°"`.
 """
 function sinusoid(; amplitude, freq, phase = 0, offset = 0)
-    amplitude, freq, phase, offset = _promote_float(amplitude, freq, phase, offset)
+    amplitude, freq, phase, offset = _promote_float(to_current(amplitude), to_rate(freq), to_number(phase), to_current(offset))
     return FunctionalCurrent(t -> offset + amplitude * sin(2 * oftype(t, π) * freq * t + phase))
 end
 
@@ -454,7 +464,8 @@ A periodic train of rectangular pulses of height `amplitude` and duration `width
 at `t0` (value `base` between pulses). Edges are placed as in [`step_input`](@ref).
 """
 function pulses(; amplitude, period, width, t0 = 0, base = 0)
-    amplitude, period, width, t0, base = _promote_float(amplitude, period, width, t0, base)
+    amplitude, period, width, t0, base =
+        _promote_float(to_current(amplitude), to_time(period), to_time(width), to_time(t0), to_current(base))
     return FunctionalCurrent(
         _Jumps(t0) do s, δ
             p = mod(max(s, zero(s)), period)

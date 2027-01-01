@@ -9,9 +9,9 @@
 An external input that arrives through a synapse. Each step evaluates `stimulus` once per neuron in `targets`.
 The `synapse` turns that weight into a conductance, a current, or a voltage jump, with its own decay and
 reversal potential. The `stimulus` is one that would otherwise kick the voltage: a [`PoissonDrive`](@ref), an
-[`InhomogeneousPoisson`](@ref), a [`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`. Its values are plain
-numbers in the unit of the synapse's weights, converted to the float type of the neurons. Give a weight without a unit:
-a [`PoissonDrive`](@ref) reads one with a unit as a voltage.
+[`InhomogeneousPoisson`](@ref), a [`FunctionalKick`](@ref), or a `TimedArray(data; as = :kick)`. Its values are in the
+unit of the synapse's weights, such as pA for a [`CurrentSynapse`](@ref), and are converted to the float type of the
+neurons.
 
 Attach it with [`drive!`](@ref), or give it to a [`DewdropNetwork`](@ref) as a `projection`.
 
@@ -49,6 +49,7 @@ end
 export SynapticInput
 
 is_source_synapse(::SynapticInput) = true
+_given(s::SynapticInput) = _given(s.stimulus)
 _upload_projection(p::Projection{<:SynapticInput}, arch) =
     Projection(SynapticInput(p.synapse.synapse, stim_upload(p.synapse.stimulus, arch), p.synapse.targets), p.conn, p.plasticity)
 
@@ -80,10 +81,13 @@ _step_limit(s::SynapticInputState, nsteps) = _step_limit(s.stimulus, nsteps)
 _check_rates(s::SynapticInputState, columns, dt) = _check_rates(s.stimulus, columns, dt)
 
 # Only targets take part. Even adding zero to a non-target can change the sign of its voltage or current.
-@inline _arriving(stimulus, x) = oftype(x.v, stim_kick(stimulus, x))
+struct _Arriving{kind} end                                 # the kind of weight that the synapse takes, for values with a unit
+Base.broadcastable(f::_Arriving) = (f,)                 # as a `_StimStep`
+@inline _Arriving(s::SynapticInputState) = _Arriving{_takes(_transmission(s).model)}()
+@inline (::_Arriving{kind})(stimulus, x) where {kind} = oftype(x.v, _to_kind(kind, stim_kick(stimulus, x)))
 @inline function _syn_one(s::SynapticInputState, x, vj, gtot, itot)
     x.i in s.targets || return (vj, gtot, itot)
-    return _syn_one(s.inner, x, vj, gtot, itot, _arriving(s.stimulus, x))
+    return _syn_one(s.inner, x, vj, gtot, itot, _Arriving(s)(s.stimulus, x))
 end
 
 @inline _transmission(s::SynapticInputState) = s.inner
@@ -91,7 +95,7 @@ end
 @inline function _arrivals(s, integ)
     step = _StimStep(integ, s.stimulus)
     V = view(integ.state.state.V, s.targets)
-    return Base.broadcasted(_stim_at, _arriving, step, V, s.targets)
+    return Base.broadcasted(_stim_at, _Arriving(s), step, V, s.targets)
 end
 @inline _target_views(acc, r) = map(a -> view(a, r), acc)
 @inline function _deliver_to!(s::SynapticInputState, acc, integ)

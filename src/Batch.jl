@@ -171,6 +171,7 @@ BatchedModel(base, params) = BatchedModel(base, params, _custom(_scalar(base)) ?
 Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
 statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
+_state_unit(bm::BatchedModel, var) = _state_unit(bm.base, var)
 _resting(bm::BatchedModel) = _resting(bm.base)
 
 # Member values take precedence over per-neuron values, including at the initial voltage.
@@ -449,7 +450,8 @@ Base.@constprop :aggressive function _batched_init(
                 "Give each member its own model (`batch([nets…])`, with mode = :multirun), or merge groups of one model type into a `Heterogeneous` model"
         )
     )
-    model = !swept ? prob.model : BatchedModel(prob.model, map(a -> a isa Number ? fill(a, B) : a, model_overrides))
+    model = !swept ? prob.model :
+        BatchedModel(prob.model, map(a -> a isa Number ? fill(a, B) : a, _plain(typeof(prob.model), model_overrides)))
     _check_batched_model(model, N, B)
     swept && (model = BatchedModel(model.base, on_architecture(arch, model.params), model.make))
     state = batched_population(arch, model, N, B)
@@ -536,12 +538,13 @@ struct BatchedSolution{ST, C, T, R, SP}
     batch::Int
     record::R
     subpops::SP       # named-subpopulation registry (host metadata), as on DewdropSolution
+    units::Dict{Symbol, Union{Nothing, Symbol}}     # as on DewdropSolution
 end
 function BatchedSolution(integ::BatchedIntegrator)
     return BatchedSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), integ.batch, map(_result, integ.monitors),
-        integ.subpops,
+        _covered_tspan(integ), integ.batch, map(m -> _result(m, integ), integ.monitors),
+        integ.subpops, _state_units(integ),
     )
 end
 export BatchedSolution
