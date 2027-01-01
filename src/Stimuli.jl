@@ -502,7 +502,8 @@ function WhiteNoise(σ::AbstractVector; seed = nothing)
     values = to_noise(σ)
     eltype(values) <: Real || all(x -> x isa Real, values) ||
         throw(ArgumentError("WhiteNoise(σ) needs a number in mV/√ms for each neuron. Use 0 for a neuron without noise."))
-    isconcretetype(eltype(values)) || (values = mapreduce(typeof, promote_type, values; init = Bool).(values))     # a step cannot mix types
+    isconcretetype(eltype(values)) ||                                 # a step cannot mix types
+        (values = convert(AbstractVector{mapreduce(typeof, promote_type, values; init = Bool)}, values))
     return _white_noise(eltype(values) <: AbstractFloat ? values : float.(values), seed)
 end
 function WhiteNoise(σ; seed = nothing)

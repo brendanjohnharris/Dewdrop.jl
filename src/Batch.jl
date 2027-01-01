@@ -173,6 +173,7 @@ statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
 _state_unit(bm::BatchedModel, var, neurons = Colon()) = _state_unit(bm.base, var, neurons)
 _check_state(bm::BatchedModel) = _check_state(bm.base)
+_plain_model(bm::BatchedModel) = _plain_model(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
 
 # Member values take precedence over per-neuron values, including at the initial voltage.

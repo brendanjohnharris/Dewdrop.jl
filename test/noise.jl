@@ -278,6 +278,11 @@ end
         @test_throws r"time constant of NoTau.*_tau" start(build(drive!(groups(), :I, WhiteNoise(1))))
         @test start(build(drive!(groups(), :E, WhiteNoise(1)))).n == 0
     end
+    # every mode of a batch, also where the members have parameters of their own
+    noisy(R) = DewdropNetwork(LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R, tref = 0.0), 2; input = 1.0, tspan = (0, 1), noise = WhiteNoise(1.0))
+    for mode in (:fused, :multirun, :block)
+        @test solve(batch([noisy(1.0), noisy(2.0)]), FixedStep(1.0); mode).mode === mode
+    end
     shown = sprint(show, MIME"text/plain"(), DewdropNetwork(m, 1000; input = 0.0, tspan = (0, 1), noise = WhiteNoise(ones(1000))))
     @test occursin("noise  WhiteNoise", shown) && length(shown) < 1000
 end

@@ -15,13 +15,14 @@
     return s * draw_normal(typeof(dt), w.seed, x.n, neuron, x.stream)
 end
 
+_plain_model(m) = _scalar(m)       # see also Batch.jl
 # The increment scales with the membrane time constant, so every model that the noise reaches needs one.
 function _check_noise(prob)
     for s in (_opt_stim(prob.noise)..., prob.stimuli...)
         _untargeted(s) isa WhiteNoise || continue
         reached = s isa _Targeted ? s.targets : 1:prob.n
         for (model, rows) in _cell_groups(prob.model, 1:prob.n)
-            m = _scalar(model)
+            m = _plain_model(model)
             isdisjoint(rows, reached) || applicable(_tau, m) || throw(
                 ArgumentError("WhiteNoise needs the membrane time constant of $(nameof(typeof(m))) in ms. Define `Dewdrop._tau(m::$(nameof(typeof(m))))`, or drive other populations alone.")
             )
