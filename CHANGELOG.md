@@ -43,6 +43,9 @@ All notable changes to Dewdrop.jl are documented here.
   `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
   a function `f(i, t, b)` of the member `b` of a batch (1 in a single run).
+- `WhiteNoise(σ)` takes a vector of strengths or a function `σ(t)`, `σ(i, t)`, or `σ(i, t, b)`.
+  `drive!` and `stimulate!` can target a population with `WhiteNoise` or `PoissonDrive`, as in
+  `drive!(nb, :E, WhiteNoise(0.67))`. Strengths count from 1 in the population (#58).
 - `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
   kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
   `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus without a `seed` gets a seed of its own, so that
@@ -94,6 +97,9 @@ All notable changes to Dewdrop.jl are documented here.
 - `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).
+- Repeated calls to `drive!` for the whole network add their inputs. Only the last drive used to run. In a
+  builder, several `WhiteNoise`, `PoissonDrive`, or `InhomogeneousPoisson` inputs without a `seed` draw
+  independently. They used to draw alike. The first keeps its draws (#58).
 - A `SynapticInput` evaluates its stimulus once per neuron and step, and no longer twice for a dual-exponential
   synapse on `Serial` and `Turbo` (#22).
 - `@neuron` defines `Dewdrop.threshold_voltage` for a threshold such as `V ≥ Vθ`, so these models train without a

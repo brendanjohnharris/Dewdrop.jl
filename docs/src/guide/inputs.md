@@ -51,6 +51,33 @@ DewdropNetwork(m, 100; input = 0.0, tspan = (0.0, 1.0),
                noise = WhiteNoise(2e-3; seed = 2))
 ```
 
+Give [`WhiteNoise`](@ref) one strength in mV/√ms or a vector with one strength per neuron.
+Zero turns off the noise for that neuron. Changing one strength leaves every other neuron's draws unchanged.
+
+```julia
+DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 100.0), noise = WhiteNoise([0.67, 0.95, 0.0]))
+```
+
+Both [`drive!`](@ref) and [`stimulate!`](@ref) take a population name for `WhiteNoise` and
+`PoissonDrive`. Omit the name or use `:all` for the whole network. Repeated calls add their inputs.
+
+```julia
+nb = network(m, 80, 20; tspan = (0.0, 100.0))
+drive!(nb, :E, WhiteNoise(0.67))
+stimulate!(nb, :I, WhiteNoise(0.95))
+sol = solve(build(nb), FixedStep(0.1))
+```
+
+A strength vector for `:I` here has 20 entries. A function for `σ` takes the arguments of a
+[`FunctionalCurrent`](@ref), with `i` counting from 1 in the target population. For example, use
+`WhiteNoise((i, t) -> 0.1 * i)` for a gradient or `WhiteNoise((i, t, b) -> 0.5 * b)` for a different
+strength per [batch member](batching.md). A function of one argument gets the time in ms.
+
+The draw uses the neuron's index in the whole network. In a builder, two `WhiteNoise` or two Poisson inputs
+without a `seed` draw independently. Give both the same seed to share draws on neurons they have in common.
+Inputs listed in `stimuli` of a [`DewdropNetwork`](@ref) keep the seeds they have, so give those different ones.
+Noise and Poisson events are independent even with the same seed.
+
 ## Time-varying inputs
 
 A time-varying stimulus lets the network *respond* to a signal. Below, a single [`sinusoid`](@ref)
@@ -258,11 +285,11 @@ DewdropNetwork(m, N; input = fill(0.1, N), tspan = tspan,
   RNG keyed by `(seed, step, neuron)`, so a run is bit-for-bit reproducible across threads, backends and
   devices. In a [batched](@ref "Batching and ensembles") run each column draws from its own stream (independent
   ensemble members); a shared stream reproduces the draws of the scalar run exactly.
-- **GPU.** Array-backed stimuli (vector `ConstantCurrent`, `TimedArray`, matrix/vector
+- **GPU.** Array-backed stimuli (vector `ConstantCurrent` and `WhiteNoise`, `TimedArray`, matrix/vector
   `InhomogeneousPoisson`, `SpikeSourceArray`) move to the run architecture automatically, as do the arrays captured by
   the function of a `FunctionalCurrent` and its like. The device gets a copy, so later changes to the host array have no
   effect; on the CPU the function keeps the array itself.
 - **Validation.** Shapes are checked against `(N, nsteps)` at `init`, so a too-short `TimedArray`, or a
-  current or rate array of the wrong size, raises a clear error before the run. So does a [`PoissonDrive`](@ref) or
+  current, noise, or rate array of the wrong size, raises a clear error before the run. So does a [`PoissonDrive`](@ref) or
   [`InhomogeneousPoisson`](@ref) with a mean, `rate · dt`, of 700 or more events per step, unless its rate is a
   function.

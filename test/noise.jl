@@ -97,6 +97,144 @@ end
     @test isapprox(vars[1], vars[2]; rtol = 0.08)   # dt-invariance (selects OU over EM)
 end
 
+@testitem "WhiteNoise scales the same draw for each neuron" tags = [:fast] begin
+    m = LIF(; τ = 20.0f0, EL = -70.0f0, Vθ = -50.0f0, Vr = -60.0f0, R = 1.0f0, tref = 2.0f0)
+    alg = FixedStep(0.1)
+    net(; kw...) = DewdropNetwork(m, 3; input = 18, tspan = (0, 500), kw...)
+    V(p; backend = Fused()) = solve(p, alg; backend, record = (; V = Trace(:V)), progress = false).record.V.data
+    noise(σ) = WhiteNoise(σ; seed = 42)
+    ref = V(net(; noise = noise(1.7)))
+    @test isequal(V(net(; noise = noise(fill(1.7, 3)))), ref)
+    @test isequal(V(net(; noise = noise(t -> 1.7))), ref)
+    varied = net(; stimuli = noise([1.7, 0, 0.5]))
+    v = V(varied)
+    @test isequal(V(net(; noise = noise(Real[1.7, 0, 0.5]))), v)
+    @test isequal(v[1, :], ref[1, :])
+    @test isequal(v[2, :], V(net())[2, :])
+    @test isequal(v[3, :], V(net(; noise = noise(0.5)))[3, :])
+    for backend in (Serial(), Fused(), Differentiable())
+        @test isequal(V(varied; backend), v)
+        g = init(varied, alg; backend)
+        step!(g)
+        @test @allocated(step!(g)) == 0
+    end
+    for bad in (net(; noise = noise(ones(2))), net(; stimuli = noise(ones(4)))), batch in (nothing, 2)
+        @test_throws r"WhiteNoise.*length 3" init(bad, alg; batch)
+    end
+    @test_throws r"WhiteNoise.*vector" WhiteNoise(ones(3, 2))
+    @test_throws r"WhiteNoise.*number" WhiteNoise([0.5, missing])
+end
+
+@testitem "population strengths give each neuron the variance σ²τ/2" setup = [Noise] begin
+    lif(τ) = LIF(; τ, EL = -70.0, Vθ = Inf, Vr = -60.0, R = 1.0, tref = 0.0)
+    nb = network(; tspan = (0, 500_000))
+    population!(nb, :E, lif(20.0), 2)
+    population!(nb, :I, lif(10.0), 2)
+    drive!(nb, :E, WhiteNoise(0.67; seed = 3))
+    stimulate!(nb, :I, WhiteNoise([0.95, 0.4]; seed = 3))
+    τ, σ = [20, 20, 10, 10], [0.67, 0.67, 0.95, 0.4]
+    ref = DewdropNetwork(Heterogeneous(lif(20.0); τ), 4; input = 0, noise = WhiteNoise(σ; seed = 3), tspan = nb.tspan)
+    V(p) = solve(p, FixedStep(5.0); record = (; V = Trace(:V)), progress = false).record.V.data
+    v = V(freeze(nb))
+    @test isequal(v, V(ref))
+    for i in eachindex(τ)
+        _, variance = _meanvar(view(v, i, 101:size(v, 2)))
+        @test variance ≈ σ[i]^2 * τ[i] / 2 rtol = 0.05
+    end
+    stimulate!(nb, :I, WhiteNoise(ones(4)))
+    @test_throws r"WhiteNoise.*length 2" init(build(nb), FixedStep(5.0))
+    @test_throws ":X" build(drive!(nb, :X, WhiteNoise(1)))
+end
+
+@testitem "repeated drives add, with independent draws by default" tags = [:fast] setup = [Noise] begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = Inf, Vr = 0.0, R = 1.0, tref = 0.0)
+    start() = network(m, 2, 2; tspan = (0, 1))
+    V(p) = solve(p, FixedStep(1.0); progress = false).state.state.V
+    direct(w; stimuli = ()) = DewdropNetwork(m, 4; input = 0.0, tspan = (0, 1), noise = w, stimuli)
+    w = WhiteNoise(1)
+    nb = drive!(start(), w)
+    first = V(direct(w))
+    @test V(build(nb)) == first
+    stimulate!(nb, :I, w)
+    both = V(build(nb))
+    @test both[1:2] == first[1:2]
+    @test all(both[3:4] .!= 2 .* first[3:4])
+    @test both == V(build(nb))
+    @test V(direct(w; stimuli = w)) ≈ 2 .* first              # by hand nobody chooses another seed
+    zero_seed = WhiteNoise(1; seed = 0)
+    @test V(build(drive!(drive!(start(), zero_seed), zero_seed))) ≈ 2 .* first
+    varying = InhomogeneousPoisson(10; weight = 1)
+    @test V(build(stimulate!(stimulate!(start(), varying), varying))) != 2 .* V(build(stimulate!(start(), varying)))
+
+    # Shared draws add amplitudes. Independent draws add variances.
+    same = WhiteNoise(1; seed = 8)
+    @test V(build(drive!(drive!(start(), same), :all, same))) == V(direct(WhiteNoise(2; seed = 8)))
+    @test V(direct(same; stimuli = w)) == V(direct(same)) + first
+    n = 20_000
+    draws = V(build(drive!(drive!(population!(network(; tspan = (0, 1)), :all_of_them, m, n), w), w)))
+    @test last(_meanvar(draws)) ≈ m.τ * (1 - exp(-2 / m.τ)) rtol = 0.04
+
+    d = PoissonDrive(; rate = 10, weight = 1, seed = 2)
+    kick = V(build(drive!(start(), d)))
+    @test all(>(0), kick)
+    @test V(build(drive!(start(), :I, d))) == [0, 0, kick[3], kick[4]]
+    @test V(build(drive!(drive!(start(), d), d))) == 2 .* kick
+    p = PoissonDrive(; rate = 10, weight = 1)
+    @test V(build(drive!(drive!(start(), p), p))) != 2 .* V(build(drive!(start(), p)))
+    @test_throws "700" init(build(drive!(start(), :E, PoissonDrive(; rate = 700, weight = 1))), FixedStep(1.0))
+    @test_throws r"stimulate!.*Use" stimulate!(start(), :E, ConstantCurrent(1))
+end
+
+@testitem "noise strengths use the population index and the batch member" begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 10.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    alg = FixedStep(0.1)
+    tspan = (0, 100)
+    nb = network(m, 2, 2; tspan)
+    drive!(nb, :E, WhiteNoise([0.5, 1]; seed = 7))
+    stimulate!(nb, :I, WhiteNoise((i, t, b) -> i * b; seed = 7))
+    net = build(nb)
+    own(b) = DewdropNetwork(m, 4; tspan, input = 0, noise = WhiteNoise([0.5, 1, b, 2b]; seed = 7))
+    V(sol) = sol.record.V.data
+    record = (; V = Trace(:V))
+    for mode in (:shared, :fused, :block, :multirun)
+        bs = solve(batch([net, net]), alg; mode, streams = [0, 0], record, progress = false)
+        for b in 1:2
+            v = mode === :multirun ? V(bs.raw[b]) : mode === :block ? V(bs.raw)[(4b - 3):4b, :] : V(bs.raw)[:, b, :]
+            @test isequal(v, V(solve(own(b), alg; record, progress = false)))
+        end
+    end
+end
+
+@testitem "noise vectors and functions with units on a device" setup = [Noise] begin
+    using GPUArrays
+    using Unitful
+
+    struct NoiseDevice <: Dewdrop.AbstractArchitecture end
+    Dewdrop.array_type(::NoiseDevice) = JLArray
+
+    params = (; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    model = MultiModel((LIF(; params...), AdaptLIF(; params..., a = 0.1, b = 1.0, τw = 100.0)), (2, 2))
+    alg = FixedStep(0.1)
+    net(σ, arch = CPU()) = DewdropNetwork(model, 4; input = 16, tspan = (0, 10), noise = WhiteNoise(σ), arch)
+    σ = collect(1.0:4.0)
+    ref = solve(net(σ .* 1000u"μV/ms^(1//2)"), alg; batch = 2, progress = false).state.state.V
+    @test_throws Unitful.DimensionError WhiteNoise([1, 2] .* u"mV")
+    GPUArrays.allowscalar(false)
+    try
+        for make in (identity, a -> (i, t) -> a[i] * u"mV/ms^(1//2)")
+            a = copy(σ)
+            s = make(a)
+            runs = (init(net(s, NoiseDevice()), alg; batch = 2), adapt(JLArray, init(net(s), alg; batch = 2)))
+            fill!(a, 0)   # both runs must use the device copy
+            for g in runs
+                @test isequal(Array(solve!(g).state.state.V), ref)
+            end
+        end
+    finally
+        GPUArrays.allowscalar(true)
+    end
+end
+
 @testitem "WhiteNoise: off ≡ no-noise; reproducible; raises rate" tags = [:fast] setup = [Noise] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     dt, tend = 0.1, 500.0

@@ -177,7 +177,7 @@ function _network(
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
-    foreach(_check_stimulus, _opt_stim(noise))
+    noise === nothing || (noise = stim_upload(_check_stimulus(noise), arch))
     for s in (_opt_stim(drive)..., _opt_stim(noise)..., stim...)
         _check_kind(_given(s), voltage_weight, s, "the voltage of the neurons")
     end

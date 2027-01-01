@@ -167,7 +167,7 @@ export ConstantCurrent
 
 # * init-time hooks: device upload + shape validation
 # Two optional per-stimulus hooks the engine applies once (upload at network construction, validate at init),
-# defaulting to no-ops (`drive`/`noise` and any isbits stimulus need neither): `stim_upload` moves a
+# defaulting to no-ops: `stim_upload` moves a
 # stimulus's backing arrays to the run architecture (mirrors `on_architecture(arch, input)`); `stim_validate`
 # checks its shapes against the run's `(N, nsteps, dt)`. Applied across a stimulus tuple by the `_*_stimuli`.
 stim_upload(s, arch) = s
@@ -476,12 +476,57 @@ _columns(
 ) = view(parent(a), js, :)
 _step_limit(d::InhomogeneousPoisson{<:AbstractMatrix}, nsteps) = size(d.rate, 2)
 export InhomogeneousPoisson
+
+"""
+    WhiteNoise(σ; seed = nothing)
+
+Add an independent Gaussian increment to each neuron's membrane potential at each step.
+Give the strength `σ` in mV/√ms, as a number, a vector with one entry per neuron, or a function
+`σ(t)`, `σ(i, t)`, or `σ(i, t, b)` as in [`FunctionalCurrent`](@ref). With `Unitful`, write
+`WhiteNoise([0.67, 0.95] .* u"mV/ms^(1//2)")`. For a constant strength, the stationary variance of
+a subthreshold [`LIF`](@ref) neuron without synapses is `σ²τ/2` at any step size.
+
+The seed, step, neuron index in the network, and batch stream determine the draw. Two noises with the
+same seed share their draws on the neurons they have in common. Without a `seed`, a noise draws as with
+`seed = 0`, unless a builder gives it a seed of its own (see [`stimulate!`](@ref)). A [`PoissonDrive`](@ref)
+with the same seed stays independent.
+"""
+struct WhiteNoise{T} <: AbstractStimulus
+    σ::T
+    seed::UInt64
+    seeded::Bool          # as in `PoissonDrive`
+end
+_white_noise(σ, seed) = WhiteNoise(σ, domain_seed(something(seed, 0), DOMAIN_NOISE), seed !== nothing)
+WhiteNoise(σ::Number; seed = nothing) = _white_noise(float(to_noise(σ)), seed)
+function WhiteNoise(σ::AbstractVector; seed = nothing)
+    values = to_noise(σ)
+    eltype(values) <: Number || all(x -> x isa Number, values) ||
+        throw(ArgumentError("WhiteNoise(σ) needs a number in mV/√ms for each neuron. Use 0 for a neuron without noise."))
+    return _white_noise(eltype(values) <: AbstractFloat ? values : float.(values), seed)
+end
+function WhiteNoise(σ; seed = nothing)
+    f = _lift_it(σ)
+    f isa _PerMember || !isempty(methods(f, Tuple{Int, Real})) || throw(
+        ArgumentError("WhiteNoise(σ) got $(typeof(σ)). Give a number, a vector of strengths, or a function σ(t), σ(i, t), or σ(i, t, b).")
+    )
+    return _white_noise(f, seed)
+end
+stim_point(::Type{<:WhiteNoise}) = Val(:noise)
+function stim_validate(w::WhiteNoise{<:AbstractVector}, N, nsteps, dt)
+    axes(w.σ, 1) == Base.OneTo(N) || throw(
+        DimensionMismatch("WhiteNoise(σ) got $(length(w.σ)) strengths for $N neurons. Give one number or a vector of length $N indexed from 1.")
+    )
+    return nothing
+end
+export WhiteNoise
+
 _check_live(s::Union{FunctionalCurrent, FunctionalKick, FunctionalConductance}) = _check_time(s.f)
 _check_live(d::InhomogeneousPoisson) = _check_time(d.rate)
+_check_live(w::WhiteNoise) = _check_time(w.σ)
 
 # Every move of a live input, to a device or another number type. It can change the type of the function and so
 # the methods it has; only then is the call form settled again.
-const _LiveInput = Union{_Uniform, FunctionalCurrent, FunctionalKick, FunctionalConductance, InhomogeneousPoisson}
+const _LiveInput = Union{_Uniform, FunctionalCurrent, FunctionalKick, FunctionalConductance, InhomogeneousPoisson, WhiteNoise}
 _settled(old, new) = typeof(new) === typeof(old) || new isa Union{Number, AbstractArray} ? new : _lift_it(new)
 _move_input(move, s, operation) = _move_fields(s, map(x -> _settled(x, move(x)), _fields(s)), operation)
 _move_input(move, u::_Uniform, operation) = (f = move(u.f); typeof(f) === typeof(u.f) ? _Uniform(f) : _lift_it(f))
