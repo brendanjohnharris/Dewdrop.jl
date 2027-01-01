@@ -42,6 +42,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- `Differentiable(; β)` refuses a steepness that is not positive and finite, which gave useless gradients without an error.
+- If the constructor of a model rejects a value of a sweep or a `Heterogeneous` parameter, its own error is shown, not
+  the advice to define `Dewdrop.rebuild`.
 - `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).
@@ -195,6 +198,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- On the CPU, an `Aggregate` of a batch member has the same bits as that of its own run, and the order of its sum no
+  longer depends on the processor. This changes the last digits of floating-point sums and means. A single run takes
+  `MADev`, `Welch`, `SpikeRate`, and `Fano` too, and gives the result of a batch of one (#45).
 - `AdaptLIF`, `AdEx`, and `FNSNeuron` are faster on `Fused`, with the same bits: a step of `AdEx` takes 2.6 instead of
   13.7 ns per neuron on one thread in `Float32`. In `Float64`, all models with a conductance synapse are 2 to 3 times as
   fast. For these models, threads no longer start before they pay (#42).

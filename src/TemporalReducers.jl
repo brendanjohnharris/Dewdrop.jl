@@ -1,5 +1,7 @@
 # * Streaming temporal reducers (M-stream).
-# Consume one (n_out × B) sample per step and accumulate a reduced temporal statistic on-device, so a
+# A vector has an implicit second axis of length one. Both indexing and
+# broadcasting therefore give one column per member, even for a single run.
+# Consume one sample per step and accumulate a reduced temporal statistic on-device, so a
 # long per-(neuron, member) trace is never materialised: not on the host, not on the device. This is
 # the streaming analogue of running a windowed/lag estimator over a fully recorded trace; it needs a fixed
 # ring/segment buffer (O(max lag) or O(nfft)), and only `Fano` a table of its window edges for the run. The
@@ -31,26 +33,37 @@ function StreamingMADev(arch, ::Type{T}, n_out::Integer, B::Integer, lags) where
     return StreamingMADev(ring, acc, on_architecture(arch, lagv), Lring)
 end
 
-# One thread per (neuron, member): store the current sample into its ring slot, then accumulate the
-# absolute increment against each lag's earlier sample. Each thread owns its own ring/acc rows → no races.
-@kernel function _madev_update_kernel!(ring, acc, @Const(xt), @Const(lags), Lring, s)
-    i, b = @index(Global, NTuple)
-    @inbounds begin
-        x = xt[i, b]
-        ring[i, b, mod(s - 1, Lring) + 1] = x          # store x(s); k ≤ maxlag < Lring ⇒ never aliases x(s−k)
-        for li in eachindex(lags)
-            k = lags[li]
-            if s > k
-                acc[i, b, li] += abs(x - ring[i, b, mod(s - k - 1, Lring) + 1])
-            end
+# Visit a column at a time on the CPU so each lag reads consecutive cells.
+# A device thread owns one row of that column. No two threads share a cell.
+@inline function _madev_update!(rows, b, m, xt, s)
+    slot = mod(s - 1, m.Lring) + 1
+    @inbounds for i in rows
+        m.ring[i, b, slot] = xt[i, b]
+    end
+    @inbounds for li in eachindex(m.lags)
+        k = m.lags[li]
+        s > k || continue
+        prev = mod(s - k - 1, m.Lring) + 1
+        for i in rows
+            m.acc[i, b, li] += abs(m.ring[i, b, slot] - m.ring[i, b, prev])
         end
     end
+    return nothing
 end
 
-# Feed the s-th (1-based) recorded sample `xt` (an (n_out × B) view of the engine's selected state).
-function update!(m::StreamingMADev, xt::AbstractMatrix, s::Integer)
-    isempty(xt) && return m                          # an empty group; a GPU cannot launch over nothing
-    _madev_update_kernel!(get_backend(m.acc))(m.ring, m.acc, xt, m.lags, m.Lring, Int(s); ndrange = size(xt))
+@kernel function _madev_update_kernel!(m, @Const(xt), s)
+    i, b = @index(Global, NTuple)
+    _madev_update!(i:i, b, m, xt, s)
+end
+function update!(m::StreamingMADev, xt::AbstractVecOrMat, s::Integer)
+    isempty(xt) && return m      # a GPU cannot launch over an empty group
+    _madev_update_kernel!(get_backend(m.acc))(m, xt, Int(s); ndrange = (size(xt, 1), size(xt, 2)))
+    return m
+end
+function update!(m::StreamingMADev{<:Array}, xt::AbstractVecOrMat, s::Integer)
+    for b in axes(xt, 2)
+        _madev_update!(axes(xt, 1), b, m, xt, s)
+    end
     return m
 end
 
@@ -107,7 +120,20 @@ function _welch_nfft(fs::Real, f_min::Real)
     return nfft
 end
 
+_welch_plan(buf) = isempty(buf) ? nothing : plan_rfft(buf, 1)   # CUFFT has no plan for an empty group
+
+# The plan belongs to the destination device. Only the mean correction H stays on the host.
+function Adapt.adapt_structure(to, m::StreamingWelch)
+    buf = adapt(to, m.buf)
+    return StreamingWelch(
+        buf, adapt(to, m.seg), adapt(to, m.Yr), adapt(to, m.accP2), adapt(to, m.accP1),
+        adapt(to, m.sumr), adapt(to, m.sumr2), adapt(to, m.hann), m.H, _welch_plan(buf),
+        m.nfft, m.overlap, m.nfreq, m.A, m.fs, m.fill, m.nseg
+    )
+end
+
 function StreamingWelch(arch, ::Type{T}, n_out::Integer, B::Integer, fs::Real, f_min::Real) where {T}
+    T <: Union{Float32, Float64} || throw(ArgumentError("Welch requires Float32 or Float64 for the FFT (got $T)"))
     nfft = _welch_nfft(fs, f_min)
     overlap = nfft ÷ 2
     nfreq = nfft ÷ 2 + 1
@@ -125,26 +151,23 @@ function StreamingWelch(arch, ::Type{T}, n_out::Integer, B::Integer, fs::Real, f
     sumr = fill!(allocate(arch, Float64, Int(n_out), Int(B)), 0.0)
     sumr2 = fill!(allocate(arch, Float64, Int(n_out), Int(B)), 0.0)
     hann = on_architecture(arch, hann_h)
-    plan = isempty(buf) ? nothing : plan_rfft(buf, 1)                           # an empty group; CUFFT has no plan for it
+    plan = _welch_plan(buf)
     seg = fill!(allocate(arch, T, nfft, Int(n_out), Int(B)), zero(T))
     Yr = fill!(allocate(arch, Complex{T}, nfreq, Int(n_out), Int(B)), zero(Complex{T}))
-    return StreamingWelch{
-        typeof(buf), typeof(Yr), typeof(accP2), typeof(accP1), typeof(sumr), typeof(hann),
-        typeof(H), typeof(plan), T,
-    }(
+    return StreamingWelch(
         buf, seg, Yr, accP2, accP1, sumr, sumr2, hann, H, plan, nfft, overlap, nfreq, T(A), T(fs), 0, 0
     )
 end
 
 # Feed the s-th recorded sample `xt` ((n_out × B) view of the engine's selected state). Accumulate raw
 # moments every step; on a full segment, batch-rFFT it and accumulate the windowed transform, then slide.
-function update!(m::StreamingWelch, xt::AbstractMatrix, ::Integer = 0)
+function update!(m::StreamingWelch, xt::AbstractVecOrMat, ::Integer = 0)
     m.sumr .+= xt
     m.sumr2 .+= abs2.(xt)
     m.fill += 1
     @inbounds @views m.buf[m.fill, :, :] .= xt
     if m.fill == m.nfft
-        m.seg .= m.buf .* reshape(m.hann, m.nfft, 1, 1)  # Hann-windowed raw segment (into scratch)
+        m.seg .= m.buf .* m.hann  # Hann-windowed raw segment (into scratch)
         isempty(m.seg) || mul!(m.Yr, m.plan, m.seg)      # (nfreq, n_out, B) complex, in place
         m.accP2 .+= abs2.(m.Yr)
         m.accP1 .+= m.Yr
@@ -156,7 +179,7 @@ function update!(m::StreamingWelch, xt::AbstractMatrix, ::Integer = 0)
     return m
 end
 
-# Finalise to a host `(nfreq, n_out, B)` power spectrum, applying the analytic global-mean correction and the
+# Finalise to a host `(n_out, B, nfreq)` power spectrum, applying the analytic global-mean correction and the
 # `_periodogram`/`_powerspectrum`/`powerspectrum` Parseval normalisation. All host-side over small arrays.
 function result(m::StreamingWelch, nseen::Integer)
     m.nseg ≥ 1 || throw(ArgumentError("StreamingWelch: no complete segments (nseen = $nseen < nfft = $(m.nfft))"))
@@ -170,7 +193,7 @@ function result(m::StreamingWelch, nseen::Integer)
     norm = nfft^2 * A
     n_out, B = size(sr)
     Tout = typeof(A)                                    # the state float type; accumulation is Float64
-    out = Array{Tout}(undef, nfreq, n_out, B)
+    out = Array{Tout}(undef, n_out, B, nfreq)
     meanS = Vector{Float64}(undef, nfreq)
     @inbounds for b in 1:B, i in 1:n_out
         μ = sr[i, b] / nseen
@@ -182,14 +205,14 @@ function result(m::StreamingWelch, nseen::Integer)
         # a channel that never moves (a silent neuron clamped at rest) has no variance and no spectrum,
         # so the variance-matching factor is 0/0; write the zero spectrum rather than propagate NaN
         if sumx2 ≤ 0 || scalar1 ≤ 0
-            @views out[:, i, b] .= zero(Tout)
+            @views out[i, b, :] .= zero(Tout)
             continue
         end
         fac = 0.5 * (sumx2 / fs) / (scalar1 * duration)
         for f in 1:nfreq
             # The mean is removed analytically (`|Yr|² − 2μRe(Yr H̄) + μ²|H|²`), so a bin whose true power
             # is far below the transform's round-off can land a few ulps negative. Power is not, so floor it.
-            out[f, i, b] = max(fac * meanS[f], zero(eltype(out)))
+            out[i, b, f] = max(fac * meanS[f], zero(eltype(out)))
         end
     end
     return out
@@ -209,7 +232,7 @@ function StreamingRate(arch, ::Type{T}, n_out::Integer, B::Integer, dt::Real) wh
     return StreamingRate(count, T(dt))
 end
 
-update!(m::StreamingRate, xt::AbstractMatrix, ::Integer = 0) = (m.count .+= xt; m)
+update!(m::StreamingRate, xt::AbstractVecOrMat, ::Integer = 0) = (m.count .+= xt; m)
 result(m::StreamingRate, nseen::Integer) = Array(m.count) ./ (nseen * m.dt)   # (n_out, B) rate
 
 # StreamingFano: per-(neuron, member) Fano factor curve over count windows
@@ -273,34 +296,40 @@ function StreamingFano(arch, ::Type{T}, n_out::Integer, B::Integer, taus, dt::Re
     )
 end
 
-# Fold the windows that close this step: one thread per (neuron, member, closing-τ). The closing set is
-# precomputed, so there is no per-thread boundary test and no idle threads. `off` indexes this step's slice
-# of `close_k`. A τ closes at most once per step ⇒ threads write disjoint (i,b,k) cells (no races), and each
-# (i,b,k) is folded in step order, so the result does not depend on the launch geometry.
-@kernel function _fano_fold_kernel!(@Const(cum), cum_last, sumc, sumc2, @Const(close_k), off)
-    i, b, j = @index(Global, NTuple)
-    @inbounds begin
-        k = close_k[off + j]
+# Each width closes at most once per step. As for MADev, visit a column
+# on the CPU or one cell per thread on a device.
+@inline function _fano_fold!(rows, b, k, cum, cum_last, sumc, sumc2)
+    @inbounds for i in rows
         c = cum[i, b] - cum_last[i, b, k]
         sumc[i, b, k] += c
         sumc2[i, b, k] += c * c
         cum_last[i, b, k] = cum[i, b]
     end
+    return nothing
 end
 
-function update!(m::StreamingFano, xt::AbstractMatrix, s::Integer)
-    s = Int(s)
-    if s + 1 <= length(m.close_off)                         # in schedule range (always true under `solve!`)
-        off = m.close_off[s]                                # host lookup: this step's closing-τ slice
-        nc = m.close_off[s + 1] - off
-        if nc > 0 && !isempty(xt)                           # skip the launch on steps that close no window
-            n_out, B, _ = size(m.sumc)
-            _fano_fold_kernel!(get_backend(m.cum))(
-                m.cum, m.cum_last, m.sumc, m.sumc2, m.close_k, off; ndrange = (n_out, B, nc)
-            )
-        end
+@kernel function _fano_fold_kernel!(@Const(cum), cum_last, sumc, sumc2, @Const(close_k), off)
+    i, b, j = @index(Global, NTuple)
+    @inbounds _fano_fold!(i:i, b, close_k[off + j], cum, cum_last, sumc, sumc2)
+end
+function _fold_windows!(m::StreamingFano, off, nc)
+    _fano_fold_kernel!(get_backend(m.cum))(
+        m.cum, m.cum_last, m.sumc, m.sumc2, m.close_k, off; ndrange = (size(m.cum)..., nc)
+    )
+    return nothing
+end
+function _fold_windows!(m::StreamingFano{<:Array}, off, nc)
+    for j in (off + 1):(off + nc), b in axes(m.cum, 2)
+        _fano_fold!(axes(m.cum, 1), b, m.close_k[j], m.cum, m.cum_last, m.sumc, m.sumc2)
     end
-    m.cum .+= xt                                            # add step s after the flush (cum was through s−1)
+    return nothing
+end
+
+function update!(m::StreamingFano, xt::AbstractVecOrMat, s::Integer)
+    off = m.close_off[s]
+    nc = m.close_off[s + 1] - off
+    nc > 0 && !isempty(xt) && _fold_windows!(m, off, nc)
+    m.cum .+= xt       # the windows that just closed include only steps through s - 1
     return m
 end
 
@@ -332,7 +361,7 @@ function result(m::StreamingFano, nseen::Integer)
     return out
 end
 
-# User-facing temporal-monitor specs (materialised into batched monitors; batched solve path only)
+# Temporal monitors keep the member axis, with B = 1 for a single run.
 # These hook the per-step recording loop and fold each sample into a streaming reducer, so the long trace is
 # never stored. `lags` count recorded samples and `transient` steps of the run (the caller converts physical
 # time); `Welch.f_min` is a frequency resolved against the recorded rate fs = 1/(every·dt).
@@ -341,7 +370,7 @@ end
 
 Stream the p=1 mean-absolute-displacement of `var` (`:itot`, `:V`, …) at integer step `lags`, skipping the
 first `transient` steps of the run. On-device analogue of `TimeseriesTools.madev`; result is `(n_out, B, nlags)`,
-with the lags in the order given.
+with the lags in the order given. A single run has `B = 1`.
 """
 struct MADev
     var::Symbol
@@ -359,6 +388,7 @@ MADev(var::Symbol; of = :all, lags, transient::Integer = 0, every::Integer = 1) 
 Stream the Hann-windowed, 50%-overlap Welch power spectrum of `var` (mean removed), with minimum resolved
 frequency `f_min` (window `nfft = ceil(fs/f_min)`, `fs = 1/(every·dt)`), skipping the first `transient`
 steps of the run. On-device analogue of `TimeseriesTools.spectrum(x .- mean(x), f_min)`; result is `(n_out, B, nfreq)`.
+A single run has `B = 1`. The FFT requires a `Float32` or `Float64` network.
 """
 struct Welch
     var::Symbol
@@ -376,8 +406,8 @@ const _NO_STRIDE = "Omit `every`: the result has no time axis, so a stride saves
     SpikeRate(; of=:all, transient=0)
 
 Stream the per-(neuron, member) mean firing rate (total spikes / observation time) of the selected units,
-skipping the first `transient` steps of the run. Result is `(n_out, B)`. `every > 1` is refused: a stride drops
-spikes.
+skipping the first `transient` steps of the run. Result is `(n_out, B)`, with `B = 1` for a single run.
+`every > 1` is refused because a stride drops spikes.
 """
 struct SpikeRate
     of::Any
@@ -395,7 +425,7 @@ end
 Stream the per-(neuron, member) Fano factor curve (variance/mean of spike counts in width-`τ` windows) at
 timescales `taus` (same time units as `dt`, each at least `dt`), skipping the first `transient` steps of the run.
 On-device analogue of `TimeseriesTools.fano_factor(spikes, taus)` (fixed grid aligned to the recording start).
-Result is `(n_out, B, ntau)`. `every > 1` is refused: a stride drops spikes.
+Result is `(n_out, B, ntau)`, with `B = 1` for a single run. `every > 1` is refused because a stride drops spikes.
 
 Window `j = 0, 1, …` holds the steps that start in `[jτ, (j+1)τ)`, timed from the first recorded step, so a `τ`
 that is a multiple of `dt` gives windows of `τ/dt` steps. The last one counts if it is complete.
@@ -413,14 +443,46 @@ end
 
 export MADev, Welch, SpikeRate, Fano
 
-# These four fold an (n_out × B) sample per step, so they are materialised only on the batched path
-# (`_bmaterialize`, Batch.jl). Without this method a scalar `solve` reports a `MethodError` on an
-# internal function, listing the monitor types it does support but not why these are missing.
 const StreamingReducer = Union{MADev, Welch, SpikeRate, Fano}
-_materialize(spec::StreamingReducer, arch, ::Type{T}, N, nsteps, subpops) where {T} =
-    throw(
-    ArgumentError(
-        "$(nameof(typeof(spec))) is a streaming reducer for batched runs: pass `batch = B` to `solve`. " *
-            "A scalar run records with `Trace`, `Spikes` or `Aggregate`."
-    )
-)
+
+mutable struct TemporalMonitor{R, S, I}
+    const reducer::R
+    const src::S
+    const idx::I
+    const start::Int
+    const every::Int
+    const kind::Symbol
+    k::Int               # number of recorded samples
+end
+Adapt.@adapt_structure TemporalMonitor
+
+Base.@constprop :aggressive function _materialize(spec::StreamingReducer, ::Type{T}, dims, ctx) where {T}
+    idx, n = _selection(spec.of, dims, ctx)
+    reducer, src, kind = _streaming_reducer(spec, T, n, ctx)
+    return TemporalMonitor(reducer, src, idx, spec.transient, spec.every, kind, 0)
+end
+
+function _streaming_reducer(spec::MADev, T, n, ctx)
+    return StreamingMADev(ctx.arch, T, n, ctx.members, spec.lags), _srcof(spec.var), :madev
+end
+function _streaming_reducer(spec::Welch, T, n, ctx)
+    fs = 1 / (T(ctx.dt) * spec.every)
+    return StreamingWelch(ctx.arch, T, n, ctx.members, fs, spec.f_min), _srcof(spec.var), :welch
+end
+function _streaming_reducer(spec::SpikeRate, T, n, ctx)
+    return StreamingRate(ctx.arch, T, n, ctx.members, float(ctx.dt)), SpikeSrc(), :rate
+end
+function _streaming_reducer(spec::Fano, T, n, ctx)
+    return StreamingFano(ctx.arch, T, n, ctx.members, spec.taus, float(ctx.dt), ctx.nsteps), SpikeSrc(), :fano
+end
+
+@inline function record!(m::TemporalMonitor, integ)
+    # Step zero is the first sample unless a transient is skipped.
+    integ.n >= m.start && (integ.n - m.start) % m.every == 0 || return nothing
+    m.k += 1
+    update!(m.reducer, _selected(m, integ), m.k)
+    return nothing
+end
+_finalize!(::TemporalMonitor) = nothing   # no window to flush
+_step_limit(::TemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # window edges are tabulated for the run
+_result(m::TemporalMonitor) = RecordResult(result(m.reducer, m.k), adapt(Array, m.idx), m.every, m.kind)

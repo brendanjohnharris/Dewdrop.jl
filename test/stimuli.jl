@@ -457,7 +457,7 @@ end
             isequal(a.state.state.refrac, b.state.state.refrac) || return false
             a.spiked == b.spiked || return false
         end
-        return minimum(a.spike_count) > 5
+        return a.spike_count == b.spike_count && minimum(a.spike_count) > 5
     end
     # Each combination runs in one of the two number types, since each takes seconds to compile.
     @testset "$T" for (T, single) in ((Float32, true), (Float64, false))

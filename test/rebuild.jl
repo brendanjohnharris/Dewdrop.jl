@@ -100,6 +100,18 @@ end
     @test_throws ArgumentError Heterogeneous(Scaled(10.0, 0); gain = [0.0, 0.8])
     @test_throws "Dewdrop.rebuild" Heterogeneous(scaled(10.0); τ = fill(10.0, 2))
 
+    # A constructor that objects to one of the values says why.
+    struct Positive{T} <: Cell{T}
+        τ::T
+        Positive{T}(τ) where {T} = τ > 0 ? new{T}(τ) : throw(DomainError(τ, "the time constant must be positive"))
+    end
+    gain(::Positive) = 1.0
+    m = Positive{Float64}(10.0)
+    @test Heterogeneous(m; τ = [5.0, 10.0]) isa Heterogeneous
+    for attempt in (() -> Heterogeneous(m; τ = [5.0, -1.0]), () -> batch(net(m); τ = [5.0, -1.0]))
+        @test_throws "the time constant must be positive" attempt()
+    end
+
     # Both overrides work alone. Together they would leave a stale product.
     struct Coupled <: Cell{Float64}
         τ::Float64

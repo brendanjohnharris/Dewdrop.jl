@@ -1,11 +1,6 @@
-# * Monitor (recording) framework.
-# A network is recorded by a NamedTuple of monitors, materialised from a `record = (...)` spec
-# and held in the integrator. The `:record` phase unrolls them (tuple-recursion, dispatch-free,
-# like the projection tuple). Each monitor stages into an arch-resident window buffer that
-# flushes to a host store in windows: O(1) host transfers per window, the GPU-resident
-# recording mechanism. Four axes: what (state/synaptic/accumulator var, spikes,
-# or a Probe fn) × where (`:all` or an index subset) × how (per-unit, or a scalar Aggregate) ×
-# when (stride). The `:record` slot runs after `:reset`, so traces are the post-reset state.
+# The record phase reads the selected neurons of every member. A source has shape
+# (N,) or (N, B). Windows add time as the last axis. Streaming reducers keep only
+# their statistic (TemporalReducers.jl). The default schedule records after reset.
 
 # Source descriptors: what to read (type-stable; the field/projection is a type parameter)
 struct StateSrc{V} end                      # state.state.<V> (a model statevar column)
@@ -23,210 +18,173 @@ end
 @inline _read(::SpikeSrc, integ) = integ.spiked
 @inline _read(s::ProbeSrc, integ) = s.f(integ)
 
-@inline _select(arr, ::Colon) = arr
-@inline _select(arr, idx) = @view arr[idx]
+# Preserve the member axes when selecting neurons or a time column.
+@inline _lead(a) = ntuple(_ -> Colon(), ndims(a) - 1)
+@inline _select(a, ::Colon) = a
+@inline _select(a, idx) = @inbounds view(a, idx, _lead(a)...)
+@inline _selected(m, integ) = _select(_read(m.src, integ), m.idx)
 
-# WindowBuffer: an arch-resident (n_out × Wcols) staging window flushed to a host
-# (n_out × ncols) store every Wcols columns (the host store is the final result).
 const _DEFAULT_WINDOW = 1024
 
-mutable struct WindowBuffer{W <: AbstractMatrix, H <: AbstractMatrix}
-    const window::W      # arch-resident staging (device on GPU, host on CPU)
-    const store::H       # host-resident full result
-    const Wcols::Int
+mutable struct WindowBuffer{W <: AbstractArray, H <: Array}
+    const window::W      # staging on the network's architecture
+    const store::H       # full result on the host
     filled::Int          # columns staged in the current window
     flushed::Int         # columns already copied to the store
-    host::Union{Nothing, H}   # reusable landing buffer for a device window; allocated on first flush
+    host::Union{Nothing, H}   # landing buffer for a device window, allocated on first flush
 end
-# Adapt only the staging window onto the target architecture; the `store` is the host-resident
-# result and must stay a host `Array` (else the flush writes into a device store via scalar
-# `setindex!`). This is the device-window/host-store split.
+# Only the staging window moves. Both host arrays stay on the host.
 Adapt.adapt_structure(to, wb::WindowBuffer) =
-    WindowBuffer(adapt(to, wb.window), wb.store, wb.Wcols, wb.filled, wb.flushed, wb.host)
-function WindowBuffer(arch, ::Type{E}, n_out::Integer, ncols::Integer) where {E}
-    Wcols = min(ncols, _DEFAULT_WINDOW)
-    window = fill!(allocate(arch, E, Int(n_out), Wcols), zero(E))
-    store = fill!(Array{E}(undef, Int(n_out), Int(ncols)), zero(E))
-    return WindowBuffer(window, store, Wcols, 0, 0, nothing)
+    WindowBuffer(adapt(to, wb.window), wb.store, wb.filled, wb.flushed, wb.host)
+
+function WindowBuffer(arch, ::Type{T}, dims::Dims, ncols::Int) where {T}
+    window = fill!(allocate(arch, T, dims..., min(ncols, _DEFAULT_WINDOW)), zero(T))
+    return WindowBuffer(window, zeros(T, dims..., ncols), 0, 0, nothing)
 end
 
-@inline _wcol(wb::WindowBuffer) = wb.filled + 1     # next free column in the window
+@inline _timecol(wb::WindowBuffer) = @inbounds view(wb.window, _lead(wb.window)..., wb.filled + 1)
+@inline _timerange(a, r) = @inbounds view(a, _lead(a)..., r)
 
-# Flush the staged window columns to the host store (O(1) host transfers per window). The device
-# window is moved host-side in bulk: a `copyto!` between a host view and a device view (or
-# `Array` of a view) falls back to element-wise scalar indexing (forbidden on CUDA; broken under
-# JLArrays' `allowscalar(false)`), so transfer the whole contiguous window with a single
-# `copyto!(::Array, ::GPUArray)` and slice host-side.
-@inline _windowslice(wb::WindowBuffer{<:Array}) = @inbounds view(wb.window, :, 1:wb.filled)
-function _windowslice(wb::WindowBuffer)                     # device → host
-    # one landing buffer per window, reused: allocating a window-sized host array on every flush is
-    # steady GC pressure for a long run
+# Copy a contiguous device window in bulk. Copying between views can fall back
+# to scalar indexing on the device. Slice only after the transfer.
+@inline _host_window(wb::WindowBuffer{<:Array}) = wb.window
+function _host_window(wb::WindowBuffer)
     wb.host === nothing && (wb.host = similar(wb.store, size(wb.window)))
-    copyto!(wb.host, wb.window)                             # one bulk DtoH of the full window
-    return @inbounds view(wb.host, :, 1:wb.filled)
+    return copyto!(wb.host, wb.window)
 end
 function flush!(wb::WindowBuffer)
     wb.filled == 0 && return wb
-    @inbounds copyto!(
-        view(wb.store, :, (wb.flushed + 1):(wb.flushed + wb.filled)),
-        _windowslice(wb)
-    )
+    dest = _timerange(wb.store, (wb.flushed + 1):(wb.flushed + wb.filled))
+    copyto!(dest, _timerange(_host_window(wb), 1:wb.filled))
     wb.flushed += wb.filled
     wb.filled = 0
     return wb
 end
 @inline function _advance!(wb::WindowBuffer)
     wb.filled += 1
-    wb.filled == wb.Wcols && flush!(wb)
+    wb.filled == size(wb.window)[end] && flush!(wb)
     return nothing
 end
 
-# Runtime monitors
-# Per-unit: stage the selected source values verbatim (Trace / Spikes / Probe).
 struct PerUnitMonitor{S, I, B <: WindowBuffer}
     src::S
-    idx::I               # `:` (all) or an index vector
+    idx::I
     buf::B
     every::Int
-    bin::Int             # >1: each column reduces `bin` steps (see `record!`)
+    bin::Int
 end
 Adapt.@adapt_structure PerUnitMonitor
-# Aggregate: reduce the selected source values to a scalar per step (R = :sum | :mean).
+
 struct AggMonitor{S, I, B <: WindowBuffer, R, A}
     src::S
     idx::I
     buf::B
     every::Int
-    n::Int               # number of selected units (for :mean)
     bin::Int
-    acc::A               # 1-element arch-resident scratch: the device reduction's destination
+    reducer::Val{R}
+    acc::A               # device reduction scratch, one sum per member
 end
-# custom (the reducer `R` is a phantom type param @adapt_structure cannot reconstruct)
-function Adapt.adapt_structure(to, m::AggMonitor{S, I, B, R}) where {S, I, B, R}
-    src, idx, buf, acc = adapt(to, m.src), adapt(to, m.idx), adapt(to, m.buf), adapt(to, m.acc)
-    return AggMonitor{typeof(src), typeof(idx), typeof(buf), R, typeof(acc)}(
-        src, idx, buf, m.every, m.n, m.bin, acc
-    )
-end
+Adapt.@adapt_structure AggMonitor
 
-# Does any monitor read `integ.itot` / `integ.gtot`? A pure function of the monitor NamedTuple's type,
-# so it folds to a constant and lets the fused step skip materialising the accumulators when nothing
-# records them (see `_accum_sinks`, Fused.jl).
-@inline _reads_accum(::Type{<:PerUnitMonitor{<:AccumSrc}}) = true
-@inline _reads_accum(::Type{<:AggMonitor{<:AccumSrc}}) = true
-@inline _reads_accum(::Type{<:PerUnitMonitor{<:ProbeSrc}}) = true   # `f` is opaque: assume it reads them
-@inline _reads_accum(::Type) = false
-@inline _any_reads_accum(::Type{NT}) where {NT <: NamedTuple} = any(_reads_accum, fieldtypes(NT))
-# the batched monitor types are declared later (Batch.jl) and add their own `_reads_accum` methods
+# The fused step can skip storing the accumulators unless a monitor reads them.
+# A probe can read anything. Resolve this from the types alone (see _accum_sinks).
+@inline _reads_accum(::Type{M}) where {M} = fieldtype(M, :src) <: Union{AccumSrc, ProbeSrc}
+# The annotation is for runs with code coverage, where Julia does not fold it on its own, and a step would allocate.
+Base.@assume_effects :foldable _any_reads_accum(::Type{NT}) where {NT <: NamedTuple} = any(_reads_accum, fieldtypes(NT))
 
-@inline _due(m, integ) = (integ.n % m.every == 0) && _room(m)
-@inline _room(m) = m.buf.flushed + m.buf.filled < size(m.buf.store, 2)
-# the remainder that a bin discards is still part of the run, hence `max`
-_step_limit(m::Union{PerUnitMonitor, AggMonitor}, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
+const WindowMonitor = Union{PerUnitMonitor, AggMonitor}
+# The remainder that a bin discards is still part of the run.
+_step_limit(m::WindowMonitor, nsteps) = max(nsteps, size(m.buf.store)[end] * max(m.every, m.bin))
 
-# Closing a bin: events sum (the column already holds the count), signals average (a box filter).
-# Dispatched on the source, so a count buffer never meets a division.
+# Events sum over a bin. Signals average.
 @inline _closebin!(w, ::SpikeSrc, bin) = nothing
 @inline _closebin!(w, src, bin) = (w ./= bin; nothing)
 
-# A spike raster holds events, even when the count and aggregates carry derivatives.
+# A spike raster holds events even when the count and aggregates carry derivatives.
 @inline _samples(src, vals) = vals
-@inline _samples(m::PerUnitMonitor, integ) = _samples(m.src, _select(_read(m.src, integ), m.idx))
 
-@inline function record!(m::PerUnitMonitor, integ)
-    m.bin > 1 && return _record_binned!(m, integ)
-    _due(m, integ) || return nothing
-    @inbounds view(m.buf.window, :, _wcol(m.buf)) .= _samples(m, integ)
-    _advance!(m.buf)
+@inline _finalize(::Val{:sum}, x, n) = x
+# Multiplying by the reciprocal can change the last bit.
+@inline _finalize(::Val{:mean}, x, n) = x / n
+
+# Counting Boolean spikes in integers vectorizes. A trained spike carries
+# derivatives, and Float16 keeps its original rounding at large counts.
+_sum_zero(T, S) = zero(T)
+_sum_zero(::Type{<:Union{Float32, Float64}}, ::Type{Bool}) = 0
+
+# The order of a floating-point sum decides its last bits. `@simd` leaves the order to the compiler, which chooses by the
+# processor and by the shape of `vals`. So fill 32 lanes in turn, and add those: this gives the same bits everywhere.
+@inline _add_to_lanes(lanes::NTuple{W}, vals, i, b) where {W} = ntuple(k -> (@inbounds lanes[k] + vals[i + k, b]), Val(W))
+function _sum_column(z, vals, b)
+    n = size(vals, 1)
+    full = n - n % 32
+    lanes = ntuple(_ -> z, Val(32))
+    for i in 0:32:(full - 1)
+        lanes = _add_to_lanes(lanes, vals, i, b)
+    end
+    total = foldl(+, lanes)
+    for i in (full + 1):n
+        total += @inbounds vals[i, b]
+    end
+    return total
+end
+function _sum_column(total::Integer, vals, b)       # in any order
+    @inbounds @simd for i in axes(vals, 1)
+        total += vals[i, b]
+    end
+    return total
+end
+
+# A vector has one implicit column. Reading through the selection directly avoids copying the indices of a view.
+function _aggregate!(w, ::Array, reducer, vals, add)
+    T = eltype(w)
+    for b in axes(vals, 2)
+        total = T(_sum_column(_sum_zero(T, eltype(vals)), vals, b))
+        v = _finalize(reducer, total, size(vals, 1))
+        @inbounds w[b] = add ? w[b] + v : v
+    end
     return nothing
 end
 
-# Binned: accumulate every step into the open column and close it on the bin's last step, so no
-# sample is skipped. `integ.n` is 0-based, so a bin spans `n % bin ∈ 0:(bin-1)`.
-@inline function _record_binned!(m::PerUnitMonitor, integ)
-    _room(m) || return nothing
-    r = integ.n % m.bin
-    w = @inbounds view(m.buf.window, :, _wcol(m.buf))
-    vals = _samples(m, integ)
-    r == 0 ? (w .= vals) : (w .+= vals)
+# The device's tree reduction runs in parallel over neurons. One thread per
+# member would walk the whole population serially (7.9 s vs 0.10 s at 50k
+# neurons and 32 members on an L40S). Always initialize separate scratch:
+# sum!(slot; init = false) would add the open bin once per block. The reduction
+# and the broadcast into the window queue on the same stream, with no host
+# transfer until the flush.
+function _aggregate!(w, acc, reducer, vals, add)
+    sum!(acc, vals)
+    totals = Base.broadcasted(_finalize, Ref(reducer), vec(acc), eltype(w)(size(vals, 1)))
+    return _store!(w, totals, add)
+end
+
+@inline function _store!(w, vals, add)
+    add ? (w .+= vals) : (w .= vals)
+    return nothing
+end
+@inline _stage!(w, m::PerUnitMonitor, vals, add) = _store!(w, _samples(m.src, vals), add)
+@inline _stage!(w, m::AggMonitor, vals, add) = _aggregate!(w, m.acc, m.reducer, vals, add)
+
+# A stride samples step zero and every kth step after it. A bin takes every
+# step, overwriting the column at its start and closing it on its last step.
+@inline function record!(m::WindowMonitor, integ)
+    buf = m.buf
+    buf.flushed + buf.filled < size(buf.store)[end] || return nothing
+    m.every > 1 && integ.n % m.every != 0 && return nothing
+    w = _timecol(buf)
+    r = m.bin > 1 ? integ.n % m.bin : 0
+    _stage!(w, m, _selected(m, integ), r != 0)
     if r == m.bin - 1
-        _closebin!(w, m.src, m.bin)
-        _advance!(m.buf)
+        m.bin > 1 && _closebin!(w, m.src, m.bin)
+        _advance!(buf)
     end
     return nothing
 end
 
-@inline function record!(m::AggMonitor, integ)
-    m.bin > 1 && return _record_binned!(m, integ)
-    _due(m, integ) || return nothing
-    _aggregate!(m.buf, _select(_read(m.src, integ), m.idx), m, _wcol(m.buf), false)
-    _advance!(m.buf)
-    return nothing
-end
-
-@inline function _record_binned!(m::AggMonitor, integ)
-    _room(m) || return nothing
-    r = integ.n % m.bin
-    col = _wcol(m.buf)
-    _aggregate!(m.buf, _select(_read(m.src, integ), m.idx), m, col, r != 0)
-    if r == m.bin - 1
-        _closebin!(@inbounds(view(m.buf.window, :, col)), m.src, m.bin)
-        _advance!(m.buf)
-    end
-    return nothing
-end
-
-# scalar finalize for the supported reducers
-@inline _finalize(::AggMonitor{S, I, B, :sum}, acc) where {S, I, B} = acc
-@inline _finalize(m::AggMonitor{S, I, B, :mean}, acc) where {S, I, B} = acc / m.n
-
-# CPU fast path: a plain serial reduction + direct slot write (no kernel launch, no host sync).
-# `accum` adds into the open column instead of overwriting it: the temporal half of a binned
-# aggregate; the spatial reduction is the same either way.
-function _aggregate!(buf::WindowBuffer{<:Array}, vals, m::AggMonitor, col, accum::Bool = false)
-    acc = zero(eltype(buf.window))
-    @inbounds @simd for k in eachindex(vals)
-        acc += vals[k]
-    end
-    v = _finalize(m, acc)
-    @inbounds buf.window[1, col] = accum ? buf.window[1, col] + v : v
-    return nothing
-end
-
-# Device path: `sum!` is the backend's own tree reduction, so the spatial fold is parallel rather than
-# the O(n) walk a single thread would do (an `Aggregate` over `of = :all` reduces the whole population
-# every step). It lands in the monitor's one-element scratch, and a second, one-element broadcast scales
-# by `:mean` and folds into the open column. The scratch is what makes this safe: `sum!(slot; init =
-# false)` would accumulate the destination once per block, so the reduction can never read the running
-# slot directly. Both launches are queued on the stream, so there is still no per-step host round-trip;
-# the slot is read only at the windowed flush (a DtoH copy that synchronises).
-function _aggregate!(buf::WindowBuffer, vals, m::AggMonitor{S, I, B, R}, col, accum::Bool = false) where {S, I, B, R}
-    T = eltype(buf.window)
-    sum!(m.acc, vals)                                       # init = true: the only shape `sum!` gets right here
-    slot = @inbounds view(buf.window, 1:1, col)
-    # Divide rather than scale by the reciprocal: `x * inv(n)` differs from `x / n` in the last ulp for
-    # about a third of all `x`, and the CPU `_finalize` above divides. It is one element, so the
-    # division is free, and the two paths then differ only by the reduction order.
-    if R === :mean
-        d = T(m.n)
-        accum ? (slot .+= m.acc ./ d) : (slot .= m.acc ./ d)
-    else
-        accum ? (slot .+= m.acc) : (slot .= m.acc)
-    end
-    return nothing
-end
-
-# Compile-time unroll over the monitors (dispatch-free + allocation-free, like the projection
-# tuple). Recurse on the values tuple, not the NamedTuple: `Base.tail` on a NamedTuple of
-# non-isbits monitors materialises intermediate NamedTuples (heap); on the backing tuple the
-# compiler elides them when inlined.
-@inline _record_all!(ms::NamedTuple, integ) = _rec_tuple!(values(ms), integ)
-@inline _rec_tuple!(ms::Tuple, integ) = _foreach_tuple!(record!, ms, integ)
-
-@inline _finalize_all!(ms::NamedTuple) = _fin_tuple!(values(ms))
-@inline _fin_tuple!(ms::Tuple) = _foreach_tuple!(_finalize!, ms)
-# Default finalize: flush the monitor's windowed store. Streaming reducers (no window) override to a no-op.
-@inline _finalize!(m) = (flush!(m.buf); nothing)
+# Walk the values tuple. Taking tails of a NamedTuple can allocate.
+@inline _record_all!(ms::NamedTuple, integ) = _foreach_tuple!(record!, values(ms), integ)
+@inline _finalize_all!(ms::NamedTuple) = _foreach_tuple!(_finalize!, values(ms))
+@inline _finalize!(m::WindowMonitor) = flush!(m.buf)
 
 # Specs (user-facing) → materialised at `init` into runtime monitors
 
@@ -274,7 +232,8 @@ end
 
 Record the per-unit values of a state variable (`:V`, `:refrac`, …), a synaptic variable
 (`:Isyn`/`:g` with `projection=i`), or an accumulator (`:gtot`/`:itot`), for the units selected by `of`: `:all`,
-the name of a subpopulation, or a vector of indices in `1:N`.
+the name of a subpopulation, or a vector of indices in `1:N`. The result has shape `(units, time)`
+or `(units, members, time)` in a batch.
 
 `every = k` keeps one step in `k` (a stride: no filtering, so everything above the new Nyquist
 folds into the band). `bin = k` instead averages each window of `k` steps, which is a box filter
@@ -295,8 +254,9 @@ end
 """
     Spikes(; of=:all, bin=1)
 
-Record spikes for the selected units: a `Neuron × Time` boolean raster at `bin = 1`, or per-window
+Record spikes for the selected units as a `Neuron × Time` boolean raster at `bin = 1`, or per-window
 spike counts (`UInt16`, or `UInt32` from `bin = 65536`) when `bin > 1`, each column summing `bin` steps.
+As for [`Trace`](@ref), a batch inserts the member axis before time.
 
 `every > 1` is refused here; see `bin`. A `bin > 1` discards spike times within a window,
 so [`raster`](@ref) and the statistics built on it require an unbinned recording.
@@ -314,7 +274,9 @@ end
 """
     Aggregate(inner, reducer; every=1, bin=1)
 
-Reduce an inner [`Trace`](@ref)/[`Spikes`](@ref) over its selected units to one scalar per step.
+Reduce an inner [`Trace`](@ref)/[`Spikes`](@ref) over its selected units to one scalar per member and step.
+The result has one row per member, including one row for a single run. On the CPU a member
+sums in the same order as its own run. A GPU can round a floating-point sum differently.
 `reducer` is `sum` (or `:sum`) or `:mean`: e.g. `Aggregate(Spikes(), sum)` is the population
 spike count per step; `Aggregate(Trace(:V), :mean)` the population mean V. Arbitrary reductions go
 through [`Probe`](@ref).
@@ -334,9 +296,6 @@ function Aggregate(inner, reducer; every::Integer = 1, bin::Integer = 1)
     _check_inner(inner, "Aggregate")
     return Aggregate(inner, _reducer_sym(reducer), Int(every), Int(bin))
 end
-# Validate here: the reducer becomes a type parameter, and the two paths disagree on an unsupported
-# one. The CPU `_finalize` has no method (a MethodError mid-solve); the GPU kernel tests only
-# `R === :mean`, so anything else silently computes a sum.
 _reducer_sym(s::Symbol) = s in (:sum, :mean) ? s : throw(
         ArgumentError(
             "Aggregate reducer must be :sum or :mean (or the function `sum`); got :$s. " *
@@ -351,7 +310,8 @@ _reducer_sym(f) = throw(
 """
     Probe(f; n, every=1, bin=1)
 
-Record an arbitrary derived quantity: `f(integrator)` must return a length-`n` vector each step
+Record a derived quantity in a single run. A batch with `batch = B` refuses `Probe`.
+`f(integrator)` must return a length-`n` vector each step
 (must be GPU-kernel-safe, i.e. broadcast/reduction, no scalar indexing, when run on a device).
 `bin = k` averages each window of `k` steps; `every = k` calls `f` once every `k` steps, so an `f` that reads
 `spiked` then sees the spikes of those steps alone.
@@ -367,29 +327,30 @@ function Probe(f; n::Integer, every::Integer = 1, bin::Integer = 1)
     return Probe(f, Int(n), Int(every), Int(bin))
 end
 
-# selector + column count
-_resolve_idx(arch, ::Colon) = Colon()
-_resolve_idx(arch, of::Symbol) = of === :all ? Colon() : error("unknown selector $of (use :all or an index vector)")
 _resolve_idx(arch, of::AbstractVector{<:Integer}) = on_architecture(arch, collect(Int, of))
 _resolve_idx(arch, of::AbstractVector{Bool}) =        # read as indices, every `true` would be neuron 1
     throw(ArgumentError("a monitor's `of` takes neuron indices, not a mask: use `findall(mask)`"))
 
-# Resolve a monitor's `of` selector, additionally honouring named-subpopulation symbols against the
-# registry (`of = :E`). `:all` and index vectors keep their meaning; a registered subpop resolves to
-# an index vector over its range; an unknown symbol errors with the available names.
+# Propagate literal selectors and specs through init so it infers the monitor types.
 _resolve_of(arch, of::Colon, subpops) = Colon()
 _resolve_of(arch, of::AbstractVector{<:Integer}, subpops) = _resolve_idx(arch, of)
-function _resolve_of(arch, of::Symbol, subpops)
+Base.@constprop :aggressive function _resolve_of(arch, of::Symbol, subpops)
     of === :all && return Colon()                                     # full-N fast path (no index vector)
-    (subpops !== nothing && haskey(subpops, of)) && return _resolve_idx(arch, subpops[of])
-    avail = subpops === nothing ? ":all" : join(keys(subpops), ", ")
+    haskey(subpops, of) && return _resolve_idx(arch, subpops[of])
+    avail = join(keys(subpops), ", ")
     error("unknown subpopulation/selector :$of (available: $avail, or an index vector)")
 end
-_nsel(N, ::Colon) = N
-_nsel(N, idx) = (_check_indices(idx, N, "the neurons that a monitor records (`of`)"); length(idx))
+function _selection(of, dims, ctx)
+    idx = _resolve_of(ctx.arch, of, ctx.subpops)
+    idx isa Colon && return idx, first(dims)
+    _check_indices(idx, first(dims), "the neurons that a monitor records (`of`)")
+    return idx, length(idx)
+end
+
 # Columns of the store. A stride keeps `cld` (the first step is always recorded); a bin keeps only
 # complete windows, so the trailing remainder is discarded, matching `coarsegrain`.
-function _ncols(nsteps, every, bin = 1)
+function _ncols(nsteps, spec)
+    every, bin = spec.every, spec.bin
     bin > nsteps && throw(
         ArgumentError(
             "bin = $bin exceeds the run length ($nsteps steps): no complete window would close, so the record would be empty"
@@ -399,7 +360,7 @@ function _ncols(nsteps, every, bin = 1)
 end
 
 # A trace of a projection names one of its accumulators. Checked at init: the read is first compiled at a sample.
-_check_source(m, syns) = hasproperty(m, :src) ? _check_source(m.src, syns) : nothing
+_check_source(src, syns) = nothing
 function _check_source(::SynSrc{P, V}, syns) where {P, V}
     P in 1:length(syns) || throw(
         ArgumentError("a monitor reads `$V` of projection $P, but the network has $(length(syns)) projection$(length(syns) == 1 ? "" : "s")")
@@ -410,51 +371,51 @@ function _check_source(::SynSrc{P, V}, syns) where {P, V}
     )
     return nothing
 end
-_srcof(t::Trace) = t.projection === nothing ? (t.var in (:gtot, :itot) ? AccumSrc{t.var}() : StateSrc{t.var}()) : SynSrc{t.projection, t.var}()
+_srcof(var::Symbol) = var in (:gtot, :itot) ? AccumSrc{var}() : StateSrc{var}()
+_srcof(t::Trace) = t.projection === nothing ? _srcof(t.var) : SynSrc{t.projection, t.var}()
+_srcof(::Spikes) = SpikeSrc()
 
-# materialise a spec → a runtime monitor (called per entry of the `record` NamedTuple at init).
-# `subpops` is the network's subpopulation registry, so `of = :E` resolves against it.
-function _materialize(spec::Trace, arch, ::Type{T}, N, nsteps, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    buf = WindowBuffer(arch, T, _nsel(N, idx), _ncols(nsteps, spec.every, spec.bin))
+# A binned spike column holds at most one spike per step.
+_sample_type(::Trace, T) = T
+_sample_type(s::Spikes, T) = s.bin == 1 ? Bool : s.bin ≤ typemax(UInt16) ? UInt16 : UInt32
+
+Base.@constprop :aggressive function _materialize(spec::Union{Trace, Spikes}, ::Type{T}, dims, ctx) where {T}
+    idx, n = _selection(spec.of, dims, ctx)
+    cols = _ncols(ctx.nsteps, spec)
+    buf = WindowBuffer(ctx.arch, _sample_type(spec, T), (n, Base.tail(dims)...), cols)
     return PerUnitMonitor(_srcof(spec), idx, buf, spec.every, spec.bin)
 end
-# A binned spike column holds a count, of at most one spike per step.
-_spiketype(bin) = bin == 1 ? Bool : bin ≤ typemax(UInt16) ? UInt16 : UInt32
-function _materialize(spec::Spikes, arch, ::Type{T}, N, nsteps, subpops) where {T}
-    idx = _resolve_of(arch, spec.of, subpops)
-    buf = WindowBuffer(
-        arch, _spiketype(spec.bin), _nsel(N, idx),
-        _ncols(nsteps, spec.every, spec.bin)
-    )
-    return PerUnitMonitor(SpikeSrc(), idx, buf, spec.every, spec.bin)
+Base.@constprop :aggressive function _materialize(spec::Aggregate, ::Type{T}, dims, ctx) where {T}
+    idx, _ = _selection(spec.inner.of, dims, ctx)
+    cols = _ncols(ctx.nsteps, spec)
+    buf = WindowBuffer(ctx.arch, T, (ctx.members,), cols)
+    acc = allocate(ctx.arch, T, 1, Base.tail(dims)...)
+    return AggMonitor(_srcof(spec.inner), idx, buf, spec.every, spec.bin, Val(spec.reducer), acc)
 end
-function _materialize(spec::Aggregate, arch, ::Type{T}, N, nsteps, subpops) where {T}
-    idx = _resolve_of(arch, spec.inner.of, subpops)
-    buf = WindowBuffer(arch, T, 1, _ncols(nsteps, spec.every, spec.bin))
-    src = spec.inner isa Spikes ? SpikeSrc() : _srcof(spec.inner)
-    acc = fill!(allocate(arch, T, 1), zero(T))
-    return AggMonitor{typeof(src), typeof(idx), typeof(buf), spec.reducer, typeof(acc)}(
-        src, idx, buf, spec.every, _nsel(N, idx), spec.bin, acc
-    )
-end
-function _materialize(spec::Probe, arch, ::Type{T}, N, nsteps, subpops) where {T}
-    buf = WindowBuffer(arch, T, spec.n, _ncols(nsteps, spec.every, spec.bin))
+function _materialize(spec::Probe, ::Type{T}, ::Dims{1}, ctx) where {T}
+    buf = WindowBuffer(ctx.arch, T, (spec.n,), _ncols(ctx.nsteps, spec))
     return PerUnitMonitor(ProbeSrc(spec.f), Colon(), buf, spec.every, spec.bin)
 end
+_materialize(::Probe, T, ::Dims{2}, ctx) =
+    error("Probe is not supported in batched runs (needs an (n,B) batched layout); use Trace/Spikes/Aggregate")
 
-# build the monitor NamedTuple from the `record` spec NamedTuple
-_make_monitors(::Nothing, arch, ::Type{T}, N, nsteps, subpops = nothing) where {T} = NamedTuple()
-function _make_monitors(record::NamedTuple, arch, ::Type{T}, N, nsteps, subpops = nothing) where {T}
-    return map(spec -> _materialize(spec, arch, T, N, nsteps, subpops), record)
+function _make_monitors(record, prob, alg, dims, nsteps, syns)
+    # Keep dt as given. Rounding it to the state type can move a Fano window edge.
+    ctx = (; prob.arch, prob.subpops, alg.dt, nsteps, members = get(dims, 2, 1))
+    T = float_type(prob.model)
+    return map(something(record, (;))) do spec
+        m = _materialize(spec, T, dims, ctx)
+        _check_source(m.src, syns)
+        return m
+    end
 end
 
-# the recorded host result + metadata for a monitor (consumed by raster/firing_rate + the ext)
+# Host result and metadata for analysis and plotting.
 struct RecordResult{D}
-    data::D              # host (n_out × ncols)
+    data::D              # host array
     idx::Any             # selected neuron indices (`Colon`/host vector), or `nothing` for aggregates/probes
     every::Int           # steps per column (the bin width when binned), so `every * dt` is the sample period
-    kind::Symbol         # :trace | :spikes | :aggregate | :probe
+    kind::Symbol         # :trace, :spikes, :aggregate, :probe or a temporal statistic
     bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
     var::Symbol          # the recorded variable (:V, :g, :gtot, …), so a result can be looked up by it
     spike_reducer::Union{Nothing, Symbol}   # only for aggregates of SpikeSrc, even if a state variable is named :spikes
@@ -475,15 +436,20 @@ RecordResult(data, idx, every, kind, bin = 1, var = kind) = RecordResult(data, i
     res.bin > 1 ? t0 + j * res.bin * dt : t0 + ((j - 1) * res.every + 1) * dt
 # A range, not a vector: both formulas are affine in `j` with step `every*dt`, and a regular range is
 # what TimeseriesBase needs to give the time axis a `step`.
-_coltimes(res::RecordResult, dt, t0) =
-    range(_coltime(res, 1, dt, t0); step = res.every * dt, length = size(res.data, 2))
+function _coltimes(res::RecordResult, dt, t0)
+    res.kind in (:trace, :spikes, :probe, :aggregate) || throw(ArgumentError("a `$(res.kind)` record has no time axis"))
+    return range(_coltime(res, 1, dt, t0); step = res.every * dt, length = size(res.data)[end])
+end
 
-_result(m::PerUnitMonitor{<:SpikeSrc}) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :spikes, m.bin, :spikes)
-_result(m::PerUnitMonitor{<:ProbeSrc}) = RecordResult(m.buf.store, nothing, max(m.every, m.bin), :probe, m.bin, :probe)
-_result(m::PerUnitMonitor) = RecordResult(m.buf.store, adapt(Array, m.idx), max(m.every, m.bin), :trace, m.bin, _srcvar(m.src))
-_result(m::AggMonitor{S, I, B, R}) where {S, I, B, R} = _aggregate_result(m, R)
-function _aggregate_result(m, reducer)
-    return RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src), m.src isa SpikeSrc ? reducer : nothing)
+_kind(::SpikeSrc) = :spikes
+_kind(::ProbeSrc) = :probe
+_kind(src) = :trace
+function _result(m::PerUnitMonitor)
+    idx = m.src isa ProbeSrc ? nothing : adapt(Array, m.idx)
+    return RecordResult(m.buf.store, idx, max(m.every, m.bin), _kind(m.src), m.bin, _srcvar(m.src))
+end
+function _result(m::AggMonitor{S, I, B, R}) where {S, I, B, R}
+    return RecordResult(m.buf.store, nothing, max(m.every, m.bin), :aggregate, m.bin, _srcvar(m.src), m.src isa SpikeSrc ? R : nothing)
 end
 
 # Spike times do not survive binning, so every statistic that reconstructs them refuses a binned

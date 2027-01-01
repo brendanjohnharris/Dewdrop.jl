@@ -162,15 +162,45 @@ end
     @test Dewdrop._welch_nfft(10.0, 2.5) == 4                     # the smallest usable length
     w = Dewdrop.StreamingWelch(Dewdrop.CPU(), Float64, 1, 1, 10.0, 2.5)
     @test w.A > 0
+    for T in (Float16, BigFloat)
+        @test_throws "Welch requires" Dewdrop.StreamingWelch(CPU(), T, 1, 1, 10.0, 2.5)
+    end
 end
 
-# The streaming reducers fold an (n_out x B) sample per step, so they exist only on the batched path.
-# A scalar `solve` should say that rather than report a MethodError on an internal function.
-@testitem "streaming reducers report the batched-only requirement" tags = [:fast] setup = [TemporalReducers] begin
-    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-    prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 50.0))
-    for spec in (Welch(:V; f_min = 20.0), MADev(:V; lags = [1, 2]), SpikeRate(), Fano(; taus = [1.0]))
-        @test_throws ArgumentError solve(prob, FixedStep(0.1); record = (r = spec,))
+@testitem "temporal reducers give the same result for one run and each member" setup = [TemporalReducers] begin
+    using GPUArrays
+    GPUArrays.allowscalar(false)
+
+    m = LIF(4.0, -70.0, -50.0, -60.0, 1.0, 0.4)
+    net(input) = DewdropNetwork(
+        m, 4; input, tspan = (0, 50), subpops = (; group = 2:4), stimuli = FunctionalCurrent(t -> t / 10)
+    )
+    alg = FixedStep(0.1)
+    record = (;
+        d = MADev(:itot; of = :group, lags = [1, 2], every = 3),
+        w = Welch(:V; of = [4, 2], f_min = 0.5, every = 2),
+        r = SpikeRate(; transient = 5), f = Fano(; taus = [1.0, 2.5], transient = 5),
+    )
+    input = [30.0 + i + b for i in 1:4, b in 1:2]
+    for batch in (1, 2)
+        members = solve(net(0.0), alg; batch, input = input[:, 1:batch], record).record
+        @test all(r -> any(>(0), r.data), members)
+        @test_throws "no time axis" Dewdrop._coltimes(members.r, alg.dt, 0.0)
+        for b in 1:batch
+            alone = solve(net(input[:, b]), alg; record).record
+            for name in keys(record)
+                @test isequal(selectdim(members[name].data, 2, b:b), alone[name].data)
+            end
+        end
+    end
+
+    # An initialized reducer must move with the samples it consumes.
+    g = init(net(input[:, 1]), alg; record)
+    step!(g)
+    moved = solve!(adapt(JLArray, g)).record
+    ref = solve!(g).record
+    for name in keys(record)
+        @test isequal(moved[name].data, ref[name].data)
     end
 end
 
@@ -183,7 +213,7 @@ end
         end
         P = Dewdrop.result(w, n)
         @test !any(isnan, P)
-        @test (argmax(vec(P[:, 1, 1])) - 1) * (fs / w.nfft) ≈ f0        # the tone survives the rewrite
+        @test (argmax(vec(P[1, 1, :])) - 1) * (fs / w.nfft) ≈ f0        # the tone survives the rewrite
 
         # a flat trace has no variance and no spectrum; the normalisation is 0/0 there
         wf = Dewdrop.StreamingWelch(Dewdrop.CPU(), Float64, 1, 1, fs, f_min)
@@ -210,9 +240,11 @@ end
 @testitem "StreamingFano refuses a step past the end of its windows" tags = [:fast] setup = [TemporalReducers] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 5.0))
-    integ = init(prob, FixedStep(0.1); batch = 2, record = (f = Fano(; taus = [1.0]),))
-    foreach(_ -> step!(integ), 1:50)
-    @test_throws "cannot take step 51: the run was set up for 50 steps" step!(integ)
+    for batch in (nothing, 2)
+        integ = init(prob, FixedStep(0.1); batch, record = (f = Fano(; taus = [1.0]),))
+        foreach(_ -> step!(integ), 1:50)
+        @test_throws "cannot take step 51: the run was set up for 50 steps" step!(integ)
+    end
 end
 
 @testitem "Fano reads narrow widths as decimals and preserves Float64 widths" tags = [:fast] setup = [TemporalReducers] begin

@@ -232,6 +232,10 @@
         other = Schedule(:deliver, :integrate, :threshold, :propagate, :record)
         net = DewdropNetwork(Heterogeneous(m; τ = [15.0]), 1; input = 0, tspan = (0, 1), schedule = other)
         @test_throws "canonical schedule" init(net, FixedStep(0.1); backend = Differentiable())
+        for β in (0, -1, NaN, Inf)
+            @test_throws "positive and finite" Differentiable(; β)
+            @test_throws "positive and finite" Differentiable(float(β))
+        end
     end
 end
 
@@ -588,15 +592,20 @@ end
         DeltaSynapse(), CurrentSynapse(; τ = 2), ConductanceSynapse(; τ = 2, Erev = -40),
         DualExpSynapse(; τr = 1, τd = 3, Erev = -40), FrozenDualExpSynapse(; τr = 1, τd = 3, Erev = -40),
     )
-    c = SparseCSR(CPU(), [(1, 2, 0.005, 1), (2, 1, 0.005, 2)]; npre = 2, npost = 2)
-    projections = map(s -> Projection(s, c), synapses)
-    function count(m)
+    wired(weights) = map(synapses, weights) do s, w
+        Projection(s, SparseCSR(CPU(), [(1, 2, w, 1), (2, 1, w, 2)]; npre = 2, npost = 2))
+    end
+    weights = ntuple(_ -> 0.005, 5)
+    function count(m, projections = wired(weights))
         net = DewdropNetwork(m, 2; input = [24, 26], tspan = (0, 12), projections, noise = WhiteNoise(0.2; seed = 4))
         backend = Differentiable(; β = 0.4, smooth = true)
         return sum(solve(net, FixedStep(0.25); backend).spike_count)
     end
     function check(model, p)
         f(x) = count(model(x))
+        for j in eachindex(weights)                          # each projection has an effect
+            @test count(model(p), wired(Base.setindex(weights, 0.0, j))) != f(p)
+        end
         g = ForwardDiff.gradient(f, p)
         @test all(!iszero, g)
         for i in eachindex(p)

@@ -146,10 +146,17 @@ end
     stdp = learning(STDP(; Aplus = 0.001, Aminus = 0.001, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 0.5))
     std = learning(STD(; U = 0.2, τD = 400.0))
     stimuli = (FunctionalCurrent(t -> 0.1 * t), WhiteNoise(1.0; seed = 1))
-    monitors = (; s = Spikes(), v = Trace(:V), a = Aggregate(Trace(:V), :mean))
+    monitors() = (; s = Spikes(), v = Trace(:V), a = Aggregate(Trace(:V), :mean))
     net(model; kw...) = DewdropNetwork(model, 8; input = 25.0, tspan = (0.0, 5.0), kw...)
     serial, fused = Dewdrop.Serial(), Dewdrop.Fused()
     turbo = Base.get_extension(Dewdrop, :DewdropLoopVectorizationExt)    # the code of `Turbo`
+
+    # A literal spec determines the monitor types, including the selector and reducer.
+    recorded(network, batch) = init(network, FixedStep(0.1); batch, record = monitors())
+    for batch in (nothing, 2)
+        g = @inferred recorded(net(lif), batch)
+        JET.@test_opt target_modules = (Dewdrop,) step!(g)
+    end
 
     @testset "$name" for (name, network, kw) in (
             ("AdEx, Serial", net(adex), (; backend = serial)),
@@ -166,7 +173,8 @@ end
             ("STD", net(lif; projection = std), (; backend = serial)),
             ("DualExpSynapse", net(lif; projection = dual), (; backend = fused)),
             ("stimuli", net(lif; stimuli), (; backend = fused)),
-            ("monitors", net(lif), (; record = monitors)),
+            ("monitors", net(lif), (; record = monitors())),
+            ("single run with a reducer", net(lif), (; record = (; f = Fano(; taus = [1.0])))),
             ("batch", net(lif; projection = current), (; batch = 2)),
             ("batch with a reducer", net(lif), (; batch = 2, record = (; f = Fano(; taus = [1.0])))),
         )

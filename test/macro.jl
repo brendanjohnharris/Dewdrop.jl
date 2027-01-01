@@ -223,9 +223,10 @@ end
     @test solve(net(empty_group), FixedStep(1); backend = Differentiable()).spike_count == [1, 1]
 
     Dewdrop.threshold_voltage(m::Shifted) = m.cutoff - m.bias
-    for smooth in (false, true)
-        sol = solve(net(Shifted()), FixedStep(1); backend = Differentiable(; smooth))
-        @test all(>(0), sol.spike_count)
+    fraction = inv(1 + exp(-0.5 * (4 * (1 - exp(-1)) - 1)))      # the voltage after a step, and the threshold 2 - 1
+    for (smooth, spike) in ((false, 1), (true, fraction))
+        sol = solve(net(Shifted()), FixedStep(1); backend = Differentiable(; β = 0.5, smooth))
+        @test sol.spike_count ≈ [spike, spike]
     end
 end
 

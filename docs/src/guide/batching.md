@@ -34,8 +34,12 @@ sol = solve(prob, FixedStep(0.1); batch = 64)
 
 firing_rate(sol)        # (N, B) per-cell rate, one column per member
 sol.spike_count         # (N, B) per-cell counts
-sol.record              # NamedTuple of batched monitor results (B is the middle axis)
+sol.record              # NamedTuple of the requested recordings
 ```
+
+With [recording](recording.md), `Trace` and `Spikes` store `(units, B, time)` and `Aggregate`
+stores `(B, time)`. Each temporal statistic has one column per member. A run with `batch = B`
+refuses `Probe`.
 
 Each member draws its drive and SDE noise from an independent, bit-reproducible counter-based stream
 (see [reproducibility](#Reproducibility)). A [`SynapticInput`](@ref) also draws anew for every member.
@@ -106,8 +110,9 @@ collision-free and bit-reproducible regardless of architecture or thread count, 
 pure function of `(seed, step, entity, stream)`. The CPU scatters spikes by member. Each member
 writes to its own column of the delay ring, so the result is the same at any thread count.
 
-Only an `Aggregate` of a floating-point variable can differ from the scalar run, in the last digit, since the batch sums
-it in another order.
+On the CPU an [`Aggregate`](@ref) of a member gives the same bits as its own run with the
+same inputs, stream and unit selection. A GPU sums in a different order from the CPU,
+so floating-point sums and means can differ in the last digits.
 
 ## Block-diagonal batch
 

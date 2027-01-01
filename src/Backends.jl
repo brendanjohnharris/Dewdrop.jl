@@ -55,7 +55,7 @@ struct Turbo <: SimBackend end
 
 Train a network on the CPU with real spikes. The spike takes its value from the model's threshold and
 its derivative from the logistic curve `1 / (1 + exp(-β * (V - Vθ)))`. Here `Vθ` is
-[`threshold_voltage`](@ref) and `β` sets the steepness. The reset and adaptation jump use the spike
+[`threshold_voltage`](@ref) and `β > 0` sets the steepness. The reset and adaptation jump use the spike
 derivative. The refractory timer counts whole steps and has no derivative.
 
 Use ForwardDiff or Enzyme to differentiate a loss through the run. Spikes and counts have the state
@@ -69,7 +69,12 @@ this mode because even a small fraction of a spike starts the timer.
 """
 struct Differentiable{T <: Real, Smooth} <: SimBackend
     β::T
+    function Differentiable{T, Smooth}(β) where {T, Smooth}
+        0 < β < Inf || _steepness_error()      # the derivative of a spike would vanish, or have the wrong sign
+        return new{T, Smooth}(β)
+    end
 end
+@noinline _steepness_error() = throw(ArgumentError("the steepness β of Differentiable must be positive and finite"))
 Differentiable(β::T) where {T <: Real} = Differentiable{T, false}(β)
 Differentiable(; β::Real = 10, smooth::Bool = false) = Differentiable{typeof(float(β)), smooth}(float(β))
 
