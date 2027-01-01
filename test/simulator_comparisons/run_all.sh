@@ -31,6 +31,7 @@ ok=(); failed=()
 for sim in "${sims[@]}"; do
     echo; echo "==================== $sim ===================="
     rc=0
+    rm -f "$sim"/out/{performance,values}.csv                # a run that fails leaves no old results to compare
     if [[ -f "$sim/run.jl" ]]; then
         bash "$sim/run.jl" || rc=$?                          # dual-shebang: execs the pinned julia
     elif [[ -f "$sim/run.py" ]]; then

@@ -57,9 +57,9 @@ model. **[Design philosophy](philosophy.md)** states the aims of the package, an
 
 ## Performance
 
-On an identical recurrent E/I [`AdEx`](@ref) network, Dewdrop's [`Fused`](@ref) backend is the fastest
-CPU simulator measured at scale (3.4× Brian2's compiled C++, 15.6× NEST at N=512k) and the fastest on
-the GPU (2.2× brian2cuda, 8× GeNN), while staying competitive with both at small sizes. See the full
-cross-simulator comparison in **[Benchmarks](benchmarks.md)**.
+On the same recurrent network of [`AdEx`](@ref) neurons, Dewdrop is the fastest of seven simulators for large networks: with
+512,000 neurons, it takes 3.8 s on 16 CPU cores and 0.18 s on a GPU for 500 ms, against 16.8 s for Brian2 (one core)
+and 0.42 s for BrainPy, the next fastest. Brian2 on the CPU and GeNN on the GPU are faster up to 8,000 neurons. See the
+[benchmarks](benchmarks.md) for the method and all numbers.
 
 ![Simulation time and peak memory vs network size, across simulators.](assets/comparison.png)

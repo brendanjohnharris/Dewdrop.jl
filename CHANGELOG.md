@@ -195,6 +195,8 @@ All notable changes to Dewdrop.jl are documented here.
 - The examples in the inputs guide run: they called `LIF()`, which has no default parameters.
 - The documentation builds from any clone; its environment pointed at a local folder.
 - The benchmark figure shows in the README, whose link to it was misspelled.
+- In the simulator comparison, each neuron draws its sources independently. In earlier published times, neighbors shared
+  99 of 100 sources. The docs have new times, with one line per simulator, and a figure of the backends (#16).
 
 ### Changed
 
