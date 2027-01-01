@@ -82,8 +82,8 @@ end
 
 The named recorded monitor as a labeled `Timeseries`: a per-unit `Trace`/`Probe` → `Time × Neuron`
 (the `Neuron` axis carries the actual recorded indices); an `Aggregate` → a univariate `Time`
-series, or `Time × Member` for a batch. `of` (a subpopulation symbol, e.g. `:E`) restricts the `Neuron` axis to that subpopulation.
-Use [`spiketrain`](@ref) for a `Spikes` monitor.
+series, or `Time × Member` for a batch. `of` (a subpopulation symbol, e.g. `:E`) restricts the
+`Neuron` axis to that subpopulation. Use [`spiketrain`](@ref) for a `Spikes` monitor.
 """
 function Timeseries(sol::Dewdrop.DewdropSolution, name::Symbol = :V; of = :all, lazy::Bool = false)
     res = sol.record[name]
