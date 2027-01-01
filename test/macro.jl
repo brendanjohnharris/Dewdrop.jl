@@ -369,7 +369,7 @@ end
     using Unitful, LoopVectorization
     # Keep the decay time proportional to the jump when the latter changes.
     Dewdrop.rebuild(::CoupledCell, f) = CoupledCell(f.τ, 50 * f.b, f.θ, f.b)
-    Dewdrop.state_unit(::CoupledCell, k) = get((; V = :mV, refrac = :ms, q = :pA, u = :pA), k, nothing)
+    Dewdrop.state_unit(::Type{<:CoupledCell}, k) = get((; V = :mV, refrac = :ms, q = :pA, u = :pA), k, nothing)
     net(b) = DewdropNetwork(CoupledCell(; b, τu = (50 * b) * u"ms"), 2; input = [6, 8] .* u"pA", tspan = (0, 50))
     alg = FixedStep(0.1u"ms")
     base = net(0.1)
@@ -398,4 +398,121 @@ end
     physical = with_units(own[1])
     @test physical.record.u.data == own[1].record.u.data .* u"pA"
     @test physical.state.state.q == own[1].state.state.q .* u"pA"
+end
+
+@testitem "a jump reads what the jumps before it set" tags = [:fast] begin
+    @neuron Chain begin
+        @parameters b = 3.0
+        @state V refrac u q
+        @step u = u
+        @step q = q
+        @asymptote I
+        @resistance 1
+        @timeconstant 1
+        @threshold V ≥ 1
+        @reset 0
+        @jump u = u + b
+        @jump q = 2u
+        @refractory 0
+    end
+    for backend in (Serial(), Fused(), Differentiable())
+        state = solve(DewdropNetwork(Chain(), 1; input = 5, tspan = (0, 1)), FixedStep(1); backend).state.state
+        @test only(state.u) == 3 && only(state.q) == 6
+    end
+end
+
+@testitem "@neuron refuses lines and names that it would misread" tags = [:fast] begin
+    function declare(name, lines...; parameters = [:(b = 1.0)], var = :u, τ = 1)
+        return @eval @neuron $name begin
+            @parameters $(parameters...)
+            @state V refrac $var
+            $(lines...)
+            @asymptote I
+            @resistance 1
+            @timeconstant $τ
+            @threshold V ≥ 1
+            @reset 0
+            @refractory 0
+        end
+    end
+    step = :(@step u = u + dt)
+    @test_throws r"does not know `@jumps`.*@jump" declare(:Typo, step, :(@jumps u = u + 1))
+    @test_throws r"cannot read `u = u \+ 1`" declare(:Bare, step, :(u = u + 1))
+    for x in (:dt, :gtot, :itot, :I)
+        @test_throws r"cannot read .*A jump has the state and the parameters" declare(:Outside, step, :(@jump u = u + $x))
+    end
+    @test_throws r"cannot read itot.*The total current is `I`" declare(:Current, :(@step u = u + itot))
+    for p in (:dt, :gtot)
+        @test_throws r"shadow the reserved.*Rename" declare(:Shadow, step; parameters = [:($p = 2.0)])
+    end
+    # a variable of any other name, also that of the model inside the methods
+    declare(:Gate, :(@step m = m + dt / τ); parameters = [:(τ = 2.0)], var = :m, τ = :τ)
+    gate = Base.invokelatest(getfield(@__MODULE__, :Gate))
+    state = Base.invokelatest(() -> solve(DewdropNetwork(gate, 1; input = 0, tspan = (0, 3)), FixedStep(1)).state.state)
+    @test only(state.m) == 1.5
+end
+
+@testitem "a refractory neuron has no jump to differentiate" tags = [:fast] begin
+    using ForwardDiff
+    # the jumps are not defined at the reset voltage
+    @neuron Inverse begin
+        @parameters gain = 1.0
+        @state V refrac u
+        @step u = u + dt
+        @asymptote I
+        @resistance 1
+        @timeconstant 1
+        @threshold V ≥ 1
+        @jump u = u + gain / V
+        @reset 0
+        @refractory 2
+    end
+    @neuron Root begin
+        @parameters gain = 1.0
+        @state V refrac u
+        @step u = u + dt
+        @asymptote I
+        @resistance 1
+        @timeconstant 1
+        @threshold V ≥ 1
+        @jump u = u + gain * sqrt(V - 1)
+        @reset 0
+        @refractory 2
+    end
+    u(m, backend) = only(solve(DewdropNetwork(m, 1; input = 2, tspan = (0, 2)), FixedStep(1); backend).state.state.u)
+    V = 2 * (1 - exp(-1))
+    for (model, slope) in ((Inverse, 1 / V), (Root, sqrt(V - 1)))
+        @test u(model(), Serial()) ≈ u(model(), Differentiable()) ≈ 2 + slope
+        @test ForwardDiff.derivative(x -> u(model(x), Differentiable()), 1.0) ≈ slope
+    end
+    smooth(x) = u(Inverse(x), Differentiable(; smooth = true))
+    @test ForwardDiff.derivative(smooth, 1.0) ≈ (smooth(1 + 1.0e-5) - smooth(1 - 1.0e-5)) / 2.0e-5
+end
+
+@testitem "a literal in a step does not set the number type of a jump" tags = [:fast] begin
+    using ForwardDiff
+    literal(name, x) = @eval @neuron $name begin
+        @parameters gain = 1.0
+        @state V refrac u
+        @step u = $x
+        @asymptote I
+        @resistance 1
+        @timeconstant 1
+        @threshold V ≥ 1
+        @jump u = gain / 2
+        @reset 0
+        @refractory 0
+    end
+    literal(:Single, 0.0f0)
+    literal(:Whole, 1)
+    literal(:Double, 0.0)
+    for name in (:Single, :Whole, :Double), smooth in (false, true)
+        model = getfield(@__MODULE__, name)
+        u(x, backend) = Base.invokelatest(() -> only(solve(DewdropNetwork(model(x), 1; input = 2, tspan = (0, 1)), FixedStep(1); backend).state.state.u))
+        x = 1.00000001
+        smooth || @test u(x, Serial()) == u(x, Fused()) == u(x, Differentiable()) == x / 2
+        slope = ForwardDiff.derivative(x -> u(x, Differentiable(; smooth)), 1.0)
+        fired = inv(1 + exp(-10 * (2 * (1 - exp(-1)) - 1)))
+        @test slope ≈ (smooth ? fired : 1.0) / 2
+    end
 end

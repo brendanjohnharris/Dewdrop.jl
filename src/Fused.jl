@@ -51,6 +51,9 @@ end
 # The rules for training are in Differentiable.jl.
 struct ThresholdSpikes end
 
+# A step can return other number types than the columns hold, as with a literal. Test the threshold on what they will hold.
+@inline _rounded(rule, cell, next) = map(oftype, cell, next)
+
 @inline function _hard_reset(m, r, dt, test_v, tref)
     r = _refrac_tick(r, dt)
     free = r ≤ zero(r)
@@ -89,7 +92,7 @@ end
 
         # voltage jumps, then the membrane
         v = (x.v + jump) + _stim_kick(stimuli, x)
-        cell = _advance_unit(rule, m, merge(cell, (; V = v)), gtot, itot, dt)
+        cell = _rounded(rule, cell, _advance_unit(rule, m, merge(cell, (; V = v)), gtot, itot, dt))
         noise = _stim_noise(stimuli, merge(x, (; v = cell.V)))          # drawn by refractory neurons too
         r = state.refrac[index...]
         cell, r, s = _reset(rule, m, _hold(m, cell, r, noise), r, dt)
