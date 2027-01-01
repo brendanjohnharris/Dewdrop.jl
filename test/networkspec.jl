@@ -88,6 +88,28 @@ end
     end
 end
 
+@testitem "a rule survives freeze, defer and a change of precision" tags = [:fast] setup = [Networkspec] begin
+    function wired(rule, tspan)
+        nb = network(; tspan)
+        population!(nb, :E, _lif(), 8; positions = line_positions(8))
+        project!(nb, :E, DeltaSynapse(), rule; weight = 0.5, delay = 1.5, seed = 4, plasticity = STD(; U = 0.5, τD = 20.0))
+        return nb
+    end
+    make(; rule, dt, tspan) = build(wired(rule, tspan))
+    rule = DistanceFixedCount(box_kernel(1.0), 16; period = (8.0,))
+    tspan = (0.0, 10.0)
+    nb = wired(rule, tspan)
+    spec = freeze(nb)
+    @test occursin("count = 16", repr(MIME("text/plain"), spec))
+    expected = only(materialize(defer(make; rule), FixedStep(0.1); tspan).projections)
+    @test length(expected.conn.post) == 16 && expected.plasticity isa STD
+    for net in (build(convertfloat(Float32, nb)), materialize(convertfloat(Float32, spec), FixedStep(0.1f0)))
+        c = only(net.projections).conn
+        @test c.src == expected.conn.src && c.post == expected.conn.post
+        @test eltype(c.weight) === Float32 && c.weight == expected.conn.weight
+    end
+end
+
 @testitem "delay in physical time (ms), resolved at the solve dt" tags = [:fast] setup = [Networkspec] begin
     mk(d) = (
         nb = network(; tspan = (0.0, 20.0)); population!(nb, :E, _lif(), 4; input = 0.3);

@@ -18,13 +18,20 @@ struct _ConnSpec <: _ProjSpec      # `project!`: connections from `src` to `dst`
     src::Symbol
     dst::Symbol
     synapse::Any
-    kw::Any            # NamedTuple of connectivity kwargs (p/weight/delay/seed/allow_self/kernel/period/connectivity)
+    rule::Union{AbstractConnectionRule, AbstractConnectivity}
+    kw::NamedTuple
+    adjust::Any
     plasticity::Any
 end
 struct _SourceSpec <: _ProjSpec    # `drive!(nb, target, synapse; rate, …)`: virtual sources with connections of their own
     dst::Symbol
     synapse::Any
-    kw::Any
+    rule::AbstractConnectionRule
+    kw::NamedTuple
+    adjust::Any
+    rate::Any
+    n_ext::Int
+    fire_seed::UInt64
 end
 struct _InputSpec <: _ProjSpec     # `drive!(nb, target, synapse, stimulus)`
     dst::Symbol
@@ -35,8 +42,6 @@ end
 _source_name(spec::_ConnSpec) = spec.src
 _source_name(::_SourceSpec) = :poisson
 _source_name(::_InputSpec) = :input
-_wiring(spec::_ProjSpec) = spec.kw
-_wiring(::_InputSpec) = (;)
 
 """
     NetworkBuilder
@@ -133,83 +138,111 @@ end
 _registry(nb::NetworkBuilder) = _registry(nb.names, nb.sizes)
 
 """
-    project!(nb, src => dst, synapse; p, weight, delay, seed, allow_self=false, plasticity=nothing) -> nb
-    project!(nb, src => dst, synapse; indegree, replace=false, weight, delay, seed, …) -> nb
-    project!(nb, src, synapse; …) -> nb
+    project!(nb, src => dst, synapse, rule; weight, delay, seed, index_type=Int, plasticity=nothing, adjust=nothing) -> nb
+    project!(nb, src => dst, synapse, conn; plasticity=nothing, adjust=nothing) -> nb
+    project!(nb, src, synapse, …; …) -> nb
 
-Add a projection from subpopulation `src` onto `dst` (a `src => dst` pair of subpop names; the
-single-symbol form targets the whole network, `src => :all`). Connectivity is [`fixed_prob`](@ref) with
-probability `p`; [`fixed_indegree`](@ref) with exactly `indegree` inputs from `src` for each neuron of `dst`;
-[`distance_prob`](@ref) if a `kernel` is given (using the populations' `positions`), or
-[`distance_fixed_count`](@ref) with a `count` beside it; or a prebuilt `connectivity`: an `N × N` [`SparseCSR`](@ref) over the flat indices of the
-whole network, every edge from `src` to `dst`. `weight` and `delay` are numbers, functions `f(pre)` or
-`f(pre, post)` of indices in the whole network, or, with a `kernel`, functions of the distance
-([`by_distance`](@ref)); `delay` is a physical time in **milliseconds** (resolved to integer steps at
-the solve `dt`), or use `steps(n)` for an explicit step count. An optional `adjust = conn -> …` hook
-runs over the materialized connectivity (e.g. to rescale/correlate weights), or over a copy of a prebuilt
-`connectivity`. (Named `project!` rather than `connect!` to avoid clashing with `Observables.connect!`,
-which `Makie` re-exports.)
+Connect population `src` to `dst` through `synapse`. A single name `src` means `src => :all`.
+Choose the pairs with [`FixedProbability`](@ref), [`FixedIndegree`](@ref), [`DistanceKernel`](@ref),
+[`DistanceFixedCount`](@ref), or your own [`AbstractConnectionRule`](@ref).
+
+The builder passes `weight` and `delay` to the rule unchanged. Each takes a number, a function `f(pre)`
+or `f(pre, post)` of indices in the whole network, or [`by_distance(f)`](@ref by_distance), which uses the
+`positions` of the populations. Give weights in the unit of the synapse and delays in ms or [`steps`](@ref).
+The `seed` determines the random connections.
+A prebuilt `conn` is an `N × N` [`SparseCSR`](@ref) over all neurons, with every edge from
+`src` to `dst` and the weights and delays already set.
+
+Both forms take a `plasticity` rule and an `adjust(conn)` or `adjust(conn, ranges)` function.
+The function can change the connectome in place (a copy for a prebuilt one).
+`ranges.sources` and `ranges.targets` give the indices of the two populations.
+
+As a short form, omit the fourth argument and pass one of `p`, `indegree`, `kernel` (with
+optional `count`), or `connectivity`. Give the options of that rule as keywords too.
 """
 function project!(
-        nb::NetworkBuilder, pair::Pair{Symbol, Symbol}, synapse::AbstractSynapseModel;
-        plasticity = nothing, kw...
+        nb::NetworkBuilder, pair::Pair{Symbol, Symbol}, synapse::AbstractSynapseModel,
+        rule::Union{AbstractConnectionRule, AbstractConnectivity, Nothing} = nothing;
+        weight = nothing, delay = nothing, seed = nothing, index_type = nothing,
+        plasticity = nothing, adjust = nothing, kw...
     )
-    nt = NamedTuple(kw)
-    _check_projkw(nt, pair)
-    push!(nb.projspecs, _ConnSpec(pair.first, pair.second, synapse, nt, plasticity))
+    rule = _connection_rule(pair, rule; kw...)
+    if rule isa AbstractConnectivity
+        _reject_options(
+            pair, "prebuilt `connectivity`", "Give these when constructing the connectome.";
+            weight, delay, seed, index_type
+        )
+        args = (;)
+    else
+        required = (; weight, delay, seed)
+        missing = filter(k -> required[k] === nothing, keys(required))
+        isempty(missing) || throw(
+            ArgumentError("$(_project_call(pair)) is missing $(_kw_names(missing)). Pass `weight`, `delay` and `seed` with a rule.")
+        )
+        args = (; weight, delay, seed, index_type = something(index_type, Int))
+    end
+    push!(nb.projspecs, _ConnSpec(pair.first, pair.second, synapse, rule, args, adjust, plasticity))
     return nb
 end
+project!(nb::NetworkBuilder, src::Symbol, synapse::AbstractSynapseModel, rule = nothing; kw...) =
+    project!(nb, src => :all, synapse, rule; kw...)
+export project!
 
-# `_build_projection` reads these as plain fields, so a missing one would otherwise surface as
-# `type NamedTuple has no field weight` at `build` time, far from the offending call.
-const _PROJ_KWARGS = (
-    :p, :indegree, :weight, :delay, :seed, :connectivity, :kernel, :count, :allow_self, :replace, :period,
-    :adjust, :index_type,
-)
+_project_call(pair) = "project!(:$(pair.first) => :$(pair.second), …)"
+_kw_names(names) = join(("`$k`" for k in names), ", ", " and ")
 
-function _check_projkw(kw::NamedTuple, pair)
-    # `_build_projection` reads the keywords it knows by name, so an unrecognised one (a misspelling,
-    # typically) is silently dropped and the projection is built with that setting's default.
-    unknown = filter(k -> !(k in _PROJ_KWARGS), keys(kw))
-    isempty(unknown) || throw(
-        ArgumentError(
-            "project!(:$(pair.first) => :$(pair.second), …) got unknown keyword(s) " *
-                join(("`$k`" for k in unknown), ", ", " and ") *
-                "; supported: " * join(("`$k`" for k in _PROJ_KWARGS), ", ")
-        )
-    )
-    _given(k) = haskey(kw, k) && getfield(kw, k) !== nothing
-    _given(:indegree) && any(_given, (:p, :kernel, :count, :connectivity)) && throw(
-        ArgumentError(
-            "project!(:$(pair.first) => :$(pair.second), …) got `indegree` and " *
-                join(("`$k`" for k in (:p, :kernel, :count, :connectivity) if _given(k)), ", ", " and ") *
-                ", which set the connections in different ways; give one"
-        )
-    )
-    get(kw, :replace, false) === true && !_given(:indegree) && throw(
-        ArgumentError(
-            "project!(:$(pair.first) => :$(pair.second), …): only `indegree` can connect a pair more than once, " *
-                "so `replace = true` needs it"
-        )
-    )
-    _given(:connectivity) && return nothing                    # prebuilt: nothing else is read
-    needed = _given(:kernel) || _given(:indegree) ? (:weight, :delay, :seed) : (:p, :weight, :delay, :seed)
-    missing_kw = filter(!_given, needed)
-    isempty(missing_kw) || throw(
-        ArgumentError(
-            "project!(:$(pair.first) => :$(pair.second), …) is missing " *
-                join(("`$k`" for k in missing_kw), ", ", " and ") *
-                (
-                _given(:kernel) ? " (a `kernel` projection needs `weight`, `delay` and `seed`)" :
-                    " (pass `p` for fixed-probability wiring, `indegree` for a fixed number of inputs, `kernel` for distance-dependent, or `connectivity` for a prebuilt connectome)"
-            )
-        )
-    )
+function _reject_options(pair, choice, advice; kw...)
+    unused = filter(k -> kw[k] !== nothing, keys(kw))
+    isempty(unused) || throw(ArgumentError("$(_project_call(pair)) got $choice and $(_kw_names(unused)). $advice"))
     return nothing
 end
-project!(nb::NetworkBuilder, src::Symbol, synapse::AbstractSynapseModel; kw...) =
-    project!(nb, src => :all, synapse; kw...)
-export project!
+
+function _connection_rule(
+        pair, rule; p = nothing, indegree = nothing, kernel = nothing, count = nothing,
+        period = nothing, allow_self = nothing, replace = nothing, connectivity = nothing, unknown...
+    )
+    isempty(unknown) || throw(
+        ArgumentError("$(_project_call(pair)) got unknown keyword(s) $(_kw_names(keys(unknown))). Check the spelling or omit them.")
+    )
+    if rule !== nothing
+        _reject_options(
+            pair, nameof(typeof(rule)), "Omit these keywords or use the keyword form alone.";
+            p, indegree, kernel, count, period, allow_self, replace, connectivity
+        )
+        return rule
+    end
+    if indegree !== nothing
+        _reject_options(
+            pair, "`indegree`", "Give only `indegree` to set the number of inputs."; p, kernel, count, connectivity, period
+        )
+        return FixedIndegree(indegree; replace, allow_self)
+    end
+    replace === nothing || throw(
+        ArgumentError(
+            "$(_project_call(pair)) got `replace`, but only `indegree` can connect a pair more than once. " *
+                "Omit `replace` or give `indegree`."
+        )
+    )
+    if connectivity !== nothing
+        _reject_options(pair, "`connectivity`", "Omit these keywords for a prebuilt connectome."; p, kernel, count, period, allow_self)
+        connectivity isa AbstractConnectivity || throw(
+            ArgumentError("$(_project_call(pair)) needs a `SparseCSR` for `connectivity`. Pass a rule as the fourth argument.")
+        )
+        return connectivity
+    end
+    if kernel !== nothing
+        _reject_options(pair, "`kernel`", "Give either `kernel` or `p`."; p)
+        return count === nothing ? DistanceKernel(kernel; period, allow_self) : DistanceFixedCount(kernel, count; period, allow_self)
+    end
+    if count !== nothing || period !== nothing
+        choice = p === nothing ? "" : " in place of `p`"
+        throw(ArgumentError("$(_project_call(pair)) needs `kernel`$choice to use `count` or `period`."))
+    end
+    p === nothing && throw(
+        ArgumentError("$(_project_call(pair)) is missing `p`. Pass a rule, `p`, `indegree`, `kernel` or `connectivity`.")
+    )
+    return FixedProbability(p; allow_self)
+end
 
 """
     drive!(nb, drive) -> nb
@@ -229,41 +262,47 @@ function drive!(nb::NetworkBuilder, target::Symbol, drive)
 end
 
 """
-    drive!(nb, target, synapse; rate, n_ext, p, weight=1.0, delay=1.0, seed=nothing, fire_seed=nothing, adjust=nothing) -> nb
+    drive!(nb, target, synapse, rule; rate, n_ext, weight=1.0, delay=1.0, seed=nothing, fire_seed=nothing, adjust=nothing, index_type=Int) -> nb
+    drive!(nb, target, synapse; rate, n_ext, p, …) -> nb
 
-Attach a streaming external Poisson drive to the `target` sub-population: `n_ext` virtual Poisson sources
-(rate `rate` Hz) wired to `target` by `fixed_prob(p)`, delivering through any `synapse` model (the
-postsynaptic kinetics). Appended as a drive projection (a [`PoissonSource`](@ref) over an empty outer
-CSR), materialised at [`build`](@ref) once `target`'s global range is known. `adjust` (e.g.
-[`correlate_weights`](@ref)) optionally rescales the external weights. A source reaches several neurons, and its
-spikes are the same for every member of a batch; for events drawn anew by every neuron and member, give a stimulus
-instead (`drive!(nb, target, synapse, stimulus)`).
+Connect `n_ext` virtual Poisson sources firing at `rate` Hz to `target` through `synapse`.
+Use [`FixedIndegree`](@ref) for a fixed number of inputs per neuron, [`FixedProbability`](@ref)
+(`p` in the short form), or a custom [`AbstractConnectionRule`](@ref). Virtual sources have no
+positions and are distinct from every target, even one with the same index.
 
-`seed` keys the wiring and `fire_seed` the firing. A drive without a `seed` gets one from its position among
-the drives of `nb`, so the drives are independent; without a `fire_seed`, `seed` keys the firing too. Drives
-with the same `fire_seed` and `rate` share their external spikes (a common-mode source).
+[`build`](@ref) adds a [`PoissonSource`](@ref) projection. As in [`project!`](@ref), `adjust`
+can change the connectome before it moves to the device. Each source sends the same spikes
+to all its targets and all members of a batch. For events drawn anew for each neuron and
+member, pass a stimulus as the fourth argument.
+
+`seed` keys the wiring and `fire_seed` the firing. Each drive without a `seed` gets one
+from its position among the drives of `nb`. The default `fire_seed` is `seed`. Drives with
+the same `fire_seed` and `rate` share their external spikes.
 """
 function drive!(
-        nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel;
-        rate, n_ext::Integer, p::Real, weight = 1.0, delay = 1.0, seed = nothing,
-        fire_seed = nothing, adjust = nothing, index_type::Type = Int
+        nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, rule::AbstractConnectionRule;
+        rate, n_ext::Integer, weight = nothing, delay = nothing, seed = nothing, fire_seed = nothing,
+        adjust = nothing, index_type = nothing, p = nothing
+    )
+    p === nothing || throw(ArgumentError("drive! got a rule and `p`. Omit `p` or pass only `p` for fixed probability."))
+    rule isa _DistanceRule && throw(
+        ArgumentError(
+            "drive! cannot use $(nameof(typeof(rule))) because virtual sources have no positions. " *
+                "Use FixedProbability or FixedIndegree."
+        )
     )
     any(x -> x isa _ByDistance, (weight, delay)) && throw(
         ArgumentError("drive! cannot use `by_distance` because virtual sources have no positions. Use a number, `f(pre)` or `f(pre, post)`.")
     )
     seed === nothing && (seed = _drive_seed(count(s -> s isa _SourceSpec, nb.projspecs)))
-    push!(
-        nb.projspecs, _SourceSpec(
-            target, synapse,
-            (;
-                rate = rate, n_ext = Int(n_ext), p = p, weight = weight, delay = delay,
-                seed = seed % UInt64, fire_seed = fire_seed === nothing ? nothing : (fire_seed % UInt64),
-                adjust = adjust, index_type = index_type,
-            )
-        )
-    )
+    fire_seed = something(fire_seed, seed) % UInt64
+    seed = seed % UInt64 ⊻ 0x243f6a8885a308d3     # wiring stream, independent of the per-step firing stream
+    args = (; weight = something(weight, 1.0), delay = something(delay, 1.0), seed, index_type = something(index_type, Int))
+    push!(nb.projspecs, _SourceSpec(target, synapse, rule, args, adjust, rate, Int(n_ext), fire_seed))
     return nb
 end
+drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel; p::Real, kw...) =
+    drive!(nb, target, synapse, FixedProbability(p); kw...)
 
 """
     drive!(nb, target, synapse, stimulus) -> nb
@@ -403,105 +442,68 @@ function _combine_positions(positions::Vector, sizes::Vector{Int})
     return reduce(vcat, positions)
 end
 
-function _check_prebuilt(conn, spec::_ConnSpec, sources, targets, N::Int)
-    what = "project!(:$(spec.src) => :$(spec.dst), …): the prebuilt `connectivity`"
-    npre(conn) == npost(conn) == N || throw(
+# A prebuilt connectome, a custom rule or an adjuster could connect the wrong populations without going out of bounds.
+function _check_connectome(conn, spec, n, description)
+    call = n.external ? "drive!(…, :$(spec.dst), …)" : _project_call(spec.src => spec.dst)
+    what = "$call: $description"
+    conn isa AbstractConnectivity || throw(ArgumentError("$what must be a `SparseCSR`. Return one from `Dewdrop.connectome`."))
+    npre(conn) == n.npre && npost(conn) == n.npost || throw(
         DimensionMismatch(
-            "$what is $(npre(conn)) × $(npost(conn)), but this network needs $N × $N (flat indices over all populations)"
+            "$what is $(npre(conn)) × $(npost(conn)), but this network needs $(n.npre) × $(n.npost) (flat indices over all populations)"
         )
     )
-    return _check_populations(conn, what, "population :$(spec.src)" => sources, "population :$(spec.dst)" => targets)
-end
-
-# A connectome that the caller made, or rewired in an `adjust` hook, carries flat indices: with those of other
-# populations it would run without an error.
-function _check_populations(conn, what, sources::Pair, targets::Pair)
     nedges(conn) == 0 && return nothing
-    for (role, idx, (name, rng)) in (("sources", conn.src, sources), ("targets", conn.post, targets))
+    source = n.external ? "the range of the sources" : "population :$(spec.src)"
+    for (role, idx, name, rng) in (("sources", conn.src, source, n.sources), ("targets", conn.post, "population :$(spec.dst)", n.targets))
         lo, hi = extrema(idx)
         (lo in rng && hi in rng) || throw(ArgumentError("$what has $role in $lo:$hi, but $name is $rng"))
     end
     return nothing
 end
 
-# build one projection's connectivity from its spec, resolving src/dst names against the registry.
+# Build and adjust on the host so only the finished connectome moves to the device.
+function _build_connectome(spec, neurons, arch)
+    rule = spec.rule
+    if rule isa AbstractConnectivity
+        _check_connectome(rule, spec, neurons, "the prebuilt `connectivity`")
+        conn = spec.adjust === nothing ? rule : deepcopy(rule)
+    else
+        if rule isa _DistanceRule && neurons.positions === nothing
+            throw(
+                ArgumentError(
+                    "$(_project_call(spec.src => spec.dst)) needs `positions` for $(nameof(typeof(rule))). " *
+                        "Give them to each `population!`."
+                )
+            )
+        end
+        conn = connectome(rule, neurons; spec.kw...)
+        if !(rule isa Union{FixedProbability, FixedIndegree, _DistanceRule})   # avoid a second pass over built-in draws
+            _check_connectome(conn, spec, neurons, "the connectome returned by $(nameof(typeof(rule)))")
+        end
+    end
+    if spec.adjust !== nothing
+        _apply_adjust(spec.adjust, conn, neurons.sources, neurons.targets)
+        _check_connectome(conn, spec, neurons, "after `adjust`, the connectome")
+    end
+    return on_architecture(arch, conn)
+end
+
 _build_projection(spec::_InputSpec, reg::NamedTuple, positions, arch, N::Int) =
     Projection(SynapticInput(spec.synapse, spec.stimulus, _subrange(reg, spec.dst)), _empty_csr(arch, N))
 function _build_projection(spec::_ConnSpec, reg::NamedTuple, positions, arch, N::Int)
     sources = _subrange(reg, spec.src)
     targets = _subrange(reg, spec.dst)
-    kw = spec.kw
-    it = get(kw, :index_type, Int)   # opt-in narrow connectome indices (e.g. Int32 halves the scatter bandwidth)
-    # Build the connectome on the host (the top-k heap is host-side regardless of `arch`), run any `adjust`
-    # weight hook host-side, then move the finished CSR onto `arch` at the end (the Projection below); so
-    # adjusters like `correlate_weights` never touch a device array, with no host↔device round-trip.
-    conn = if haskey(kw, :connectivity) && kw.connectivity !== nothing
-        _check_prebuilt(kw.connectivity, spec, sources, targets, N)
-        get(kw, :adjust, nothing) === nothing ? kw.connectivity : deepcopy(kw.connectivity)   # `adjust` works in place
-    elseif haskey(kw, :kernel) && kw.kernel !== nothing
-        positions === nothing && throw(ArgumentError("distance-kernel projection :$(spec.src)=>:$(spec.dst) needs population `positions`"))
-        if haskey(kw, :count) && kw.count !== nothing
-            distance_fixed_count(
-                CPU(), positions; kernel = kw.kernel, count = kw.count, weight = kw.weight,
-                delay = kw.delay, seed = kw.seed, allow_self = get(kw, :allow_self, false),
-                period = get(kw, :period, nothing), sources = sources, targets = targets, index_type = it
-            )
-        else
-            distance_prob(
-                CPU(), positions; kernel = kw.kernel, weight = kw.weight, delay = kw.delay,
-                seed = kw.seed, allow_self = get(kw, :allow_self, false),
-                period = get(kw, :period, nothing), sources = sources, targets = targets, index_type = it
-            )
-        end
-    elseif haskey(kw, :indegree) && kw.indegree !== nothing
-        fixed_indegree(
-            CPU(), N, N, kw.indegree; weight = kw.weight, delay = kw.delay, seed = kw.seed,
-            allow_self = get(kw, :allow_self, false), replace = something(get(kw, :replace, nothing), false),
-            sources = sources, targets = targets, index_type = it
-        )
-    else
-        fixed_prob(
-            CPU(), N, N, kw.p; weight = kw.weight, delay = kw.delay, seed = kw.seed,
-            allow_self = get(kw, :allow_self, false), sources = sources, targets = targets, index_type = it
-        )
-    end
-    # optional post-build hook: `project!(…; adjust = conn -> …)` runs over the materialised connectivity
-    # (e.g. in-degree-scaled / spatially-correlated weights). A 2-arg adjuster `(conn, ctx)` additionally
-    # receives the projection's resolved `(; sources, targets)` ranges: e.g. `correlate_weights`, which
-    # normalises the in-degree over the destination sub-population.
-    adj = get(kw, :adjust, nothing)
-    if adj !== nothing
-        _apply_adjust(adj, conn, sources, targets)
-        _check_populations(
-            conn, "project!(:$(spec.src) => :$(spec.dst), …): after `adjust`, the connectome",
-            "population :$(spec.src)" => sources, "population :$(spec.dst)" => targets
-        )
-    end
-    return Projection(spec.synapse, on_architecture(arch, conn); plasticity = spec.plasticity)   # host → device
+    neurons = (; npre = N, npost = N, sources, targets, positions, external = false)
+    conn = _build_connectome(spec, neurons, arch)
+    return Projection(spec.synapse, conn; spec.plasticity)
 end
 
-# Materialise a targeted Poisson drive spec (`drive!(nb, target, synapse; …)`) into a
-# drive projection: build the `n_ext × N` external connectome into the destination sub-population's
-# global range, optionally rescale its weights (`adjust`), and wrap a `PoissonSource` over the chosen synapse
-# with an empty outer CSR (so the network scatter is a no-op; the wiring lives inside the source).
+# The wiring lives in the PoissonSource. An empty outer connectome keeps network spikes out of the drive.
 function _build_projection(spec::_SourceSpec, reg::NamedTuple, positions, arch, N::Int)
-    rng = _subrange(reg, spec.dst)
-    kw = spec.kw
-    wseed = kw.seed ⊻ 0x243f6a8885a308d3     # wiring stream, independent of the per-step firing stream
-    extconn = fixed_prob(
-        CPU(), kw.n_ext, N, kw.p; weight = kw.weight, delay = kw.delay,   # build host-side
-        seed = wseed, sources = 1:(kw.n_ext), targets = rng, index_type = get(kw, :index_type, Int)
-    )
-    if kw.adjust !== nothing                                                                # adjust host-side
-        _apply_adjust(kw.adjust, extconn, 1:(kw.n_ext), rng)
-        _check_populations(
-            extconn, "drive!(…, :$(spec.dst), …): after `adjust`, the connectome",
-            "the range of the sources" => 1:(kw.n_ext), "population :$(spec.dst)" => rng
-        )
-    end
-    extconn = on_architecture(arch, extconn)                                                # then move onto the device
-    fseed = kw.fire_seed === nothing ? kw.seed : kw.fire_seed                               # firing stream (shareable)
-    return Projection(PoissonSource(spec.synapse, extconn; rate = kw.rate, seed = fseed), _empty_csr(arch, N))
+    targets = _subrange(reg, spec.dst)
+    neurons = (; npre = spec.n_ext, npost = N, sources = 1:spec.n_ext, targets, positions = nothing, external = true)
+    extconn = _build_connectome(spec, neurons, arch)
+    return Projection(PoissonSource(spec.synapse, extconn; spec.rate, seed = spec.fire_seed), _empty_csr(arch, N))
 end
 
 # Apply the post-build `adjust` hook, accepting either a 2-arg `(conn, ctx)` adjuster (given the resolved

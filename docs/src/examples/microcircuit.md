@@ -241,7 +241,7 @@ end
 nothing # hide
 ```
 
-The list covers the whole network, so we pass `:all => :all` to [`project!`](@ref).
+The list covers the whole network, so we pass it to [`project!`](@ref) for `:all => :all`.
 All recurrent connections and the external drive use the same synapse model.
 
 ```@example microcircuit
@@ -251,8 +251,7 @@ function microcircuit(scale; arch)
     nb, v0 = populations(n, dc; arch)
     factor = sqrt(scale) * charge_factor
     drive!(nb, :all, syn, background(n, scale, J / factor))
-    connectivity = wiring(n, counts(scale), W ./ factor, dt)
-    project!(nb, :all => :all, syn; connectivity)
+    project!(nb, :all => :all, syn, wiring(n, counts(scale), W ./ factor, dt))
     return build(nb), v0
 end
 
