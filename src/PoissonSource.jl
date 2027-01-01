@@ -115,11 +115,7 @@ _plastic_conn(s::Union{PoissonSource, SpikeSourceArray}, conn) = s.extconn
 # Keep the rule on the projection, where the backend and batch checks look for it.
 function _upload_projection(p::Projection{<:Union{PoissonSource, SpikeSourceArray}}, arch)
     s = p.synapse
-    for rule in (s.plasticity, p.plasticity)
-        rule isa Union{Nothing, AbstractPlasticityRule} || throw(
-            ArgumentError("$(nameof(typeof(s))) got $(nameof(typeof(rule))) for `plasticity`. Use STDP, STD, or nothing.")
-        )
-    end
+    foreach(rule -> _check_plasticity(nameof(typeof(s)), rule), (s.plasticity, p.plasticity))
     s.plasticity === nothing && return p
     p.plasticity === nothing || throw(ArgumentError("Projection got `plasticity` twice. Give it only on the $(nameof(typeof(s))) or only on the projection."))
     source = s isa PoissonSource ? PoissonSource(s.synapse, s.extconn, s.rate, s.seed) : SpikeSourceArray(s.synapse, s.extconn, s.spikes)
@@ -129,6 +125,8 @@ end
 # `_source_spikes!` reads column `n + 1` every step, so a pattern shorter than the run is a BoundsError
 # deep in the loop. Say so at init instead, as `stim_validate` does for TimedArray.
 function _check_synapse(s::SpikeSourceArray, N, nsteps, dt)
+    s.spikes isa AbstractMatrix && (eltype(s.spikes) === Bool || all(x -> x == 0 || x == 1, s.spikes)) ||
+        throw(ArgumentError("SpikeSourceArray needs a matrix of Boolean `spikes` with one row per source and one column per step."))
     size(s.spikes, 1) == npre(s.extconn) || throw(         # a single row would broadcast to every source
         ArgumentError(
             "SpikeSourceArray pattern has $(size(s.spikes, 1)) rows but `extconn` has $(npre(s.extconn)) sources " *

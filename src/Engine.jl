@@ -326,8 +326,14 @@ Base.@constprop :aggressive function _init(
     # plastic projections (STDP) build a PlasticState (mutable weights + traces); static ones the
     # base synapse state. The compacted scatter walks active sources only, so it cannot drive STDP's
     # postsynaptic-potentiation branch: plastic projections require the edge scatter.
-    scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
-        throw(ArgumentError("STDP (plastic projections) require scatter = :edge; the compacted scatter cannot drive the postsynaptic potentiation branch"))
+    for p in prob.projections
+        p.plasticity === nothing && continue
+        scatter === :compacted &&
+            throw(ArgumentError("scatter = :compacted is not supported with plasticity ($(nameof(typeof(p.plasticity)))). Use scatter = :edge or :auto."))
+        # The spikes of a source that learns pair with those of the neurons in the same step.
+        is_source_synapse(p.synapse) && filter(in((:threshold, :propagate)), phases(prob.schedule)) !== (:threshold, :propagate) &&
+            throw(ArgumentError("$(nameof(typeof(p.synapse))) with plasticity fires in the phase `:propagate`, which the schedule must have once, after `:threshold`. Got $(phases(prob.schedule))."))
+    end
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)

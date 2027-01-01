@@ -115,7 +115,8 @@ edges = collect(zip(Array(ext.src), Array(ext.post), Array(w)))
 
 After 100 seconds the weights cluster near the two bounds. For edge `e`, `edges[e]` gives
 the source row, the target's index in the network, and the final weight. The [`Probe`](@ref)
-records that weight once per simulated second in `sol.record.weights.data[e, :]`.
+records that weight once per simulated second in `sol.record.weights.data[e, :]`. In a [`batch`](@ref), use
+`mode = :multirun` with such a probe, since the `:block` mode stacks the projections of all members in `g.syns`.
 
 To replay spikes, give [`drive!`](@ref) a Boolean matrix in place of `rate` and `n_ext`.
 Rows are sources and columns are steps. Here two sources each fire once in a 1 ms run.
