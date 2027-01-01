@@ -89,7 +89,8 @@ Adapt.@adapt_structure AggMonitor
 # The fused step can skip storing the accumulators unless a monitor reads them.
 # A probe can read anything. Resolve this from the types alone (see _accum_sinks).
 @inline _reads_accum(::Type{M}) where {M} = fieldtype(M, :src) <: Union{AccumSrc, ProbeSrc}
-@inline _any_reads_accum(::Type{NT}) where {NT <: NamedTuple} = any(_reads_accum, fieldtypes(NT))
+# The annotation is for runs with code coverage, where Julia does not fold it on its own, and a step would allocate.
+Base.@assume_effects :foldable _any_reads_accum(::Type{NT}) where {NT <: NamedTuple} = any(_reads_accum, fieldtypes(NT))
 
 const WindowMonitor = Union{PerUnitMonitor, AggMonitor}
 # The remainder that a bin discards is still part of the run.
@@ -111,23 +112,36 @@ _step_limit(m::WindowMonitor, nsteps) = max(nsteps, size(m.buf.store)[end] * max
 _sum_zero(T, S) = zero(T)
 _sum_zero(::Type{<:Union{Float32, Float64}}, ::Type{Bool}) = 0
 
-# A vector has one implicit column. Reading through the selection directly
-# avoids copying the indices of a view. Keep the sum and store together:
-# inlining or returning the sum can change the SIMD width for dual numbers.
-@noinline function _aggregate_member!(w, vals, reducer, b, add)
-    T = eltype(w)
-    acc = _sum_zero(T, eltype(vals))
-    @inbounds @simd for i in axes(vals, 1)
-        acc += vals[i, b]
+# The order of a floating-point sum decides its last bits. `@simd` leaves the order to the compiler, which chooses by the
+# processor and by the shape of `vals`. So fill 32 lanes in turn, and add those: this gives the same bits everywhere.
+@inline _add_to_lanes(lanes::NTuple{W}, vals, i, b) where {W} = ntuple(k -> (@inbounds lanes[k] + vals[i + k, b]), Val(W))
+function _sum_column(z, vals, b)
+    n = size(vals, 1)
+    full = n - n % 32
+    lanes = ntuple(_ -> z, Val(32))
+    for i in 0:32:(full - 1)
+        lanes = _add_to_lanes(lanes, vals, i, b)
     end
-    v = _finalize(reducer, T(acc), size(vals, 1))
-    @inbounds w[b] = add ? w[b] + v : v
-    return nothing
+    total = foldl(+, lanes)
+    for i in (full + 1):n
+        total += @inbounds vals[i, b]
+    end
+    return total
+end
+function _sum_column(total::Integer, vals, b)       # in any order
+    @inbounds @simd for i in axes(vals, 1)
+        total += vals[i, b]
+    end
+    return total
 end
 
+# A vector has one implicit column. Reading through the selection directly avoids copying the indices of a view.
 function _aggregate!(w, ::Array, reducer, vals, add)
+    T = eltype(w)
     for b in axes(vals, 2)
-        _aggregate_member!(w, vals, reducer, b, add)
+        total = T(_sum_column(_sum_zero(T, eltype(vals)), vals, b))
+        v = _finalize(reducer, total, size(vals, 1))
+        @inbounds w[b] = add ? w[b] + v : v
     end
     return nothing
 end

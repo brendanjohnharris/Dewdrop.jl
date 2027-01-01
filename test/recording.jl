@@ -323,6 +323,12 @@ end
 @testitem "CPU sums keep the same order for a vector and each member" tags = [:fast] begin
     using Random
 
+    # The order is part of the definition, so that it does not depend on the processor.
+    function in_lanes(x)
+        full = length(x) - length(x) % 32
+        lanes = [foldl(+, x[k:32:full]; init = zero(eltype(x))) for k in 1:32]
+        return foldl(+, x[(full + 1):end]; init = foldl(+, lanes))
+    end
     rng = Xoshiro(1)
     for T in (Float32, Float64), n in [1:70; 1000; 1001]
         input = randn(rng, T, n)
@@ -337,6 +343,7 @@ end
         for name in keys(record)
             total = only(single[name].data)
             @test total ≈ sum(input) atol = n * eps(T) * sum(abs, input)
+            name === :full && @test total === in_lanes(input)
             @test all(isequal(total), members[name].data)
         end
     end
