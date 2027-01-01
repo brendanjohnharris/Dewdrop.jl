@@ -61,6 +61,35 @@ end
     @test dw1 ≈ dw5 rtol = 1.0e-12       # plasticity uses actual spike times, not delivery time
 end
 
+@testitem "STDP pairs external spikes at emission with the spike of the target" tags = [:fast] setup = [Plasticity] begin
+    using GPUArrays
+    using LoopVectorization
+
+    # Three sources fire before, with, and after the neuron. The first spike arrives after the neuron fires.
+    rule = STDP(; Aplus = 0.1, Aminus = 0.12, τplus = 2.0, τminus = 3.0, wmin = 0.0, wmax = 1.0)
+    spikes = [n == t for t in (5, 15, 35), n in 1:40]
+    m = LIF(; τ = 10.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    nb = network(; tspan = (0.0, 4.0))
+    population!(nb, :out, m, 1)
+    drive!(nb, :out, DeltaSynapse(), FixedProbability(1.0); spikes, delay = 2.0, weight = 0.5, plasticity = rule)
+    stimulate!(nb, TimedArray(30.0 .* (1:40 .== 15); as = :kick))
+    net = build(nb)
+    expected = [0.5 + rule.Aplus * exp(-1 / rule.τplus), 0.5, 0.5 - rule.Aminus * exp(-2 / rule.τminus)]
+    record = (; w = Probe(g -> g.syns[1].weight; n = 3), s = Spikes())
+    start(backend) = init(net, FixedStep(0.1); backend, record)
+    GPUArrays.allowscalar(false)
+    for g in (start(Serial()), start(Fused()), start(Turbo()), adapt(JLArray, start(Fused())))
+        r = solve!(g).record
+        s = only(g.syns)
+        @test findall(vec(r.s.data)) == [15]
+        @test length(s.x_pre) == 3 && length(s.x_post) == 1
+        @test Array(s.weight) ≈ expected
+        @test r.w.data[:, 14] == fill(0.5, 3)
+        @test r.w.data[:, 15] ≈ [expected[1], 0.5, 0.5]
+        @test r.w.data[:, 35] == Array(s.weight)
+    end
+end
+
 @testitem "STDP: convergence + clamp to [wmin, wmax]" tags = [:fast] setup = [Plasticity] begin
     # repeated potentiating pairs drive w up to wmax; repeated depressing pairs down to wmin
     pot = Dewdrop.STDP(; Aplus = 0.5, Aminus = 0.5, τplus = 20.0, τminus = 20.0, wmin = 1.0, wmax = 6.0)
@@ -84,6 +113,47 @@ end
     end
     @test Array(integ.syns[1].weight)[1] ≈ 6.0      # clamped at wmax
     @test Array(integ.syns[1].weight)[1] ≤ 6.0
+end
+
+@testitem "Poisson inputs learn the same weights as neurons relaying their spikes" setup = [Plasticity] begin
+    N, nsteps, dt = 8, 2000, 0.1f0
+    tspan, alg = (0.0f0, nsteps * dt), FixedStep(dt)
+    m = LIF(; τ = 10.0f0, EL = 0.0f0, Vθ = 1.0f0, Vr = 0.0f0, R = 1.0f0, tref = 0.0f0)
+    syn = ConductanceSynapse(; τ = 5.0f0, Erev = 10.0f0)
+    rule = STDP(; Aplus = 0.002f0, Aminus = 0.003f0, τplus = 5.0f0, τminus = 6.0f0, wmin = 0.01f0, wmax = 0.1f0)
+    function driven(plasticity)
+        nb = network(; tspan)
+        population!(nb, :other, m, 1)
+        population!(nb, :out, Heterogeneous(m; Vθ = Float32[1, 2]), 2)
+        drive!(
+            nb, :out, syn; rate = 300, n_ext = N, p = 1.0, seed = 9, fire_seed = 4,
+            weight = i -> 0.01f0 * i, delay = i -> steps(mod1(i, 3)), plasticity
+        )
+        return build(nb)
+    end
+    # Give the relays the spike trains from the same drive with fixed weights.
+    source = Probe(g -> g.syns[1].spiked; n = N)
+    spikes = solve(driven(nothing), alg; record = (; source)).record.source.data
+    net = driven(rule)
+    c = only(net.projections).synapse.extconn
+    edges = [(c.src[e], N + c.post[e], c.weight[e], steps(c.delay[e])) for e in eachindex(c.weight)]
+    relay = network(; tspan)
+    population!(relay, :in, m, N)
+    population!(relay, :out, net.model, 3)
+    stimulate!(relay, TimedArray([2 .* spikes; zeros(Float32, 3, nsteps)]; as = :kick))
+    project!(relay, :in => :out, syn, SparseCSR(CPU(), edges; npre = N + 3, npost = N + 3); plasticity = rule)
+
+    record = (; s = Spikes(), g = Trace(:g; projection = 1), w = Probe(g -> g.syns[1].weight; n = length(edges)))
+    expected = solve(build(relay), alg; record).record
+    actual = solve(net, alg; record).record
+    @test expected.s.data[1:N, :] == spikes
+    @test actual.s.data == expected.s.data[(N + 1):end, :] && any(actual.s.data)
+    @test actual.g.data == expected.g.data[(N + 1):end, :]
+    @test actual.w.data == expected.w.data
+    @test eltype(actual.w.data) == Float32
+    @test all(rule.wmin .≤ actual.w.data .≤ rule.wmax)
+    @test actual.w.data[:, end] != c.weight
+    @test c.weight == 0.01f0 .* c.src
 end
 
 @testitem "STDP: mutable weight is separate; shared CSR immutable" tags = [:fast] setup = [Plasticity] begin
@@ -296,6 +366,75 @@ end
     @test_throws ArgumentError init(net(1), FixedStep(0.1))                      # the resource is per neuron: npre == npost
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted)
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted, batch = 2)
+end
+
+@testitem "STD depletes a virtual source once for all its targets" setup = [Plasticity] begin
+    using GPUArrays
+
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    ext = SparseCSR(CPU(), [(1, 1, 2.0, steps(1)), (1, 3, 3.0, steps(1))]; npre = 1, npost = 3)
+    plasticity = STD(; U = 0.4, τD = 5.0)
+    # Both sources fire on every step. The first two kicks arrive on steps 2 and 3.
+    d = exp(-1 / m.τ)
+    x = 1 - plasticity.U * exp(-1 / plasticity.τD)
+    expected = [2.0, 0.0, 3.0] * [0.0 d d * (d + x)]
+    GPUArrays.allowscalar(false)
+    for projection in (
+            PoissonSource(DeltaSynapse(), ext; rate = 1000, plasticity),
+            SpikeSourceArray(DeltaSynapse(), ext, fill(true, 1, 3); plasticity),
+        )
+        net = DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 3.0), projection)
+        start(; kw...) = init(net, FixedStep(1.0); record = (; V = Trace(:V)), kw...)
+        for g in (start(; backend = Serial()), start(), adapt(JLArray, start()))
+            @test solve!(g).record.V.data ≈ expected
+            @test Array(only(g.syns).weight) == ext.weight
+        end
+        for g in (start(; batch = 2), adapt(JLArray, start(; batch = 2)))
+            v = solve!(g).record.V.data
+            @test v[:, 1, :] ≈ v[:, 2, :] ≈ expected
+        end
+    end
+end
+
+@testitem "a replay that learns ends with its spikes" tags = [:fast] setup = [Plasticity] begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    ext = SparseCSR(CPU(), [(1, 1, 2.0, steps(1))]; npre = 1, npost = 1)
+    rule = STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0)
+    # without monitors, which end with the run too
+    function further(projection; kw...)
+        g = init(DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 3.0), projection), FixedStep(1.0); kw...)
+        solve!(g)
+        return step!(g).n
+    end
+    for (plasticity, kw) in ((rule, (;)), (STD(), (;)), (STD(), (; batch = 2)))
+        @test_throws r"State\) covers only 3" further(SpikeSourceArray(DeltaSynapse(), ext, trues(1, 3); plasticity); kw...)
+        @test further(SpikeSourceArray(DeltaSynapse(), ext, trues(1, 4); plasticity); kw...) == 4
+        @test further(PoissonSource(DeltaSynapse(), ext; rate = 1000, plasticity); kw...) == 4
+    end
+end
+
+@testitem "a source learns only if it fires after the neurons" tags = [:fast] setup = [Plasticity] begin
+    m = LIF(; τ = 10.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    rule = STDP(; Aplus = 0.1, Aminus = 0.2, τplus = 2.0, τminus = 3.0, wmin = 0.0, wmax = 2.0)
+    function start(plasticity, phases...; kw...)
+        nb = network(; tspan = (0.0, 3.0))
+        population!(nb, :x, m, 1)
+        drive!(nb, :x, DeltaSynapse(); p = 1.0, spikes = Bool[1 0 0], weight = 1.2, plasticity)
+        return init(build(nb; schedule = Schedule(phases...)), FixedStep(1.0); kw...)
+    end
+    default = Dewdrop.DEFAULT_PHASES
+    g = start(rule, default...)
+    solve!(g)
+    @test only(g.syns).weight ≈ [1.2 + 0.1 * exp(-1 / 2)]
+    for plasticity in (rule, STD()), phases in (
+                (:propagate, :deliver, :integrate, :threshold, :reset, :record),
+                (:deliver, :integrate, :threshold, :reset, :record),
+                (:deliver, :integrate, :threshold, :propagate, :propagate, :reset, :record),
+            )
+        @test_throws r"SpikeSourceArray with plasticity.*`:propagate`.*after `:threshold`" start(plasticity, phases...)
+    end
+    @test solve!(start(nothing, :deliver, :integrate, :threshold, :reset, :record)).spike_count == [1]    # without a rule it fires by itself
+    @test_throws r"compacted.*\(STD\)" start(STD(), default...; scatter = :compacted)
 end
 
 @testitem "integer parameters of a plasticity rule become floats" tags = [:fast] setup = [Plasticity] begin

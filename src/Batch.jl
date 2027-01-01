@@ -433,9 +433,16 @@ Base.@constprop :aggressive function _batched_init(
     # STDP in the ensemble batch needs per-column (nedges,B) weights + traces (a follow-on); the
     # shared-CSR batch deliberately keeps one immutable weight set. Rules that never mutate weights
     # (STD: only a per-member (N,B) resource) opt in via `_batch_plastic_supported`.
-    foreach(p -> p.plasticity === nothing || _check_plastic_wrappable(p.synapse), prob.projections)   # as a single run says
-    any(p -> !(p.plasticity === nothing || _batch_plastic_supported(p.plasticity)), prob.projections) &&
-        throw(ArgumentError("this plasticity rule is not supported in batched runs (per-column weights are not expressible on the shared CSR); run B sequential plastic solves instead"))
+    for p in prob.projections
+        (p.plasticity === nothing || _batch_plastic_supported(p.plasticity)) && continue
+        _plastic_conn(p.synapse, p.conn)    # refuse a drive without connections as in a single run
+        throw(
+            ArgumentError(
+                "$(nameof(typeof(p.plasticity))) needs separate weights for each member. " *
+                    "`batch = B`, `mode = :shared`, and `mode = :fused` share weights. Use `mode = :block` or `mode = :multirun`."
+            )
+        )
+    end
     # `model_overrides` (a NamedTuple of per-member (B) or per-(neuron,member) (N×B) field arrays) wraps the
     # model in a `BatchedModel`, so any neuron-model parameter can vary per member over the shared connectome.
     # The override arrays must be uploaded to `arch` first, exactly like `syn_overrides`, `input`, and

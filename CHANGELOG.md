@@ -28,6 +28,9 @@ All notable changes to Dewdrop.jl are documented here.
   `FixedIndegree`, `DistanceKernel`, or `DistanceFixedCount`). The keywords remain as short forms. `drive!` takes
   rules that need no positions, so each target can receive a fixed number of external inputs. Define
   `Dewdrop.connectome` for a new rule (#70).
+- `PoissonSource`, `SpikeSourceArray`, and `drive!` accept `plasticity = STDP(…)` or `plasticity = STD(…)`
+  on the connections from virtual sources. To replay spikes with `drive!`, pass a Boolean matrix
+  `spikes` with one row per source and one column per step in place of `rate` and `n_ext` (#59).
 - `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
   group can have its own trained parameters (#24).
 - `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.

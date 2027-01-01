@@ -145,6 +145,9 @@ end
     learning(rule) = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity = rule)
     stdp = learning(STDP(; Aplus = 0.001, Aminus = 0.001, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 0.5))
     std = learning(STD(; U = 0.2, τD = 400.0))
+    ext = fixed_prob(CPU(), 3, 8, 1.0; weight = 0.1, delay = 1.0, seed = 1)
+    source = PoissonSource(current.synapse, ext; rate = 15.0, plasticity = stdp.plasticity)
+    replay = SpikeSourceArray(current.synapse, ext, fill(true, 3, 50); plasticity = std.plasticity)
     stimuli = (FunctionalCurrent(t -> 0.1 * t), WhiteNoise(1.0; seed = 1))
     monitors() = (; s = Spikes(), v = Trace(:V), a = Aggregate(Trace(:V), :mean))
     net(model; kw...) = DewdropNetwork(model, 8; input = 25.0, tspan = (0.0, 5.0), kw...)
@@ -171,6 +174,8 @@ end
             ("MultiModel", net(mixed), (; backend = fused)),
             ("STDP", net(lif; projection = stdp), (; backend = serial)),
             ("STD", net(lif; projection = std), (; backend = serial)),
+            ("PoissonSource with STDP", net(mixed; projection = source), (; backend = fused)),
+            ("SpikeSourceArray with STD", net(lif; projection = replay), (; batch = 2)),
             ("DualExpSynapse", net(lif; projection = dual), (; backend = fused)),
             ("stimuli", net(lif; stimuli), (; backend = fused)),
             ("monitors", net(lif), (; record = monitors())),
