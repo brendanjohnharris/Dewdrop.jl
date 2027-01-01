@@ -35,7 +35,10 @@ for to_unit in (
     )
     @eval Dewdrop.$to_unit(x::AbstractArray) = _has_unit(x) ? map(Dewdrop.$to_unit, x) : x
 end
+Dewdrop._unit(::Val{:ms}) = u"ms"
+Dewdrop._unit(::Val{:μm}) = u"μm"
 @inline Dewdrop._delayval(d::Quantity) = Dewdrop._delayval(Dewdrop.to_time(d))   # a synaptic delay
+@inline Dewdrop._edgedelay(d::Quantity) = Dewdrop._edgedelay(Dewdrop.to_time(d))
 
 Dewdrop.convertfloat(::Type{T}, x::Quantity) where {T <: AbstractFloat} = Dewdrop.convertfloat(T, ustrip(x)) * unit(x)
 
@@ -66,10 +69,14 @@ Dewdrop.to_weight(x::Quantity) = Dewdrop._to_kind(Dewdrop._weight_kind(x), x)
 end
 Dewdrop.to_canonical(x::Quantity) = float(ustrip(_canonical_unit(dimension(x)), x))
 
-# A parameter whose default has a unit takes values of that dimension.
-function Dewdrop._like(default::Quantity)
+# A parameter whose default has a unit takes values of that dimension. `default()` is only asked for when a value has a unit.
+function Dewdrop._like(default::Function)
     like(x) = x
-    like(x::Quantity) = dimension(x) === dimension(default) ? Dewdrop.to_canonical(x) : throw(DimensionError(default, x))
+    function like(x::Quantity)
+        d = default()
+        d isa Quantity && dimension(x) !== dimension(d) && throw(DimensionError(d, x))
+        return Dewdrop.to_canonical(x)
+    end
     like(x::AbstractArray) = _has_unit(x) ? map(like, x) : x
     return like
 end

@@ -55,7 +55,13 @@ export line_positions, grid_positions, ring_positions
 end
 
 # Lengths may have units, which are stripped to μm wherever a length comes in. Plain lengths only have to agree among
-# themselves. A kernel that the user wrote gets the plain distance.
+# themselves. A kernel that types its distance as a quantity, as in `f(d::Unitful.Length)`, gets it in μm with its unit,
+# and any other kernel gets the plain number.
+function _takes_length(kernel)
+    unit = _unit(Val(:μm))
+    unit === nothing || applicable(kernel, 1.0) || !applicable(kernel, 1.0 * unit) || return d -> kernel(d * unit)
+    return kernel
+end
 # Connection kernels: distance → probability in [0, 1]
 """
     gaussian_kernel(σ; pmax=1.0)
@@ -99,6 +105,7 @@ function distance_prob(
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     positions, period = to_length(positions), to_length(period)
+    kernel = _takes_length(kernel)
     npost = length(positions)
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npost; index_type)
     dseed = domain_seed(seed, DOMAIN_DISTPROB)                         # independent of positions / other builders
@@ -199,6 +206,7 @@ function distance_fixed_count(
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     positions, period = to_length(positions), to_length(period)
+    kernel = _takes_length(kernel)
     cnt = Int(count)
     cnt ≥ 0 || throw(ArgumentError("count must be ≥ 0 (got $cnt)"))
     # a non-zero `count` without sources or targets is caught by the exact-count check below, which says more

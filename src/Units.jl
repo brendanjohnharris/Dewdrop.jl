@@ -33,7 +33,8 @@ _parameter_units(::Type) = (;)
     strip = NamedTuple{K}(merge(map(_ -> to_canonical, params), _parameter_units(M)))
     return map((f, x) -> f(x), strip, params)
 end
-_like(default) = to_canonical                               # for a parameter of `@neuron`, whose default may have a unit
+_like(default) = to_canonical                               # for a parameter of `@neuron`; `default()` may have a unit
+_unit(::Val) = nothing                                      # `_unit(Val(:ms))` is that unit, once `Unitful` is loaded
 
 # What a weight is depends on the synapse: a voltage jump, a current or a conductance. Weights are stored without their
 # unit, so a connectome, drive, table or learning rule also keeps the kind that the unit named.

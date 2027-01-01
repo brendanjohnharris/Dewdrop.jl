@@ -6,7 +6,6 @@ _subparams(ex, ::Vector{Symbol}) = ex
 _subparams(ex::Symbol, params::Vector{Symbol}) = ex in params ? :(m.$ex) : ex
 _subparams(ex::Expr, params::Vector{Symbol}) = Expr(ex.head, map(a -> _subparams(a, params), ex.args)...)
 _mentions(ex, names) = ex in names || (ex isa Expr && any(a -> _mentions(a, names), ex.args))
-_has_unit(ex) = Meta.isexpr(ex, :macrocall) && ex.args[1] === Symbol("@u_str") || ex isa Expr && any(_has_unit, ex.args)
 
 # The method of `threshold_voltage` for a predicate that compares `V` with an expression without `V`; else `nothing`.
 function _threshold_voltage(name, ex)
@@ -36,8 +35,8 @@ propagator applies), so `@resistance` and `@timeconstant` are expressions of the
 SIMD kernel for the model.
 
 The hook expressions compute with plain numbers in Dewdrop's [units](@ref Units). With `Unitful` loaded, a default such
-as `τ = 20.0u"ms"` and the values given to the constructor may have units; a parameter whose default is written with a
-unit refuses values of another dimension.
+as `τ = 20.0u"ms"` and the values given to the constructor may have units; a parameter whose default has a unit refuses
+values of another dimension.
 
 For [`Differentiable`](@ref), the macro defines [`threshold_voltage`](@ref) if `@threshold` compares `V` with
 an expression without `V`, such as `V ≥ Vθ` or `Vθ < V`. For another predicate, define the method yourself.
@@ -98,15 +97,16 @@ macro neuron(name, block)
     # caller's scope, where `using Dewdrop: @neuron` leaves no binding for that name.
     D = @__MODULE__
     fields = [:($p::T) for p in params]
-    # A default written with a unit, as in `EL = -70.0u"mV"`, fixes the dimension of its parameter, and so does one that
-    # builds on such defaults, as in `Vθ = EL + 20.0u"mV"`. No other default is evaluated before its model is made.
-    fixed = Expr[]
+    # The default of a parameter tells its dimension, also if it builds on other defaults, as in `Vθ = EL + 20.0u"mV"`.
+    known = Expr[]
+    units = Expr[]
     for kw in filter(kw -> kw isa Expr, kwargs)
         p, default = kw.args
-        known = first.(getfield.(fixed, :args))
-        _has_unit(default) && issubset(filter(q -> _mentions(default, (q,)), params), known) && push!(fixed, :($p = $default))
+        issubset(filter(q -> _mentions(default, (q,)), params), first.(getfield.(known, :args))) || continue
+        in_order = Expr(:let, Expr(:block, known...), Expr(:block, default))
+        push!(units, Expr(:kw, p, :($D._like(() -> $in_order))))
+        push!(known, :($p = $default))
     end
-    units = [Expr(:kw, ex.args[1], :($D._like($(ex.args[1])))) for ex in fixed]
     statetuple = Expr(:tuple, QuoteNode.(states)...)
     sa, st, sr, sf = _subparams(asym, params), _subparams(thr, params),
         _subparams(rst, params), _subparams(refr, params)
@@ -124,9 +124,7 @@ macro neuron(name, block)
             # floats: all-integer defaults would otherwise give a `{Int}` model, hence integer
             # state columns, hence an InexactError on the first membrane store.
             $name(; $(kwargs...)) = $name($D._promote_float($D._plain($name, (; $(params...)))...)...)
-            let units = let $(fixed...)
-                    (; $(units...))
-                end
+            let units = (; $(units...))
                 $D._parameter_units(::Type{<:$name}) = units
             end
             $D.statevars(::Type{<:$name}) = $statetuple

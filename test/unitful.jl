@@ -300,6 +300,67 @@ end
     @test isequal(turbo(units), turbo(plain))
 end
 
+@testitem "the signature of a function decides whether its time has a unit" setup = [UnitInputs] begin
+    using Unitful, Adapt, JLArrays
+    (; N, ALG, lif, run, stimulus) = UnitInputs
+    s, ms, pA, mV = u"s", u"ms", u"pA", u"mV"
+    current(t::Unitful.Time) = t > 0.02s ? 70.0pA : 0.0pA
+    plain = stimulus(FunctionalCurrent(t -> t > 20 ? 70.0 : 0.0))
+    @test isequal(stimulus(FunctionalCurrent(current)), plain)
+    @test isequal(stimulus(FunctionalCurrent((t::Unitful.Time) -> t > 20ms ? 70.0 : 0.0)), plain)        # the value may be plain
+    @test isequal(stimulus(FunctionalCurrent((i, t::Unitful.Time) -> i * current(t) / 10)), stimulus(FunctionalCurrent((i, t) -> i * (t > 20 ? 70.0 : 0.0) / 10)))
+    @test isequal(stimulus(FunctionalCurrent(ustrip ∘ current)), plain)                                  # by the inner function
+    @test isequal(stimulus(FunctionalKick((t::Unitful.Time) -> 0.01mV * t / 1ms)), stimulus(FunctionalKick(t -> 0.01 * t)))
+    conductance(f) = stimulus(FunctionalConductance(f; Erev = 0.0))
+    @test isequal(conductance((t::Unitful.Time) -> 1.0u"nS" * exp(-t / 20ms)), conductance(t -> exp(-t / 20.0)))
+    rate(f) = stimulus(InhomogeneousPoisson(f; weight = 1.0, seed = 1))
+    @test isequal(rate((t::Unitful.Time) -> t < 30ms ? 1.5u"kHz" : 0.0u"Hz"), rate(t -> t < 30 ? 1.5 : 0.0))
+    # a plain number comes first where a function takes both
+    both(t::Real) = 70.0
+    both(t::Unitful.Time) = error("not this method")
+    @test isequal(stimulus(FunctionalCurrent(both)), stimulus(FunctionalCurrent(t -> 70.0)))
+
+    # a callable struct that holds data, in another number type, per member of a batch, and in a device kernel
+    struct Table{A}
+        x::A
+    end
+    Adapt.@adapt_structure Table
+    (f::Table)(i, t::Unitful.Time, b) = b * (t > 20ms ? f.x[i] : zero(eltype(f.x))) * u"pA"
+    values = collect(40.0 .+ (1:N))
+    net(stimuli) = DewdropNetwork(lif(), N; input = 190.0, tspan = (0.0, 60.0), stimuli)
+    own, same = net(FunctionalCurrent(Table(values))), net(FunctionalCurrent((i, t, b) -> b * (t > 20 ? values[i] : 0.0)))
+    volts(n; kw...) = solve(n, ALG; progress = false, kw...).state.state.V
+    @test volts(own) == volts(same) && volts(own; batch = 3) == volts(same; batch = 3) && !allequal(eachcol(volts(own; batch = 3)))
+    own32 = convertfloat(Float32, own)
+    @test eltype(volts(own32)) === Float32
+    @test volts(own32) ≈ volts(own) rtol = 1.0e-4
+    device = adapt(JLArray, init(own, ALG))
+    solve!(device)
+    @test Array(device.state.state.V) == volts(own)
+    narrow(f) = volts(convertfloat(Float32, net(FunctionalCurrent(f))))                                  # a method for `Float32` alone
+    @test isequal(narrow((t::Quantity{Float32}) -> 70.0f0pA), narrow(t -> 70.0f0))
+
+    # an untyped time is a plain number, so this cannot work, and the message says what to write
+    for stim in (
+            FunctionalCurrent(t -> t > 20u"ms" ? 70.0u"pA" : 0.0u"pA"), FunctionalKick((i, t) -> t > 20u"ms" ? 0.1u"mV" : 0.0u"mV"),
+            FunctionalKick((i, t, b) -> t > 20u"ms" ? 0.1 * b : 0.0), InhomogeneousPoisson(t -> t > 20u"ms" ? 1.5 : 0.0; weight = 1.0),
+        )
+        @test_throws r"plain number of ms.*t::Unitful\.Time"s net(stim)
+    end
+    @test_throws "t::Unitful.Time" SynapticInput(CurrentSynapse(; τ = 5.0), FunctionalKick(t -> t > 20u"ms" ? 1.0u"pA" : 0.0u"pA"), 1:2)
+    # where the compiler cannot tell, as for a unit in a variable that is not constant, the run raises the error of Unitful
+    hidden = net(FunctionalCurrent(t -> t > 20ms ? 70.0 : 0.0))
+    @test_throws Unitful.DimensionError solve(hidden, ALG; progress = false)
+    @test net(FunctionalCurrent(t -> t > 0 ? 1 / t : error("only after the start"))) isa DewdropNetwork      # left to the run
+    # which is found without a call: a function runs once for each neuron and step, and not before
+    calls = Ref(0)
+    counted = net(FunctionalCurrent((i, t::Unitful.Time) -> (calls[] += 1; 0.0pA)))
+    untyped = net(FunctionalCurrent((i, t) -> (calls[] += 1; 0.0)))
+    @test calls[] == 0
+    foreach(n -> solve(n, ALG; progress = false), (counted, untyped))
+    @test calls[] == 2 * N * 600
+end
+
 @testitem "results with units" begin
     using Unitful, TimeseriesBase
     ms, mV, pA, nS = u"ms", u"mV", u"pA", u"nS"
@@ -452,8 +513,26 @@ end
         @refractory   0.0
     end
     later() = 1.0
+    using Unitful: @u_str
+    const rest = -70.0u"mV"
+    @neuron Aliased begin
+        @parameters   τ = 20.0 EL = rest Vr = EL
+        @state        V refrac
+        @asymptote    EL + I
+        @resistance   1.0
+        @timeconstant τ
+        @threshold    V ≥ -50.0
+        @reset        Vr
+        @refractory   0.0
+    end
     end
     @test (@invokelatest Defaults.Drawn()).τ == 10.0
+    # the value of a default counts, not how it is written
+    aliased(; kw...) = @invokelatest Defaults.Aliased(; kw...)
+    @test aliased().Vr == -70.0 && aliased(; EL = -60u"mV").Vr == -60.0 && aliased(; τ = 10u"ms").τ == 10.0
+    for wrong in ((; EL = 9u"ms"), (; Vr = 9u"ms"))
+        @test_throws Unitful.DimensionError aliased(; wrong...)
+    end
 
     # arrays that mix quantities and plain numbers
     mixed = Any[isodd(i) ? -0.06u"V" : -65.0 for i in 1:N]
@@ -471,6 +550,14 @@ end
     nb = network(; tspan = (0.0, 1.0))
     @test_throws Unitful.DimensionError population!(nb, :E, lif(), 1; positions = [(1u"ms",)])
     @test population!(nb, :E, lif(), 1; positions = [(1u"μm",)]) === nb && length(build(nb).positions) == 1
+    # a kernel that types its distance gets it with a unit, as a function of time does
+    pos = line_positions(12; spacing = 10u"μm")
+    rules = ((kernel; kw...) -> distance_prob(CPU(), pos; kernel, kw...), (kernel; kw...) -> distance_fixed_count(CPU(), pos; kernel, count = 20, kw...))
+    wires(kernel) = map(rule -> rule(kernel; weight = 1.0, delay = 1.0, seed = 1).post, rules)
+    @test wires((d::Unitful.Length) -> exp(-d / 0.03u"mm")) == wires(d -> exp(-d / 30)) == wires(exponential_kernel(30u"μm"))
+    # an edge with a unit keeps the number type of its delay, which decides how half a step is rounded
+    edge(d) = Dewdrop._resolve_delays(SparseCSR(CPU(), [(1, 1, 1.0f0, d)]; npre = 1, npost = 1), 0.1f0).delay
+    @test edge(0.75f0u"ms") == edge(0.75f0) == [8]
     for kernel in (gaussian_kernel, exponential_kernel, box_kernel)
         @test kernel(1u"mm")(0.5u"mm") == kernel(1000.0)(500.0) == kernel(1u"mm")(500.0)
     end
