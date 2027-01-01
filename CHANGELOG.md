@@ -21,6 +21,9 @@ All notable changes to Dewdrop.jl are documented here.
   that read a solution then return quantities (#67).
 - `fixed_indegree` gives every target exactly `k` inputs, as does `project!(…; indegree = k)` in place of `p`. Each
   source connects to a target at most once, unless `replace = true` (#65).
+- `weight` and `delay` take functions of both neurons, `f(pre, post)`, or of their distance, `by_distance(f)`.
+  Each connection gets one call, including repeats. Callable objects work in both forms and in `f(pre)` (#30).
+  The virtual sources of `drive!` have no positions, so `by_distance` is refused there.
 - `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
   group can have its own trained parameters (#24).
 - `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.
@@ -56,6 +59,8 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- The connection builders reject a nonnumeric constant `weight`. A vector was stored whole on each connection.
+  Use `weight = i -> weights[i]` for one weight per source (#30).
 - A stimulus whose `stim_point` is not one of the four points is refused. A misspelled one, such as `Val(:curent)`, left
   the stimulus out of the run without an error.
 - `?build` and `?Dewdrop.draw_uniform` show the docstrings of their main forms, which Julia dropped.
