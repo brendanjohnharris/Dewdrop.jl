@@ -195,6 +195,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- On the CPU, an `Aggregate` of a batch member has the same bits as that of its own run. This changes the last digits
+  of floating-point sums and means in batches. A single run takes `MADev`, `Welch`, `SpikeRate`, and `Fano` too, and
+  gives the result of a batch of one (#45).
 - `AdaptLIF`, `AdEx`, and `FNSNeuron` are faster on `Fused`, with the same bits: a step of `AdEx` takes 2.6 instead of
   13.7 ns per neuron on one thread in `Float32`. In `Float64`, all models with a conductance synapse are 2 to 3 times as
   fast. For these models, threads no longer start before they pay (#42).

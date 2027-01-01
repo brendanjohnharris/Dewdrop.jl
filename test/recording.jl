@@ -8,13 +8,7 @@
     using GPUArrays
 end
 
-# The monitor (recording) framework. `record = (name = spec, ...)` materialises a
-# NamedTuple of monitors that stage into arch-resident window buffers flushed to host stores;
-# `sol.record.<name>` holds the result. Specs: Trace (any state/synaptic/accumulator var),
-# Spikes (raster), Aggregate (a scalar reduction per step), Probe (an arbitrary function), each
-# optionally over a unit subset and/or strided. The `:record` slot runs after `:reset`, so
-# traces are the post-reset state.
-@testitem "monitor (recording) framework" setup = [Recording] begin
+@testitem "traces, spike rasters, aggregates and probes" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     dt, tend = 0.1, 100.0
     prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, tend))      # supra-rheobase
@@ -104,17 +98,19 @@ end
         @test b1.record.v.data == ref.record.v.data
         @test eltype(b1.record.s.data) === Bool
 
-        for k in (2, 5, 20)
-            r = solve(
-                prob, FixedStep(dt);
-                record = (s = Spikes(bin = k), p = Aggregate(Spikes(), sum; bin = k))
-            )
-            @test eltype(r.record.s.data) === UInt16      # Bool cannot hold a count
-            @test size(r.record.s.data, 2) == fld(nsteps, k)      # complete windows only
-            @test sum(r.record.s.data) == tot             # every spike survives binning
-            @test sum(r.record.p.data) == tot
-            @test r.record.s.data == UInt16.(Dewdrop.coarsegrain(ref.record.s.data, k))   # TimeseriesBase exports one too
-            @test r.record.s.every == k && r.record.s.bin == k    # `every` = steps per column
+        for k in (2, 5, 20), batch in (nothing, 3)
+            record = (; s = Spikes(; bin = k), p = Aggregate(Spikes(), sum; bin = k))
+            r = solve(prob, FixedStep(dt); batch, record).record
+            @test eltype(r.s.data) === UInt16
+            @test size(r.s.data)[end] == fld(nsteps, k)      # complete windows only
+            @test r.s.every == r.s.bin == k
+            expected = UInt16.(Dewdrop.coarsegrain(ref.record.s.data, k))
+            counts = reshape(r.s.data, 4, :, size(expected, 2))
+            @test size(counts, 2) == size(r.p.data, 1) == something(batch, 1)
+            for b in axes(counts, 2)
+                @test counts[:, b, :] == expected
+                @test sum(counts[:, b, :]) == sum(r.p.data[b, :]) == tot
+            end
         end
 
         # a neuron that fires in every step fills the widest bins
@@ -172,22 +168,6 @@ end
             @test_throws "holds no spikes" raster(ro; name)
         end
         @test_throws "holds no spikes" susceptibility(ro; name = :a)      # one row: the synchrony of the neurons is lost
-
-        B = 3                                             # the batched path mirrors the scalar one
-        ba = solve(
-            prob, FixedStep(dt); batch = B, streams = fill(0, B),
-            record = (s = Spikes(), p = Aggregate(Spikes(), sum))
-        )
-        bb = solve(
-            prob, FixedStep(dt); batch = B, streams = fill(0, B),
-            record = (s = Spikes(bin = 5), p = Aggregate(Spikes(), sum; bin = 5))
-        )
-        @test eltype(bb.record.s.data) === UInt16
-        @test size(bb.record.s.data, 3) == fld(nsteps, 5)
-        for col in 1:B
-            @test sum(ba.record.s.data[:, col, :]) == sum(bb.record.s.data[:, col, :]) > 0
-            @test sum(ba.record.p.data[col, :]) == sum(bb.record.p.data[col, :])
-        end
     end
 
     @testset "GPU-safe under allowscalar(false): traces, spikes, in-kernel aggregate" begin
@@ -213,9 +193,6 @@ end
     end
 end
 
-# The reducer becomes a type parameter and the two paths disagree on an unsupported one: the CPU
-# `_finalize` has no method (a MethodError mid-solve) while the GPU kernel tests only `R === :mean`,
-# so anything else silently computes a SUM. Refuse it where it is written instead.
 @testitem "Aggregate validates its reducer" tags = [:fast] setup = [Recording] begin
     @test Aggregate(Trace(:V), :sum).reducer === :sum
     @test Aggregate(Trace(:V), sum).reducer === :sum
@@ -248,14 +225,22 @@ end
 @testitem ":itot/:gtot are materialised exactly when recorded" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 64; input = 0.5, tspan = (0.0, 20.0))
-    for bk in (Serial(), Fused(), Dewdrop.Auto())
-        sol = solve(prob, FixedStep(0.1); backend = bk, record = (it = Trace(:itot), gt = Trace(:gtot)))
-        @test all(≈(0.5), sol.record.it.data)     # the constant input, materialised
-        @test all(iszero, sol.record.gt.data)     # no conductance synapses
+    inputs = [0.5, 0.7, 0.9]
+    sweep = (; batch = 3, input = repeat(transpose(inputs), 64, 1))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (;), sweep)
+        record = (; it = Trace(:itot), gt = Trace(:gtot))
+        sol = solve(prob, FixedStep(0.1); record, kw...)
+        it = reshape(sol.record.it.data, 64, :, 200)
+        for b in axes(it, 2)
+            @test all(≈(inputs[b]), it[:, b, :])
+        end
+        @test all(iszero, sol.record.gt.data)
     end
-    @test Dewdrop._accum_sinks(init(prob, FixedStep(0.1); backend = Fused())) === (nothing, nothing)
-    rec = init(prob, FixedStep(0.1); backend = Fused(), record = (it = Trace(:itot),))
-    @test Dewdrop._accum_sinks(rec) === (rec.itot, rec.gtot)
+    for kw in ((; backend = Fused()), sweep)
+        @test Dewdrop._accum_sinks(init(prob, FixedStep(0.1); kw...)) === (nothing, nothing)
+        rec = init(prob, FixedStep(0.1); record = (it = Trace(:itot),), kw...)
+        @test Dewdrop._accum_sinks(rec) === (rec.itot, rec.gtot)
+    end
     @test !Dewdrop._any_reads_accum(typeof(NamedTuple()))
     # a Probe's `f` is opaque, so it counts as reading them: `Probe(integ -> integ.itot)` recorded
     # zeros under Fused when the stores were elided on the monitor type alone.
@@ -275,17 +260,17 @@ end
     @test Aggregate(Spikes(), :sum) isa Aggregate
 end
 
-# A monitor reads the state at the indices `of`, in a batch without a bounds check.
+# A monitor reads the state at the indices `of` without a bounds check.
 @testitem "a monitor selects neurons of the network" setup = [Recording] begin
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
     prob = DewdropNetwork(m, 4; input = 0.5, tspan = (0.0, 100.0))
     start(spec; kw...) = init(prob, FixedStep(0.1); record = (r = spec,), kw...)
     for of in ([5], [0, 1], 3:5)
-        for spec in (Trace(:V; of), Spikes(; of), Aggregate(Trace(:V; of), :mean)), kw in ((;), (; batch = 2))
+        for spec in (
+                    Trace(:V; of), Spikes(; of), Aggregate(Trace(:V; of), :mean),
+                    Welch(:V; f_min = 20.0, of), MADev(:V; lags = [1, 2], of), SpikeRate(; of), Fano(; taus = [1.0], of),
+                ), kw in ((;), (; batch = 2))
             @test_throws "must lie in 1:4" start(spec; kw...)
-        end
-        for spec in (Welch(:V; f_min = 20.0, of), MADev(:V; lags = [1, 2], of), SpikeRate(; of), Fano(; taus = [1.0], of))
-            @test_throws "must lie in 1:4" start(spec; batch = 2)
         end
     end
     for kw in ((;), (; batch = 2))
@@ -332,4 +317,62 @@ end
         @test_throws "no `g`" start((; g = Trace(:g; projection = 1)))                     # a jump has no accumulator
         @test_throws "1 projection" start((; g = Aggregate(Trace(:g; projection = 2), :mean)))
     end
+end
+
+@testitem "CPU sums keep the same order for a vector and each member" tags = [:fast] begin
+    using Random
+
+    rng = Xoshiro(1)
+    for T in (Float32, Float64), n in [1:70; 1000; 1001]
+        input = randn(rng, T, n)
+        m = LIF(T(10), T(-70), T(-50), T(-60), T(1), T(2))
+        net = DewdropNetwork(m, n; input, tspan = (0, 0.1))
+        record = (;
+            full = Aggregate(Trace(:itot), sum),
+            selected = Aggregate(Trace(:itot; of = randperm(rng, n)), sum),
+        )
+        single = solve(net, FixedStep(0.1); record).record
+        members = solve(net, FixedStep(0.1); record, batch = 2).record
+        for name in keys(record)
+            @test all(x -> x === only(single[name].data), members[name].data)
+        end
+    end
+end
+
+@testitem "each member records the same neurons and steps as its own run" begin
+    using Random
+
+    n, B = 50, 2
+    m = LIF(4.0f0, -70.0f0, -50.0f0, -60.0f0, 1.0f0, 0.4f0)
+    conn = fixed_prob(CPU(), n, n, 0.2; weight = 0.01f0, delay = steps(2), seed = 1)
+    projection = Projection(ConductanceSynapse(2.0f0, -15.0f0), conn)
+    net(input) = DewdropNetwork(m, n; input, projection, tspan = (0, 103.1), subpops = (; group = 6:45))
+    input = 30 .+ 12 .* rand(Xoshiro(1), Float32, n, B)
+    alg = FixedStep(0.1)
+    idx = [n, 7, 1, 7]
+    record = (;
+        v = Trace(:V), g = Trace(:g; projection = 1, of = :group, every = 3),
+        current = Trace(:itot; of = idx, bin = 4), conductance = Trace(:gtot),
+        spikes = Spikes(), counts = Spikes(; of = :group, bin = 5),
+        total = Aggregate(Trace(:V), sum; every = 3), mean = Aggregate(Trace(:V), :mean; bin = 5),
+        events = Aggregate(Spikes(; of = idx), sum; bin = 4), fraction = Aggregate(Spikes(; of = :group), :mean),
+    )
+    function run(prob; kw...)
+        g = init(prob, alg; record, kw...)
+        step!(g)
+        @test @allocated(step!(g)) == 0
+        return solve!(g).record
+    end
+    together = run(net(0.0f0); input, batch = B)
+    @test any(together.spikes.data)
+    for b in 1:B
+        alone = run(net(input[:, b]))
+        for name in keys(record)
+            r = together[name]
+            member = r.kind === :aggregate ? r.data[b:b, :] : r.data[:, b, :]
+            @test isequal(member, alone[name].data)
+            @test r.idx == alone[name].idx
+        end
+    end
+    @test_throws "Probe" init(net(0.0f0), alg; batch = 1, record = (; p = Probe(i -> i.itot; n)))
 end

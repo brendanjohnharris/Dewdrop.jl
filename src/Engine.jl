@@ -316,8 +316,7 @@ Base.@constprop :aggressive function _init(
     itot = fill!(allocate(arch, T, N), zero(T))
     arrivals = any(_needs_arrivals, syns) ? allocate(arch, T, N) : nothing
     nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
-    monitors = _make_monitors(record, arch, T, N, nsteps, prob.subpops)
-    foreach(m -> _check_source(m, syns), monitors)
+    monitors = _make_monitors(record, prob, alg, size(spiked), nsteps, syns)
     foreach(m -> _check_record(bk, m), monitors)
     compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
