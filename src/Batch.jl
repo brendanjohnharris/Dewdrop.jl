@@ -171,7 +171,8 @@ BatchedModel(base, params) = BatchedModel(base, params, _custom(_scalar(base)) ?
 Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
 statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
-_state_unit(bm::BatchedModel, var) = _state_unit(bm.base, var)
+state_unit(bm::BatchedModel, var) = state_unit(bm.base, var)
+_check_state(bm::BatchedModel) = _check_state(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
 
 # Member values take precedence over per-neuron values, including at the initial voltage.

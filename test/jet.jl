@@ -210,3 +210,12 @@ end
         @test filter(text -> !any(k -> occursin(k, text), known), texts) == String[]
     end
 end
+
+@testitem "inference for a neuron with two additional variables" setup = [Coupled] begin
+    using JET
+    net = DewdropNetwork(CoupledCell(), 4; input = 6, tspan = (0, 10))
+    for backend in (Serial(), Fused(), Differentiable())
+        g = init(net, FixedStep(0.1); backend)
+        JET.@test_opt target_modules = (Dewdrop,) step!(g)
+    end
+end

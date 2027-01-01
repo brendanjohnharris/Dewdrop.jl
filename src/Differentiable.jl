@@ -23,7 +23,6 @@ end
 
 # Take the value of x and the derivatives of y. Plain numbers need only the first argument.
 @inline _with_gradient(x::AbstractFloat, y::AbstractFloat) = x
-@inline _with_gradient(::Nothing, ::Nothing) = nothing            # a model without adaptation
 @noinline _with_gradient(x, y) = throw(        # returning x would lose the gradient without a sign
     ArgumentError("training has no derivative rule for $(typeof(y)). Load ForwardDiff or Enzyme, and run Pkg.resolve() if one is loaded already.")
 )
@@ -39,8 +38,11 @@ end
     return inv(one(x) + _inline_exp(-x))
 end
 
-@inline _diff_spike_aux(m, ::Nothing, s) = nothing
-@inline _diff_spike_aux(m, w, s) = w + s * spike_increment(m)
+# Interpolate each variable between its values before and after a spike.
+@inline _fractional(m, cell, reset, s) = map((x, y) -> x - s * (x - y), cell, reset)
+# Keep the increment itself, since (w + b) - w can lose bits of b.
+@inline _fractional(m::Union{AdaptLIF, AdEx, FNSNeuron}, cell, reset, s) =
+    (; V = cell.V - s * (cell.V - reset.V), w = cell.w + s * spike_increment(m))
 
 # A soft spike arms the timer in part, with a derivative that counting steps would lose. Only a time that is a whole
 # number of steps but for rounding is counted, so that the neuron is held for no step more than after a hard spike.
@@ -50,23 +52,23 @@ end
 end
 
 # Fractional spikes for finite differences: value and derivative agree.
-@inline function _reset(rule::FractionalSpikes, m, v, w, r, dt)
+@inline function _reset(rule::FractionalSpikes, m, cell, r, dt)
     r = _soft_tick(r, dt)
-    s = oftype(v, r ≤ zero(r)) * _logistic(rule.β * (v - threshold_voltage(m)))
-    v1 = v - s * (v - reset_value(m))
-    return v1, _diff_spike_aux(m, w, s), r + s * (_refrac_arm(refractory(m), dt) - r), s
+    s = oftype(cell.V, r ≤ zero(r)) * _logistic(rule.β * (cell.V - threshold_voltage(m)))
+    next = _fractional(m, cell, spike_state(m, cell), s)
+    return next, r + s * (_refrac_arm(refractory(m), dt) - r), s
 end
 
 # Use the model's exact reset and jump, including when v - (v - Vr) would round away Vr.
-@inline function _reset(rule::SurrogateSpikes, m, v, w, r, dt)
-    v = oftype(r, v)    # a custom membrane step may return an integer
-    v1, w1, r1, fired, free = _hard_reset(m, v, w, _primal(r), dt, _threshold_input(m, v), _primal(refractory(m)))
+@inline function _reset(rule::SurrogateSpikes, m, cell, r, dt)
+    v = oftype(r, cell.V)    # a custom membrane step may return an integer
+    cell = merge(cell, (; V = v))
+    r1, fired, free = _hard_reset(m, _primal(r), dt, _threshold_input(m, v), _primal(refractory(m)))
     y = _logistic(rule.β * (v - threshold_voltage(m)))
     s = free ? _with_gradient(oftype(v, fired), oftype(v, y)) : zero(v)
-    vr = oftype(v, reset_value(m))
-    v1 = _with_gradient(oftype(v, v1), v - s * (v - vr))
-    w1 = _with_gradient(w1, _diff_spike_aux(m, w, s))
-    return v1, w1, r1, s
+    reset = oftype(cell, spike_state(m, cell))
+    next = map(_with_gradient, ifelse(fired, reset, cell), _fractional(m, cell, reset, s))
+    return next, r1, s
 end
 @inline _threshold_input(m, v) = v
 
@@ -87,9 +89,10 @@ end
     _surrogate_scatter!(syn.buf, syn.conn, integ.spiked, integ.n)
 
 # The numerical cutoff must not cancel the derivative of V - Vpeak on a firing step.
-@inline function _step_V(::SurrogateSpikes, m::AdEx, V, w, gtot, itot, dt)
-    v = _adex_voltage(m, V, w, gtot, itot, dt)
-    return _with_gradient(_adex_cutoff(m, v), v)
+@inline function _advance_unit(::SurrogateSpikes, m::AdEx, cell::NamedTuple{(:V, :w)}, gtot, itot, dt)
+    w = _step_w(m, cell.V, cell.w, dt)
+    v = _adex_voltage(m, cell.V, w, gtot, itot, dt)
+    return (; V = _with_gradient(_adex_cutoff(m, v), v), w)
 end
 
 _check_record(::SimBackend, monitor) = nothing

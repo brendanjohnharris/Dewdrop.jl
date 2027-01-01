@@ -36,6 +36,11 @@ julia> Dewdrop.statevars(AdEx)
 (:V, :refrac, :w)
 ```
 
+The three models with `w` define [`step_state`](@ref) and [`spike_state`](@ref).
+The step advances `w` from the old voltage, then advances `V` with the new `w`.
+At a spike the model resets `V` and increments `w`. A [custom model](neuron-macro.md)
+can use any number of variables and choose the order of updates.
+
 For [training](@ref "4. Training a connected network"), [`Differentiable`](@ref) supports all four models
 and [custom models](neuron-macro.md) with a [`threshold_voltage`](@ref) method. The logistic derivative is
 centered at each neuron's `Vθ` for `LIF`, `AdaptLIF` and `FNSNeuron`, and at `Vpeak` for `AdEx`. The numerical
@@ -268,7 +273,7 @@ If a field has a fixed type such as `Float64`, or the converted fields do not de
 valid type, define `Dewdrop.convertfloat(::Type{T}, m::MyModel) where {T <: AbstractFloat}`.
 
 ```julia
-net32 = convertfloat(Float32, build(...))
+net32 = convertfloat(Float32, DewdropNetwork(base, 10; input = 25, tspan = (0, 100)))
 ```
 
 This lets a model be written in convenient `Float64` literals and converted afterwards (halving the

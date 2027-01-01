@@ -156,6 +156,7 @@ _normalize_subpops(::Nothing, N::Int) = (all = 1:N,)
 _normalize_subpops(nt::NamedTuple, N::Int) = merge((all = 1:N,), nt)
 _upload_projection(p, arch) = p        # its connectome is built on `arch`; a stimulus inside its synapse is not (SynapticInput)
 function DewdropNetwork(model::AbstractNeuronModel, N::Integer; arch::AbstractArchitecture = CPU(), kw...)
+    _check_state(model)
     return _network(_upload_model(arch, model), N; arch, kw...)
 end
 
@@ -550,7 +551,7 @@ end
     membrane_step(model, V, gtot, itot, dt) -> V
 
 Advance the membrane potential `V` of one neuron by a step, below the threshold, for the summed conductance `gtot` and
-current `itot` of its inputs. Part of the neuron-model interface. An adaptation variable takes further methods.
+current `itot` of its inputs. Part of the neuron-model interface. For additional variables, define [`step_state`](@ref).
 """
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
 public membrane_step
@@ -574,12 +575,9 @@ end
     gtot, itot = integ.gtot, integ.itot
     step = _StimStep(integ)
     _accum_base!(integ, V, step)
-    Vr = reset_value(m)
-    z = zero(eltype(refrac))
-    # subthreshold membrane step, dispatched on the model's state shape: V-only models (LIF, every
-    # @neuron) take a single broadcast; adaptation models co-advance (V, w).
-    _integrate_membrane!(Val(_has_w(typeof(m))), m, st, gtot, itot, dt, refrac, Vr, z)
-    _apply_noises!(step, V, refrac, z)
+    cells = _cells(st, m)
+    cells .= _advance_held.(m, cells, gtot, itot, dt, refrac)
+    _apply_noises!(step, V, refrac, zero(eltype(refrac)))
     @. refrac = _refrac_tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
@@ -596,11 +594,10 @@ end
 @inline function run_phase!(::Val{:reset}, integ::DewdropIntegrator)
     st = integ.state.state
     spiked = integ.spiked
-    Vr = reset_value(integ.model)
+    cells = _cells(st, integ.model)
     tref = _refrac_arm(refractory(integ.model), integ.dt)
-    @. st.V = ifelse(spiked, Vr, st.V)
+    cells .= _spike.(integ.model, cells, spiked)
     @. st.refrac = ifelse(spiked, tref, st.refrac)
-    _reset_aux!(integ.model, st, spiked)        # spike-triggered adaptation increment (no-op if no w)
     return nothing
 end
 
@@ -712,19 +709,19 @@ end
 export DewdropSolution
 
 # What a variable of a run measures, as a symbol such as `:mV`, or `nothing`.
-_state_unit(m::AbstractNeuronModel, var) = get((; V = :mV, refrac = :ms), var, nothing)
-_state_unit(m::Union{AdaptLIF, AdEx}, var) = var === :w ? :pA : get((; V = :mV, refrac = :ms), var, nothing)
-_state_unit(m::FNSNeuron, var) = var === :w ? :nS : get((; V = :mV, refrac = :ms), var, nothing)
-_state_unit(h::Heterogeneous, var) = _state_unit(h.base, var)
-_state_unit(m, var, neurons) = _state_unit(m, var)
+state_unit(m::AbstractNeuronModel, var) = get((; V = :mV, refrac = :ms), var, nothing)
+state_unit(m::Union{AdaptLIF, AdEx}, var) = var === :w ? :pA : get((; V = :mV, refrac = :ms), var, nothing)
+state_unit(m::FNSNeuron, var) = var === :w ? :nS : get((; V = :mV, refrac = :ms), var, nothing)
+state_unit(h::Heterogeneous, var) = state_unit(h.base, var)
+state_unit(m, var, neurons) = state_unit(m, var)
 # The `w` of an `AdEx` and that of an `FNSNeuron` group differ, so a unit holds for neurons of groups that agree.
-function _state_unit(mm::MultiModel, var, neurons = Colon())
+function state_unit(mm::MultiModel, var, neurons = Colon())
     recorded(r) = neurons isa Colon || any(in(r), neurons)
-    units = Union{Nothing, Symbol}[_state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r)]
+    units = Union{Nothing, Symbol}[state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r)]
     return !isempty(units) && allequal(units) ? first(units) : nothing
 end
 _source_unit(src, integ, neurons) = nothing                             # spikes, and what a `Probe` returns
-_source_unit(::StateSrc{V}, integ, neurons) where {V} = _state_unit(integ.model, V, neurons)
+_source_unit(::StateSrc{V}, integ, neurons) where {V} = state_unit(integ.model, V, neurons)
 _source_unit(::AccumSrc{V}, integ, neurons) where {V} = V === :gtot ? :nS : :pA
 function _source_unit(::SynSrc{P}, integ, neurons) where {P}
     kind = _takes(_transmission(integ.syns[P]).model)
@@ -736,7 +733,7 @@ function _result(m, integ)
     return RecordResult(r.data, r.idx, r.every, r.kind, r.bin, r.var, r.spike_reducer, _source_unit(m.src, integ, neurons))
 end
 _state_units(integ) =
-    Dict{Symbol, Union{Nothing, Symbol}}(k => _state_unit(integ.model, k) for k in propertynames(integ.state.state))
+    Dict{Symbol, Union{Nothing, Symbol}}(k => state_unit(integ.model, k) for k in propertynames(integ.state.state))
 
 """
     duration(sol)

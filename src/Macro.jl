@@ -2,9 +2,9 @@
 
 # Rewrite parameter symbols to `m.<param>` field accesses; leave reserved args (V, I) and
 # everything else (functions, literals) untouched.
-_subparams(ex, ::Vector{Symbol}) = ex
-_subparams(ex::Symbol, params::Vector{Symbol}) = ex in params ? :(m.$ex) : ex
-_subparams(ex::Expr, params::Vector{Symbol}) = Expr(ex.head, map(a -> _subparams(a, params), ex.args)...)
+_subparams(ex, params, m = :m) = ex
+_subparams(ex::Symbol, params, m = :m) = ex in params ? :($m.$ex) : ex
+_subparams(ex::Expr, params, m = :m) = Expr(ex.head, map(a -> _subparams(a, params, m), ex.args)...)
 _mentions(ex, names) = ex in names || (ex isa Expr && any(a -> _mentions(a, names), ex.args))
 
 # The method of `threshold_voltage` for a predicate that compares `V` with an expression without `V`; else `nothing`.
@@ -26,13 +26,15 @@ end
 """
     @neuron Name begin ... end
 
-Define a linear (LIF-family) neuron model from hook expressions, without the struct + interface
-boilerplate. The block lists `@parameters`, `@state`, and the membrane hooks `@asymptote`,
-`@resistance`, `@timeconstant`, `@threshold`, `@reset` and `@refractory`; parameter symbols in any
-expression are rewritten to field accesses `m.<param>`. The membrane must be linear in `V` (the exact
-propagator applies), so `@resistance` and `@timeconstant` are expressions of the parameters alone, such as
-`1 / g` and `C / g`. Generated models run on [`Serial`](@ref) and [`Fused`](@ref). [`Turbo`](@ref) needs a
-SIMD kernel for the model.
+Define a model with a linear membrane. Give its parameters, state variables and the six
+membrane expressions as below. The exact voltage step requires a resistance and time
+constant that depend only on the parameters. [`Turbo`](@ref) needs a SIMD kernel for the model.
+
+For each variable in `@state` besides `V` and `refrac`, give one assignment such as
+`@step u = u * exp(-dt / τu)`. Each step can read the parameters, the state, `dt`, `gtot`
+and the total current `I`. Steps run in order before the voltage step. Use the new values
+in `@asymptote`. Optional assignments such as `@jump u = u + b` run in order at a spike,
+before `@reset`. For another order, write [`step_state`](@ref) and [`spike_state`](@ref) directly.
 
 The hook expressions compute with plain numbers in Dewdrop's [units](@ref Units). With `Unitful` loaded, a default such
 as `τ = 20.0u"ms"` and the values given to the constructor may have units; a parameter whose default has a unit refuses
@@ -56,6 +58,7 @@ macro neuron(name, block)
     params = Symbol[]
     kwargs = Any[]            # constructor keyword args (with defaults where given)
     states = Symbol[]
+    steps, jumps = Expr[], Expr[]
     asym = Rparam = τparam = thr = rst = refr = nothing
     for line in block.args
         (line isa Expr && line.head === :macrocall) || continue
@@ -71,6 +74,10 @@ macro neuron(name, block)
             end
         elseif mname === Symbol("@state")
             append!(states, args)
+        elseif mname in (Symbol("@step"), Symbol("@jump"))
+            length(args) == 1 && Meta.isexpr(only(args), :(=), 2) && only(args).args[1] isa Symbol ||
+                throw(ArgumentError("@neuron $name needs an assignment such as `$mname u = u + 1`."))
+            push!(mname === Symbol("@step") ? steps : jumps, only(args))
         elseif mname === Symbol("@asymptote")
             asym = args[1]
         elseif mname === Symbol("@resistance")
@@ -107,13 +114,58 @@ macro neuron(name, block)
         push!(units, Expr(:kw, p, :($D._like(() -> $in_order))))
         push!(known, :($p = $default))
     end
+    _check_names(name, states)
     statetuple = Expr(:tuple, QuoteNode.(states)...)
-    sa, st, sr, sf = _subparams(asym, params), _subparams(thr, params),
-        _subparams(rst, params), _subparams(refr, params)
-    sR, sτ = _subparams(Rparam, params), _subparams(τparam, params)
+    vars = filter(!=(:refrac), states)
+    extra = filter(!=(:V), vars)
+    for k in extra
+        (k in (:I, :dt) || k in params) &&
+            throw(ArgumentError("@neuron $name uses `$k` as a parameter or step argument. Rename the variable in @state."))
+    end
+    for (hook, ex) in (("@threshold", thr), ("@reset", rst), ("@refractory", refr))
+        _mentions(ex, extra) &&
+            throw(ArgumentError("@neuron $name cannot read additional state in `$hook $ex`. Use parameters or write the model methods directly."))
+    end
+    for (hook, updates) in (("@step", steps), ("@jump", jumps))
+        seen = Symbol[]
+        for ex in updates
+            k = ex.args[1]
+            k in extra || throw(ArgumentError("@neuron $name needs a further variable from @state in `$hook $ex`. Use @reset for V."))
+            k in seen && throw(ArgumentError("@neuron $name has two $hook lines for $k. Combine them in one assignment."))
+            push!(seen, k)
+        end
+        missing = setdiff(extra, seen)
+        hook == "@step" && !isempty(missing) &&
+            throw(ArgumentError("@neuron $name needs @step for $(join(missing, ", ")). Give each variable in @state besides V and refrac a step."))
+    end
+    model, cell = gensym(:model), gensym(:cell)
+    sa, sR = _subparams(asym, params, model), _subparams(Rparam, params, model)
+    st, sr, sf, sτ = map(ex -> _subparams(ex, params), (thr, rst, refr, τparam))
     for (hook, ex, s) in (("@resistance", Rparam, sR), ("@timeconstant", τparam, sτ))
-        _mentions(s, (:V, :I, :gtot, :itot, :dt)) &&   # bound in `membrane_step`, so these would be used silently
+        _mentions(s, (:V, :I, :gtot, :itot, :dt, extra...)) &&   # bound in `membrane_step`, so these would be used silently
             throw(ArgumentError("@neuron $name: $hook must be an expression of the parameters alone (got `$ex`), since the propagator holds it constant over a step"))
+    end
+
+    # Additional variables advance in the order written, then set the asymptote for the voltage step.
+    defaults = [Expr(:kw, k, :(Base.zero($D.float_type($model)))) for k in extra]
+    voltage = :($D._linear_membrane_step($D.asymptote($model, I, $(extra...)), Base.convert($D.float_type($model), $sR), $D._tau($model), V, gtot, dt))
+    dynamics = if isempty(extra)
+        :(@inline $D.membrane_step($model::$name, V, gtot, I, dt) = $voltage)
+    else
+        quote
+            @inline function $D.step_state($model::$name, $cell, gtot, I, dt)
+                (; $(vars...)) = $cell
+                $(_subparams(Expr(:block, steps...), params, model))
+                V = $voltage
+                return (; $(vars...))
+            end
+            @inline function $D.spike_state($model::$name, $cell)
+                (; $(vars...)) = $cell
+                $(_subparams(Expr(:block, jumps...), params, model))
+                V = $D.reset_value($model)
+                return (; $(vars...))
+            end
+        end
     end
 
     return esc(
@@ -129,18 +181,17 @@ macro neuron(name, block)
             end
             $D.statevars(::Type{<:$name}) = $statetuple
             $D.float_type(::$name{T}) where {T} = T
-            @inline $D.asymptote(m::$name, I) = $sa
+            @inline $D.asymptote($model::$name, I, $(defaults...)) = $sa
             # The default initial V. The generic `_resting` reads a field named `EL`, which a model is
             # free not to have; the asymptote at zero input is the resting potential, whatever it is called.
             @inline $D._resting(m::$name) = $D.asymptote(m, 0)
-            @inline $D.membrane_step(m::$name, V, gtot, itot, dt) =
-                $D._linear_membrane_step($D.asymptote(m, itot), Base.convert($D.float_type(m), $sR), $D._tau(m), V, gtot, dt)
+            $dynamics
             @inline $D._tau(m::$name) = Base.convert($D.float_type(m), $sτ)   # SDE noise needs the membrane time constant
             @inline $D.threshold(m::$name, V) = $st
             $(_threshold_voltage(name, st))
             @inline $D.reset_value(m::$name) = $sr
             @inline $D.refractory(m::$name) = $sf
-            $D._cell_ns(::$name) = 0.5         # its loop vectorizes like that of `LIF`
+            $(isempty(extra) ? :($D._cell_ns(::$name) = 0.5) : nothing)
             $name
         end
     )

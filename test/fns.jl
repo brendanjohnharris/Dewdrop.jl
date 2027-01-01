@@ -23,7 +23,7 @@ end
     @test Dewdrop.refractory(m) == 4.0
     @test Dewdrop.threshold_voltage(m) === m.Vθ
     @test Dewdrop.threshold(m, -49.0) == true && Dewdrop.threshold(m, -51.0) == false
-    @test Dewdrop._has_w(typeof(m)) == true
+    @test Dewdrop.spike_state(m, (; V = -50.0, w = 0.0)) == (; V = m.Vr, w = m.ΔgK)
     # gK decays toward 0 with τK; the membrane folds gK into the COBA propagator
     @test Dewdrop._step_w(m, -65.0, 0.02, 0.1) ≈ 0.02 * exp(-0.1 / m.τK)
     @test Dewdrop._step_V(m, -65.0, 0.02, 0.0, 0.3, 0.1) ≈

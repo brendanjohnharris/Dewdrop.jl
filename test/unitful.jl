@@ -610,6 +610,7 @@ end
     @neuron Named begin
         @parameters   τ = 20.0 R = 0.1
         @state        V refrac g
+        @step         g = g
         @asymptote    R * I
         @resistance   R
         @timeconstant τ

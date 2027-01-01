@@ -34,6 +34,9 @@ All notable changes to Dewdrop.jl are documented here.
 - `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
   group can have its own trained parameters (#24).
 - `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.
+- Custom neurons can advance any number of state variables in `Dewdrop.step_state` and change them at a spike
+  in `Dewdrop.spike_state`. The corresponding lines in `@neuron` are `@step` and `@jump`. Define
+  `Dewdrop.state_unit` to give the variables units in `with_units` (#28).
 - `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
   and per-member parameters. The same method serves synapse parameters and learning rules.
 - `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
@@ -66,6 +69,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- `DewdropNetwork` refuses a model with additional state variables and no step for them. These variables
+  could stay at their initial values throughout the run. List `V` and `refrac` once each, use distinct names
+  and leave `itot` and `gtot` for the total inputs recorded by `Trace`. `@neuron` checks at expansion (#28).
 - The connection builders reject a nonnumeric constant `weight`. A vector was stored whole on each connection.
   Use `weight = i -> weights[i]` for one weight per source (#30).
 - A stimulus whose `stim_point` is not one of the four points is refused. A misspelled one, such as `Val(:curent)`, left

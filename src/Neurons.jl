@@ -1,19 +1,16 @@
 # * Neuron models, "model as code": a small isbits parameter struct plus pure,
 # scalar, allocation-free functions for its dynamics, threshold and reset.
 #
-# The subthreshold update is deliberately structured as the exact linear propagator
-# (Rotter-Diesmann) for the linear part of the dynamics, kept distinct from the
-# discontinuous reset. For models with nonlinear coupling (e.g. AdEx's adaptation
-# variable) the extension point is a symplectic-Euler coupling step layered on top of
-# this propagator (Baronig et al. 2025); LIF, being fully linear, needs only the
-# propagator.
+# The built-in models use the exact linear propagator for the membrane and
+# a separate step for adaptation (Baronig et al. 2025).
 
 """
     AbstractNeuronModel
 
 A neuron model is a struct of parameters with methods [`statevars`](@ref),
 [`float_type`](@ref), [`threshold`](@ref), [`reset_value`](@ref), [`refractory`](@ref)
-and a subthreshold propagator. Models broadcast as scalars. By default a run starts at the field `EL`, or at
+and either [`membrane_step`](@ref) for voltage alone or [`step_state`](@ref) for coupled variables.
+[`spike_state`](@ref) sets their values at a spike. Models broadcast as scalars. By default a run starts at the field `EL`, or at
 the reset value of a model without one; [`FNSNeuron`](@ref) starts at `VL`, and an [`@neuron`](@ref) model at its
 asymptote for zero input. See [`rebuild`](@ref) for models with derived fields or constructors that change arguments.
 """
@@ -27,7 +24,8 @@ Adapt.adapt_structure(to, m::AbstractNeuronModel) =
 
 The per-unit state variable names (the SoA column names) the model needs. Defined per
 model type so the names are available at compile time for type-stable state allocation;
-the instance form delegates to the type form.
+the instance form delegates to the type form. Include `:V` and `:refrac`. For example,
+`(:V, :refrac, :u)` gives [`step_state`](@ref) and [`spike_state`](@ref) the pair `(; V, u)`.
 """
 function statevars end
 statevars(m::AbstractNeuronModel) = statevars(typeof(m))
@@ -157,6 +155,88 @@ whole number counts as that number. A positive duration takes at least one step.
 """
 @inline refractory(m::LIF) = m.tref
 public AbstractNeuronModel, statevars, float_type, threshold, reset_value, refractory
+
+"""
+    step_state(model, s, gtot, itot, dt) -> NamedTuple
+
+Advance one neuron by `dt` ms with total conductance `gtot` (nS) and current `itot` (pA).
+`s` holds the values of [`statevars`](@ref) except the refractory timer `:refrac`.
+Return the same names in the same order. Update the variables in any order within the method.
+
+Voltage jumps precede the step and noise follows it. During the refractory period the other
+variables still advance, but Dewdrop holds `V` at [`reset_value`](@ref). A model with only
+`:V` and `:refrac` uses [`membrane_step`](@ref).
+"""
+function step_state end
+
+"""
+    spike_state(model, s) -> NamedTuple
+
+Return the state after a spike, with the same names as [`step_state`](@ref). The argument
+`s` holds the values just before reset. By default only `V` changes, to [`reset_value`](@ref).
+"""
+@inline spike_state(m::AbstractNeuronModel, s) = merge(s, (; V = reset_value(m)))
+public step_state, spike_state
+
+"""
+    state_unit(model, var) -> Symbol or nothing
+
+Give the unit of a state variable for [`with_units`](@ref). Return `:mV`, `:ms`, `:pA`,
+`:nS` or `nothing` for a plain number. By default only `:V` and `:refrac` have units.
+"""
+function state_unit end
+public state_unit
+
+@inline _cell_names(m) = filter(!=(:refrac), statevars(typeof(m)))
+
+function _check_names(model, vars)
+    (:V in vars && :refrac in vars && allunique(vars)) ||
+        throw(ArgumentError("In statevars of $model, include :V and :refrac and list each variable once. Got $vars."))
+    for key in (:itot, :gtot)
+        key in vars && throw(ArgumentError("Trace(:$key) records the total input. Rename :$key in statevars of $model."))
+    end
+    return nothing
+end
+
+function _check_state(model)
+    m = _scalar(model)
+    vars = statevars(typeof(m))
+    _check_names(typeof(m), vars)
+    length(vars) == 2 && return nothing
+    names = _cell_names(m)
+    T = float_type(m)
+    S = NamedTuple{names, NTuple{length(names), T}}
+    args = (typeof(m), S, T, T, typeof(_primal(zero(T))))
+    hasmethod(step_state, Tuple{args...}) || throw(
+        ArgumentError("DewdropNetwork needs a step for $(join(names, ", ")) of $(typeof(m)). Define Dewdrop.step_state(m::$(nameof(typeof(m))), s, gtot, itot, dt).")
+    )
+    # Check the names without running the model on invented initial values.
+    for (f, types) in ((step_state, args), (spike_state, (typeof(m), S)))
+        R = Base.promote_op(f, types...)
+        isconcretetype(R) && !(R <: NamedTuple{names}) && throw(
+            ArgumentError("DewdropNetwork got $R from $f for $(typeof(m)). Return a named tuple with fields $(join(names, ", ")) in that order.")
+        )
+    end
+    return nothing
+end
+
+# Select the columns that belong to this group. The timer is updated by the engine.
+@inline function _cells(st, m)
+    names = _cell_names(m)
+    return StructArray(NamedTuple{names}(map(k -> getproperty(st, k), names)))
+end
+
+@inline _advance_unit(rule, m, s::NamedTuple{(:V,)}, gtot, itot, dt) =
+    (; V = membrane_step(m, s.V, gtot, itot, dt))
+@inline _advance_unit(rule, m, s, gtot, itot, dt) = step_state(m, s, gtot, itot, dt)
+@inline _spike(m, s, fired) = fired ? map(x -> convert(float_type(m), x), spike_state(m, s)) : s
+@inline _hold(m, s, r, noise) = merge(s, (; V = ifelse(r > zero(r), oftype(r, reset_value(m)), s.V + noise)))
+
+# The separate :integrate and :reset phases of Serial and custom schedules.
+@inline function _advance_held(m, s, gtot, itot, dt, r)
+    next = _advance_unit(ThresholdSpikes(), m, s, gtot, itot, dt)
+    return _hold(m, next, r, false)
+end
 
 # The refractory timer is a remaining time, but it counts whole steps: each tick finds their number anew, since the
 # rounding of a repeated `r - dt` would add up to a step. A `NaN` fails every comparison and silences the neuron for good.

@@ -252,3 +252,150 @@ end
         end
     end
 end
+
+@testsnippet Coupled begin
+    # The order of the two equations differs from that of the columns.
+    @neuron CoupledCell begin
+        @parameters τ = 2.0 τu = 5.0 θ = 3.0 b = 0.5
+        @state V refrac q u
+        @step u = u * exp(-dt / τu)
+        @step q = q + dt * (u - q)
+        @asymptote I - q
+        @resistance 1
+        @timeconstant τ
+        @threshold V ≥ θ
+        @reset 0
+        @jump u = u + b * V
+        @jump q = q / 2
+        @refractory 0
+    end
+end
+
+@testitem "two further variables advance and jump in the order written" setup = [Coupled] begin
+    dt = 0.25
+    n = 400
+    v, q, u, spikes = zeros(n), zeros(n), zeros(n), falses(n)
+    let V = 0.0, slow = 0.0, fast = 1.0
+        for j in 1:n
+            fast *= exp(-dt / 5)
+            slow += dt * (fast - slow)
+            target = 6 - slow
+            V = target + (V - target) * exp(-dt / 2)
+            if V ≥ 3
+                spikes[j] = true
+                fast += V / 2
+                slow /= 2
+                V = 0.0
+            end
+            v[j], q[j], u[j] = V, slow, fast
+        end
+    end
+    @test any(spikes)
+    net = DewdropNetwork(CoupledCell(), 1; input = 6, tspan = (0, n * dt))
+    record = (; V = Trace(:V), q = Trace(:q), u = Trace(:u), spikes = Spikes())
+    for backend in (Serial(), Fused(), Differentiable())
+        integ = init(net, FixedStep(dt); backend, record)
+        integ.state.state.u .= 1
+        step!(integ)
+        @test (@allocated step!(integ)) == 0
+        r = solve!(integ).record
+        @test vec(r.spikes.data) == spikes
+        @test vec(r.V.data) ≈ v
+        @test vec(r.q.data) ≈ q
+        @test vec(r.u.data) ≈ u
+    end
+end
+
+@testitem "@neuron identifies a missing step" tags = [:fast] begin
+    @test_throws "@step for q" @eval @neuron Missing begin
+        @parameters τ = 1.0
+        @state V refrac u q
+        @step u = u * exp(-dt / τ)
+        @asymptote I - u
+        @resistance 1
+        @timeconstant τ
+        @threshold V ≥ 1
+        @reset 0
+        @refractory 0
+    end
+end
+
+@testitem "a spike differentiates both jumps, including one that reads the pre-reset voltage" setup = [Coupled] begin
+    using ForwardDiff
+    function first_step(x, smooth)
+        m = CoupledCell(; θ = x)
+        net = DewdropNetwork(m, 1; input = 6, tspan = (0, 1))
+        g = init(net, FixedStep(1); backend = Differentiable(; β = 2, smooth))
+        g.state.state.u .= 1
+        step!(g)
+        s = only(g.state.state)
+        return [s.V, s.u, s.q]
+    end
+    q = exp(-1 / 5)
+    V = (6 - q) * (1 - exp(-1 / 2))
+    for θ in (1.0, 3.0)
+        y = inv(1 + exp(-2 * (V - θ)))
+        @test ForwardDiff.derivative(x -> first_step(x, false), θ) ≈ -2y * (1 - y) .* [-V, V / 2, -q / 2]
+        h = 1.0e-5
+        @test ForwardDiff.derivative(x -> first_step(x, true), θ) ≈ (first_step(θ + h, true) - first_step(θ - h, true)) / (2h)
+    end
+end
+
+@testitem "a group steps only its own variables on the CPU and on a device" setup = [Coupled] begin
+    using JLArrays, GPUArrays
+    struct Device <: Dewdrop.AbstractArchitecture end
+    Dewdrop.array_type(::Device) = JLArray
+    GPUArrays.allowscalar(false)
+    alg = FixedStep(0.1)
+    cell(b) = convertfloat(Float32, CoupledCell(; b))
+    fns = convertfloat(Float32, FNSNeuron())
+    mixed = MultiModel((fns, Heterogeneous(cell(0.5); b = [0, 0.1, 0.8])), (1, 2))
+    single(m, input) = solve(DewdropNetwork(m, 1; input, tspan = (0, 100)), alg; backend = Serial())
+    refs = (single(fns, 0.6), single(cell(0.1), 6), single(cell(0.8), 6))
+    counts = [only(sol.spike_count) for sol in refs]
+    @test counts[2] != counts[3]
+    for arch in (CPU(), Device())
+        g = init(DewdropNetwork(mixed, 3; input = [0.6, 6, 6], tspan = (0, 100), arch), alg; batch = 2)
+        state = solve!(g).state.state
+        for k in (:V, :q, :u, :w, :refrac)
+            expected = [get(only(sol.state.state), k, 0.0f0) for sol in refs]
+            @test Array(getproperty(state, k)) == [expected expected]
+        end
+        @test Array(g.spike_count) == [counts counts]
+    end
+end
+
+@testitem "a sweep of the jump agrees with separate runs" setup = [Coupled] begin
+    using Unitful, LoopVectorization
+    # Keep the decay time proportional to the jump when the latter changes.
+    Dewdrop.rebuild(::CoupledCell, f) = CoupledCell(f.τ, 50 * f.b, f.θ, f.b)
+    Dewdrop.state_unit(::CoupledCell, k) = get((; V = :mV, refrac = :ms, q = :pA, u = :pA), k, nothing)
+    net(b) = DewdropNetwork(CoupledCell(; b, τu = (50 * b) * u"ms"), 2; input = [6, 8] .* u"pA", tspan = (0, 50))
+    alg = FixedStep(0.1u"ms")
+    base = net(0.1)
+    @test_throws "no Turbo specialization" init(base, alg; backend = Turbo())
+    record = (; u = Trace(:u))
+    own = [solve(net(b), alg; record) for b in (0.1, 0.8)]
+    @test own[1].spike_count != own[2].spike_count
+    cols = solve(base, alg; batch = 2, model_overrides = (; b = [0.1, 0.8]), record)
+    @test cols.record.u.data[:, 2, :] == own[2].record.u.data
+    for mode in (:shared, :fused, :block, :multirun)
+        b = mode === :shared ? [0.1, 0.1] : [0.1, 0.8]
+        sols = solve(batch(base; b), alg; mode, record)
+        for j in 1:2
+            ref = own[mode === :shared ? 1 : j]
+            @test sols.spike_counts[j] == ref.spike_count
+            r = if mode === :multirun
+                sols.raw[j].record.u.data
+            elseif mode === :block
+                sols.raw.record.u.data[(2j - 1):(2j), :]
+            else
+                sols.raw.record.u.data[:, j, :]
+            end
+            @test r == ref.record.u.data
+        end
+    end
+    physical = with_units(own[1])
+    @test physical.record.u.data == own[1].record.u.data .* u"pA"
+    @test physical.state.state.q == own[1].state.state.q .* u"pA"
+end
