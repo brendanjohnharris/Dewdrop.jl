@@ -87,6 +87,7 @@ rebuild
 asymptote
 propagator_decay
 subthreshold_step
+membrane_step
 threshold
 reset_value
 refractory

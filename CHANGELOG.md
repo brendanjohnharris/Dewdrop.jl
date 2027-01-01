@@ -6,6 +6,11 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `step!(integ, duration)` advances an integrator by a duration in ms, or by `steps(n)`, and `for _ in integ` takes the
+  steps that remain in the run.
+- The first run of a session compiles less: a network with a projection and two monitors takes 0.7 s instead of 4.8 s.
+- Documented names that the guides use without an export are `public`, such as `Dewdrop.duration` and the methods of a
+  neuron model. `membrane_step` has a docstring.
 - Every input with a dimension takes `Unitful` quantities. New are parameters per neuron (`Heterogeneous`) and per member
   of a batch, models from `@neuron` and their defaults, starting voltages (`v0`), the edges of a `SparseCSR`, the
   amplitudes and limits of `STDP`, `WhiteNoise`, all time-varying stimuli and the values of their functions, the `rate`
@@ -51,6 +56,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- A stimulus whose `stim_point` is not one of the four points is refused. A misspelled one, such as `Val(:curent)`, left
+  the stimulus out of the run without an error.
+- `?build` and `?Dewdrop.draw_uniform` show the docstrings of their main forms, which Julia dropped.
 - A weight with a unit is checked against the synapse, also through a `PoissonDrive`, a table, or `STDP`. A
   `CurrentSynapse` took `1u"nS"` as 1 pA without an error (#67).
 - `Differentiable(; β)` refuses a steepness that is not positive and finite, which gave useless gradients without an error.
@@ -211,6 +219,12 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- **Breaking:** with TimeseriesBase, `Dewdrop.Neuron` and `Dewdrop.Synapse` are gone. Select these dimensions by name, as
+  in `dims(V, :Neuron)` or `V[Neuron = At(3)]`.
+- About 50 checks of arguments throw an `ArgumentError`, as the others do, instead of an `ErrorException`.
+- `raster`, `power_spectrum`, `grand_distribution`, and `radial_autocorrelation` return named tuples, which still unpack
+  as in `times, ids = raster(sol)`.
+- `PoissonDrive` and `WhiteNoise` are `AbstractStimulus` types.
 - **Breaking:** a whole number is a delay in milliseconds in the edges of a `SparseCSR` too, as in every other
   function; it was a number of steps there, so `2` was 0.2 ms at `dt = 0.1`. A list whose delays are all whole
   numbers runs without an error, but with other delays: write `steps(2)` for 2 steps. One that mixes them with

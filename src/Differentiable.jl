@@ -8,6 +8,7 @@ or a fractional spike. This is `Vθ` for `LIF`, `AdaptLIF` and `FNSNeuron`, and 
 thresholds such as `V ≥ x`. Define it for another model alongside [`threshold`](@ref), which decides when it fires.
 """
 function threshold_voltage end
+public threshold_voltage
 @inline threshold_voltage(m::Union{LIF, AdaptLIF, FNSNeuron}) = m.Vθ
 @inline threshold_voltage(m::AdEx) = m.Vpeak
 

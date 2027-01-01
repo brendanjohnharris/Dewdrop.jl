@@ -98,7 +98,7 @@ Drawn reproducibly from the counter-based RNG keyed by `(seed, step, neuron)`, s
 identical across runs, threads and devices. Through a synapse ([`SynapticInput`](@ref)), `weight` is in the unit
 of the weights of that synapse instead.
 """
-struct PoissonDrive{T}
+struct PoissonDrive{T} <: AbstractStimulus
     rate::T
     weight::T
     seed::UInt64
@@ -174,6 +174,7 @@ function _network(
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
+    foreach(_check_stimulus, _opt_stim(noise))
     for s in (_opt_stim(drive)..., _opt_stim(noise)..., stim...)
         _check_kind(_given(s), voltage_weight, s, "the voltage of the neurons")
     end
@@ -545,11 +546,14 @@ end
 # silent no-op. `nothing` → edge-parallel scatter; a CompactionScratch → the compacted scatter.
 @inline run_phase!(::Val{:propagate}, integ::DewdropIntegrator) = _propagate_step!(integ.compaction, integ)
 
-# Per-neuron subthreshold membrane update, dispatched on the model: advance V over `dt` given
-# the accumulated conductance `gtot` and current `itot`. The engine calls this rather than
-# inlining any particular model's fields, so a model defined by hand or by `@neuron` plugs in
-# by providing its own method.
+"""
+    membrane_step(model, V, gtot, itot, dt) -> V
+
+Advance the membrane potential `V` of one neuron by a step, below the threshold, for the summed conductance `gtot` and
+current `itot` of its inputs. Part of the neuron-model interface. An adaptation variable takes further methods.
+"""
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
+public membrane_step
 
 # Synapses and kicks read the voltage at the start of the step.
 @inline function _accum_base!(integ, V, step)
@@ -645,10 +649,14 @@ end
 
 """
     step!(integ::DewdropIntegrator) -> integ
+    step!(integ, duration) -> integ
 
 Advance the integrator by one fixed time step: run the schedule's phases, then update the time and
-step count. Returns `integ`. A step past the end of the run throws if a per-step input or a monitor does not
+step count. With a `duration`, take the whole number of steps nearest to it: `step!(integ, 5)` advances 5 ms, and
+`step!(integ, steps(5))` 5 steps. A step past the end of the run throws if a per-step input or a monitor does not
 cover it.
+
+`for _ in integ` takes the steps that remain in the run. [`solve!`](@ref) then returns the solution.
 """
 function CommonSolve.step!(integ::DewdropIntegrator)
     integ.n < integ.nsteps || _check_extra_step(integ)
@@ -736,6 +744,7 @@ _state_units(integ) =
 Simulated duration (`nsteps · dt`).
 """
 duration(sol::DewdropSolution) = sol.nsteps * sol.dt
+public duration
 
 """
     firing_rate(sol)
@@ -801,7 +810,7 @@ Per-unit firing rate of named subpopulation `name` (e.g. `firing_rate(sol, :E)`)
 firing_rate(sol::DewdropSolution, name::Symbol) = view(sol.spike_count, _subrange(sol.subpops, name)) ./ duration(sol)
 
 """
-    raster(sol; name=nothing, of=nothing) -> (times, ids)
+    raster(sol; name=nothing, of=nothing) -> (; times, ids)
 
 Extract spike events from a solution recorded with a `Spikes()` monitor: `times[k]` and `ids[k]`
 are the time and neuron index of the k-th spike (host-side analysis helper). `name` picks a
@@ -810,15 +819,15 @@ particular spike monitor; by default the first one is used. `of` (a subpopulatio
 """
 function raster(sol::DewdropSolution; name = nothing, of = nothing)
     res = _find_spikes(sol.record, name)
-    res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`"))
     _require_unbinned(res, "raster")
     idx = findall(res.data)                          # CartesianIndex(recorded-row, column)
     times = [_coltime(res, I[2], sol.dt, sol.tspan[1]) for I in idx]
     ids = [_neuronid(res.idx, I[1]) for I in idx]
-    of === nothing && return times, ids
+    of === nothing && return (; times, ids)
     r = _subrange(sol.subpops, of)                   # restrict to subpop `of`, rebasing ids into 1:|of|
     keep = findall(in(r), ids)
-    return times[keep], [ids[k] - first(r) + 1 for k in keep]
+    return (; times = times[keep], ids = [ids[k] - first(r) + 1 for k in keep])
 end
 export raster
 

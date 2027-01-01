@@ -68,6 +68,21 @@ sol.state                 # final SoA state (sol.state.state.V is the membrane v
 
 The rate is in inverse units of `dt`; multiply by 1000 for Hz when `dt` is in milliseconds.
 
+### Step by step
+
+To look at a run, or change it, between steps, step the integrator yourself. [`solve!`](@ref) then takes the steps that
+remain, and returns the solution:
+
+```julia
+integ = init(prob, FixedStep(0.1))
+step!(integ)              # one step
+step!(integ, 5.0)         # 5 ms, or `steps(5)` for 5 steps
+for _ in integ            # every step that remains, up to `break`
+    integ.t ≥ 50.0 && break
+end
+sol = solve!(integ)
+```
+
 ### Recording spikes and traces
 
 To get spike times, ask for a [`Spikes`](@ref) monitor via the `record` keyword (a `NamedTuple`

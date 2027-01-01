@@ -142,7 +142,7 @@ function _coeffs_col(m, dt, over, b, ::Type{T}) where {T}
         throw(ArgumentError("$(nameof(typeof(mb))) requires τr ≠ τd (got τr = τd = $(mb.τr) for member $b); use an alpha synapse for equal time constants"))
     c = _syn_coeffs(mb, dt, T)
     all(k -> haskey(c, k), coeffk) ||
-        error("syn_overrides key(s) $(filter(k -> !haskey(c, k), coeffk)) are neither a field of $(typeof(m)) nor a coefficient $(keys(c))")
+        throw(ArgumentError("syn_overrides key(s) $(filter(k -> !haskey(c, k), coeffk)) are neither a field of $(typeof(m)) nor a coefficient $(keys(c))"))
     return isempty(coeffk) ? c : merge(c, NamedTuple{Tuple(coeffk)}(map(k -> T(over[k][b]), coeffk)))
 end
 _check_syn_overrides(::Nothing, nproj::Int, B::Int) = nothing
@@ -507,6 +507,24 @@ function CommonSolve.step!(integ::BatchedIntegrator)
     _maybe_sync!(integ)
     return integ
 end
+
+const _Integrator = Union{DewdropIntegrator, BatchedIntegrator}
+function CommonSolve.step!(integ::_Integrator, duration::Steps)
+    for _ in 1:duration.n
+        step!(integ)
+    end
+    return integ
+end
+function CommonSolve.step!(integ::_Integrator, duration)
+    n = oftype(integ.dt, to_time(duration)) / integ.dt             # in the number type of the run, as `init` counts its steps
+    isfinite(n) && round(n) ≥ 1 || throw(ArgumentError("`step!` takes one step or more, but a duration of $duration is $n steps"))
+    return step!(integ, Steps(round(Int, n)))
+end
+# A loop over an integrator takes the steps that remain.
+Base.iterate(integ::_Integrator, _ = nothing) = integ.n < integ.nsteps ? (step!(integ), nothing) : nothing
+Base.isdone(integ::_Integrator, _ = nothing) = integ.n ≥ integ.nsteps       # otherwise `isempty` takes a step
+Base.length(integ::_Integrator) = max(integ.nsteps - integ.n, 0)
+Base.eltype(::Type{I}) where {I <: _Integrator} = I
 
 function CommonSolve.solve!(integ::BatchedIntegrator)
     rep = _progress_reporter(integ.progress, _progress_total(integ))   # nothing ⇒ every hook no-ops

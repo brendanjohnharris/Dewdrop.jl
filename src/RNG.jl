@@ -16,6 +16,12 @@ const _RNG_MIX = 0x9e3779b97f4a7c15
 # source of truth so the uniform and normal streams can never drift apart.
 @inline _rng_key(seed, entity) = (seed % UInt64) ⊻ ((entity % UInt64) * _RNG_MIX)
 
+# Call the functional Philox directly rather than constructing a `Philox2x` generator: a
+# freshly-seeded generator does a wasted extra round at counter (0,0) on construction, then
+# `set_counter!` recomputes and the buffered `rand` adds dispatch: ~170× slower for the
+# same bits. `philox((key,), (step, 0), Val(10))[1]` is bit-identical to that generator's
+# first `UInt64` draw (verified over 10^5 inputs) and is a pure, allocation-free, side-effect-
+# free function of (seed, step, entity): strictly better on GPU than the mutable generator.
 """
     draw_uniform(T, seed, step, entity) -> T
 
@@ -23,12 +29,6 @@ A uniform draw in `[0, 1)` of float type `T`, a *pure* function of the global `s
 the time `step` (used as the counter), and the `entity` index (mixed into the key).
 Identical for identical arguments regardless of thread or iteration order.
 """
-# Call the functional Philox directly rather than constructing a `Philox2x` generator: a
-# freshly-seeded generator does a wasted extra round at counter (0,0) on construction, then
-# `set_counter!` recomputes and the buffered `rand` adds dispatch: ~170× slower for the
-# same bits. `philox((key,), (step, 0), Val(10))[1]` is bit-identical to that generator's
-# first `UInt64` draw (verified over 10^5 inputs) and is a pure, allocation-free, side-effect-
-# free function of (seed, step, entity): strictly better on GPU than the mutable generator.
 @inline function draw_uniform(
         ::Type{T}, seed::Integer, step::Integer, entity::Integer
     ) where {T <: AbstractFloat}

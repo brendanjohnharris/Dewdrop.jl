@@ -394,7 +394,7 @@ end
     @test firing_rate(sol) == firing_rate(plain) .* ms^-1 && firing_rate(sol, :E) == firing_rate(sol)[1:8]
     @test uconvert.(u"Hz", firing_rate(sol[:I])) ≈ 1000 .* firing_rate(plain)[9:12] .* u"Hz"
     t, ids = raster(sol)
-    @test (ustrip.(ms, t), ids) == raster(plain) && !isempty(t) && eltype(t) === typeof(1.0ms)
+    @test (; times = ustrip.(ms, t), ids) == raster(plain) && !isempty(t) && eltype(t) === typeof(1.0ms)
     @test cv_isi(sol) ≈ cv_isi(plain) && cv_isi(sol) isa Float64
     @test mua(sol; bin = 5ms) == mua(sol; bin = 5.0) == mua(plain; bin = 5000u"μs") == mua(plain; bin = 5.0)
     @test susceptibility(sol; bin = 5ms) == susceptibility(plain; bin = 5.0)

@@ -16,7 +16,7 @@ subthreshold stationary variance is `σ²τ/2`). `σ` is in mV/√ms; with `Unit
 by `(seed, step, neuron)`: identical across runs, threads and devices. The seed is domain-separated,
 so sharing one with a [`PoissonDrive`](@ref) still leaves the two streams independent.
 """
-struct WhiteNoise{T}
+struct WhiteNoise{T} <: AbstractStimulus
     σ::T
     seed::UInt64
 end
@@ -35,4 +35,10 @@ export WhiteNoise
     τ = _tau(m)
     σ = _narrow(typeof(dt), noise.σ)
     return σ * sqrt((τ / 2) * (-expm1(-2 * dt / τ)))
+end
+
+stim_point(::Type{<:WhiteNoise}) = Val(:noise)
+@inline function stim_noise(w::WhiteNoise, x)
+    s = _noise_scale(w, x.m, x.dt)
+    return s * draw_normal(typeof(x.dt), w.seed, x.n, x.i, x.stream)
 end

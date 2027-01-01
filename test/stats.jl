@@ -139,7 +139,7 @@ end
     @test all(<(15.0), temporal_average(sol, :V))             # V sits below it, and they differ
     @test temporal_average(sol) == temporal_average(sol, :V)  # the default is still :V
     # asking for something that was not recorded says so, and lists what was
-    @test_throws ErrorException temporal_average(sol, :refrac)
+    @test_throws ArgumentError temporal_average(sol, :refrac)
 end
 
 # `cv_isi(sol)` grouped spikes with `t[id .== n]` inside a loop over neurons, rescanning the whole

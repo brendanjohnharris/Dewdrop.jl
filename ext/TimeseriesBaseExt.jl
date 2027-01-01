@@ -17,29 +17,8 @@ abstract type NeuronDim{T} <: ToolsDim{T} end
 DimensionalData.@dim Neuron NeuronDim "Neuron"
 abstract type SynapseDim{T} <: ToolsDim{T} end
 DimensionalData.@dim Synapse SynapseDim "Synapse"
-# The `Population` labelled-output dimension (matching the WRCircuit bpformat convention). Its name
-# clashes with Dewdrop's core SoA `Population` struct, so it is not injected into Dewdrop's namespace
-# reference it on a result by its name symbol instead, e.g. `dims(X, :Population)`.
 abstract type PopulationDim{T} <: ToolsDim{T} end
 DimensionalData.@dim Population PopulationDim "Population"
-
-# Expose the per-unit dims in Dewdrop's namespace (so `Dewdrop.Neuron(...)` / `import Dewdrop: Neuron`
-# work once TimeseriesBase is loaded). Done at load time, not precompile, to avoid mutating the parent
-# module during its precompilation. (`Var`/`Obs`/`𝑡` come from TimeseriesBase itself; `Population` is
-# referenced by symbol, see above.)
-#
-# The `jl_generating_output` guard is load-bearing: when a downstream package that depends on both
-# Dewdrop and TimeseriesBase is precompiled, this ext's `__init__` runs while that package's output is
-# being generated, and evaluating into the (sealed) `Dewdrop` module then throws "Evaluation into the
-# closed module Dewdrop breaks incremental compilation". Skipping the injection during any precompile
-# output generation avoids that; the names are still injected at interactive/runtime load (when they
-# are actually used), and a downstream package that wants the `Neuron`/`Synapse` dims defines its own.
-function __init__()
-    ccall(:jl_generating_output, Cint, ()) == 1 && return nothing
-    isdefined(Dewdrop, :Neuron) || Core.eval(Dewdrop, :(const Neuron = $Neuron))
-    isdefined(Dewdrop, :Synapse) || Core.eval(Dewdrop, :(const Synapse = $Synapse))
-    return nothing
-end
 
 # * input side: TimedArray from a regularly-sampled series
 """
@@ -65,7 +44,7 @@ _neurons(res) = res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1))
 function _sub_rows(sol, res, of)
     of === :all && return (Colon(), _neurons(res))
     r = Dewdrop._subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop labelling (`of = :$of`) needs a full recording (idx = :all)")
+    res.idx isa Colon || throw(ArgumentError("subpop labelling (`of = :$of`) needs a full recording (idx = :all)"))
     return (r, collect(r))
 end
 
@@ -80,7 +59,7 @@ Use [`spiketrain`](@ref) for a `Spikes` monitor.
 function Timeseries(sol::Dewdrop.DewdropSolution, name::Symbol = :V; of = :all, lazy::Bool = false)
     res = sol.record[name]
     if res.kind === :aggregate
-        of === :all || error("aggregate monitors have no neuron axis to restrict with `of`")
+        of === :all || throw(ArgumentError("aggregate monitors have no neuron axis to restrict with `of`"))
         return ToolsArray(vec(res.data), 𝑡(_times(res, sol)); name = name)
     end
     rows, neurons = _sub_rows(sol, res, of)
@@ -115,7 +94,7 @@ default: the first spike monitor). `of` restricts the `Neuron` axis to a named s
 """
 function spiketrain(sol::Dewdrop.DewdropSolution, name = nothing; of = :all)
     res = Dewdrop._find_spikes(sol.record, name)
-    res === nothing && error("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`"))
     rows, neurons = _sub_rows(sol, res, of)
     data = rows === Colon() ? res.data : res.data[rows, :]
     return ToolsArray(data, (Neuron(neurons), 𝑡(_times(res, sol))); name = :spikes)

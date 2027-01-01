@@ -41,11 +41,11 @@ sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), V = Trace(:V)))
 | [`susceptibility`](@ref) | population susceptibility `χ = ⟨ρ²⟩_t − ⟨ρ⟩_t²` of the active fraction `ρ(t)` (large when synchronous, small when asynchronous) | `(sol; bin, of)` → scalar |
 | [`mua`](@ref) | multi-unit activity: population spike count per time bin (sum over neurons) | `(sol; bin, of)` → `Vector` |
 | [`temporal_average`](@ref) | per-unit time average of a trace (e.g. mean membrane potential) | `(sol, var=:V; of)` → `Vector` |
-| [`grand_distribution`](@ref) | histogram of all values in `X` into `nbins` equal-width bins | `(X, nbins)` → `(counts, centers)` |
+| [`grand_distribution`](@ref) | histogram of all values in `X` into `nbins` equal-width bins | `(X, nbins)` → `(; counts, centers)` |
 | [`cv_isi`](@ref) | coefficient of variation of inter-spike intervals, averaged over neurons | `(sol; of)` → `Float64` |
-| [`power_spectrum`](@ref) | Bartlett-averaged PSD of the raster (periodogram per segment, averaged over segments and neurons) | `(sol; n_segments, of)` → `(psd, freqs)` |
+| [`power_spectrum`](@ref) | Bartlett-averaged PSD of the raster (periodogram per segment, averaged over segments and neurons) | `(sol; n_segments, of)` → `(; psd, freqs)` |
 | [`efficiency`](@ref) | spatial coding efficiency per time bin `η = n·H/C` (entropy of the spatial spike distribution over energy cost) | `(S, bin_indices, tau; dt)` → `Vector` |
-| [`radial_autocorrelation`](@ref) | radially-averaged 2-D spatial autocorrelation of each frame on a rectangular lattice | `(sol; dr, of)` → `(g_r, r_bins)` |
+| [`radial_autocorrelation`](@ref) | radially-averaged 2-D spatial autocorrelation of each frame on a rectangular lattice | `(sol; dr, of)` → `(; g_r, r_bins)` |
 
 Use `name` to choose an unbinned recording (`bin = 1`). A named `Probe` can supply a custom
 reduction. Its function determines what the values mean.

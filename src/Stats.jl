@@ -6,11 +6,7 @@
 # work: pure functions of recorded output.
 
 using FFTW: fft, ifft
-
-# population mean / variance without a Statistics dependency (population variance, ÷N, the
-# `mean(x²) − mean(x)²` form used by the susceptibility measure).
-@inline _mean(x) = sum(x) / length(x)
-@inline _popvar(x) = (μ = _mean(x); _mean(abs2.(x .- μ)))
+using Statistics: mean, std, var
 
 # numpy `fftfreq(n, d)`: [0, 1, …, ⌈n/2⌉-1, -⌊n/2⌋, …, -1] / (n·d). Not `AbstractFFTs.fftfreq`, whose
 # second argument is a sampling rate rather than a spacing.
@@ -31,13 +27,13 @@ _spike_raster(sol::DewdropSolution; kw...) = first(_sampled_raster(sol; kw...))
 # The raster, and the time between its columns, which `every` makes longer than a step.
 function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
     res = _find_spikes(sol.record, name, kinds)
-    res === nothing && error("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`")
+    res === nothing && throw(ArgumentError("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`"))
     _require_unbinned(res, "this statistic")
     data = res.data                                   # (neuron × time), over the recorded set res.idx
     interval = res.every * sol.dt
     of === :all && return data, interval
     r = _subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop slicing (`of = :$of`) needs a full `Spikes()` recording (idx = :all)")
+    res.idx isa Colon || throw(ArgumentError("subpop slicing (`of = :$of`) needs a full `Spikes()` recording (idx = :all)"))
     return view(data, r, :), interval
 end
 # `bin` is in units of time. A bin holds at least one sample, so a finer one than the record allows is refused.
@@ -83,6 +79,7 @@ end
 # Not exported: TimeseriesBase exports a `coarsegrain` that means something else (take every second
 # element and stack them into a new dimension), so exporting this would make the bare name ambiguous
 # for anyone using both. Call it as `Dewdrop.coarsegrain`.
+public coarsegrain
 
 """
     susceptibility(S) -> χ
@@ -103,7 +100,7 @@ function susceptibility(S::AbstractMatrix)
         end
         ρ[t] = c / nN
     end
-    return _popvar(ρ)
+    return var(ρ; corrected = false)
 end
 function susceptibility(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
     S, interval = _sampled_raster(sol; of = of, name = name)
@@ -147,22 +144,24 @@ function temporal_average(sol::DewdropSolution, var::Symbol = :V; of = :all)
     end
     if res === nothing
         traced = [String(r.var) for r in values(sol.record) if r.kind === :trace]
-        error(
-            isempty(traced) ?
-                "no trace recorded: pass e.g. `record = (V = Trace(:$var),)` to `solve`" :
-                "no trace of :$var was recorded (recorded traces: $(join(traced, ", ")))"
+        throw(
+            ArgumentError(
+                isempty(traced) ?
+                    "no trace recorded: pass e.g. `record = (V = Trace(:$var),)` to `solve`" :
+                    "no trace of :$var was recorded (recorded traces: $(join(traced, ", ")))"
+            )
         )
     end
     data = res.data
     of === :all && return temporal_average(data)
     r = _subrange(sol.subpops, of)
-    res.idx isa Colon || error("subpop slicing needs a full `Trace($var)` recording")
+    res.idx isa Colon || throw(ArgumentError("subpop slicing needs a full `Trace($var)` recording"))
     return temporal_average(@view data[r, :])
 end
 export temporal_average
 
 """
-    grand_distribution(X, nbins) -> (counts, centers)
+    grand_distribution(X, nbins) -> (; counts, centers)
 
 Histogram of all values in `X` into `nbins` equal-width bins spanning `[min, max]`; returns the bin
 counts and bin centres.
@@ -179,7 +178,7 @@ function grand_distribution(X, nbins::Integer)
         idx = iszero(bw) ? 1 : clamp(floor(Int, (x - lo) / bw) + 1, 1, nbins)
         counts[idx] += 1
     end
-    return counts, centers   # `centers` is already a Vector from the comprehension
+    return (; counts, centers)   # `centers` is already a Vector from the comprehension
 end
 export grand_distribution
 
@@ -194,9 +193,9 @@ neurons in subpopulation `of` (neurons with < 2 spikes are skipped). NaN if unde
 function cv_isi(times::AbstractVector)
     length(times) < 2 && return NaN
     isis = diff(sort(times))
-    μ = _mean(isis)
+    μ = mean(isis)
     iszero(μ) && return NaN
-    return sqrt(_popvar(isis)) / μ
+    return std(isis; corrected = false) / μ
 end
 function cv_isi(sol::DewdropSolution; of = :all, name = nothing)
     t, id = raster(sol; of = of, name = name)
@@ -214,13 +213,13 @@ function cv_isi(sol::DewdropSolution; of = :all, name = nothing)
         ts = groups[n]
         length(ts) ≥ 2 && push!(cvs, cv_isi(ts))    # `cv_isi(times)` sorts internally
     end
-    return isempty(cvs) ? NaN : _mean(cvs)
+    return isempty(cvs) ? NaN : mean(cvs)
 end
 export cv_isi
 
 """
-    power_spectrum(S; n_segments=1, dt=1.0) -> (psd, freqs)
-    power_spectrum(sol; n_segments=1, of=:all, name=nothing) -> (psd, freqs)
+    power_spectrum(S; n_segments=1, dt=1.0) -> (; psd, freqs)
+    power_spectrum(sol; n_segments=1, of=:all, name=nothing) -> (; psd, freqs)
 
 Bartlett-averaged power spectral density of a Neuron×Time raster: split time into `n_segments`
 segments, form the periodogram `|FFT|²/seg` of each, average over segments and neurons. Returns the
@@ -246,7 +245,7 @@ function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt = 1.0)
         end
     end
     psd ./= (Int(n_segments) * nN)
-    return psd .* one_S^2, _fftfreq(seg, dt)
+    return (; psd = psd .* one_S^2, freqs = _fftfreq(seg, dt))
 end
 function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
     S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate, :trace))
@@ -299,8 +298,8 @@ end
 export efficiency
 
 """
-    radial_autocorrelation(S, positions; dr=0.05) -> (g_r, r_bins)
-    radial_autocorrelation(sol; dr=0.05, of=:all, name=nothing) -> (g_r, r_bins)
+    radial_autocorrelation(S, positions; dr=0.05) -> (; g_r, r_bins)
+    radial_autocorrelation(sol; dr=0.05, of=:all, name=nothing) -> (; g_r, r_bins)
 
 Radially-averaged spatial autocorrelation of a Neuron×Time raster on a rectangular lattice
 (`positions` a flat list of `(x, y)` site coordinates). Each time frame is reshaped to the grid, its
@@ -345,9 +344,8 @@ function radial_autocorrelation(S::AbstractMatrix, positions; dr = 0.05)
         @inbounds for k in 1:nN
             grid[ix[k], iy[k]] = S[k, t]
         end
-        f0 = grid .- _mean(grid)
-        var = _mean(abs2.(f0))
-        var > 0 || continue                                         # skip empty / variance-zero frames
+        f0 = grid .- mean(grid)
+        mean(abs2, f0) > 0 || continue                                 # skip empty / variance-zero frames
         F = fft(f0)
         C = real.(ifft(abs2.(F)))
         Cn = C ./ C[1, 1]                                           # normalise C(0) = 1
@@ -359,12 +357,12 @@ function radial_autocorrelation(S::AbstractMatrix, positions; dr = 0.05)
         end
         push!(profiles, sums ./ max.(counts, 1))
     end
-    isempty(profiles) && error("all frames were variance-zero: nothing to average")
-    g_r = [_mean(getindex.(profiles, k)) for k in 1:length(r_bins)]
-    return g_r, r_bins
+    isempty(profiles) && throw(ArgumentError("all frames were variance-zero: nothing to average"))
+    g_r = [mean(getindex.(profiles, k)) for k in 1:length(r_bins)]
+    return (; g_r, r_bins)
 end
 function radial_autocorrelation(sol::DewdropSolution; dr = 0.05, of = :all, name = nothing)
-    sol.positions === nothing && error("the solution carries no positions: build with `positions = …`")
+    sol.positions === nothing && throw(ArgumentError("the solution carries no positions: build with `positions = …`"))
     S = _spike_raster(sol; of = of, name = name)
     pos = of === :all ? sol.positions : sol.positions[_subrange(sol.subpops, of)]
     return radial_autocorrelation(S, pos; dr = dr)

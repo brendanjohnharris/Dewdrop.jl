@@ -379,13 +379,13 @@ Base.show(io::IO, net::DewdropNetwork) =
 # projection sub-tree (builder/spec, `:full`): the synapse's parameters + the fixed-count edge budget. The
 # distance kernel and weight `adjust` are anonymous closures (no clean render), so they stay in the head/kw.
 function _proj_param_children(s::_ProjSpec)
-    rows = _param_children(s.synapse)
-    (haskey(s.kw, :count) && s.kw.count !== nothing) && push!(rows, (string("count = ", _fmt(s.kw.count)), Any[]))
+    rows, count = _param_children(s.synapse), get(_wiring(s), :count, nothing)
+    count === nothing || push!(rows, (string("count = ", _fmt(count)), Any[]))
     return rows
 end
 function _builder_proj_head(s::_ProjSpec)
     head = string(_source_name(s), " → ", s.dst, "  ", nameof(typeof(s.synapse)))
-    kw = s.kw
+    kw = _wiring(s)
     parts = String[]
     (haskey(kw, :p) && kw.p isa Number) && push!(parts, "p=$(_fmt(kw.p))")
     (haskey(kw, :indegree) && kw.indegree isa Number) && push!(parts, "indegree=$(_fmt(kw.indegree))")

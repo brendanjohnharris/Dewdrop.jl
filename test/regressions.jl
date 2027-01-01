@@ -228,7 +228,7 @@ end
                     "multirun, threads" => () -> members(; mode = :multirun, threads = true),
                     "block" => () -> members(; mode = :block),
                 )
-                way in refused ? (@test_throws Union{ArgumentError, ErrorException} run()) : (@test (way, run()) == (way, counts))
+                way in refused ? (@test_throws ArgumentError run()) : (@test (way, run()) == (way, counts))
             end
         end
     end

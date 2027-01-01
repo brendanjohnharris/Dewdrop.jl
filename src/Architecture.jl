@@ -37,6 +37,7 @@ The backing array type used to allocate state on `arch` (`Array` for [`CPU`](@re
 """
 function array_type end
 array_type(::CPU) = Array
+public array_type
 
 """
     on_architecture(arch, x)

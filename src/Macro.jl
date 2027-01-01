@@ -86,12 +86,12 @@ macro neuron(name, block)
         end
     end
     any(isnothing, (asym, Rparam, τparam, thr, rst, refr)) &&
-        error("@neuron $name: needs @asymptote, @resistance, @timeconstant, @threshold, @reset and @refractory")
+        throw(ArgumentError("@neuron $name: needs @asymptote, @resistance, @timeconstant, @threshold, @reset and @refractory"))
     # `_subparams` rewrites every parameter symbol to `m.<param>`, which would silently replace the
     # reserved hook arguments in the membrane expressions with a constant field.
     clash = intersect(params, (:V, :I))
     isempty(clash) ||
-        error("@neuron $name: parameter name(s) $(join(clash, ", ")) shadow the reserved `V` (membrane) and `I` (total input current)")
+        throw(ArgumentError("@neuron $name: parameter name(s) $(join(clash, ", ")) shadow the reserved `V` (membrane) and `I` (total input current)"))
 
     # Interpolate the module itself rather than the name `Dewdrop`: the whole quote is escaped into the
     # caller's scope, where `using Dewdrop: @neuron` leaves no binding for that name.
@@ -113,7 +113,7 @@ macro neuron(name, block)
     sR, sτ = _subparams(Rparam, params), _subparams(τparam, params)
     for (hook, ex, s) in (("@resistance", Rparam, sR), ("@timeconstant", τparam, sτ))
         _mentions(s, (:V, :I, :gtot, :itot, :dt)) &&   # bound in `membrane_step`, so these would be used silently
-            error("@neuron $name: $hook must be an expression of the parameters alone (got `$ex`), since the propagator holds it constant over a step")
+            throw(ArgumentError("@neuron $name: $hook must be an expression of the parameters alone (got `$ex`), since the propagator holds it constant over a step"))
     end
 
     return esc(

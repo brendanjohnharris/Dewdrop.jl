@@ -156,6 +156,7 @@ whole number counts as that number. A positive duration takes at least one step.
 [`Differentiable`](@ref).
 """
 @inline refractory(m::LIF) = m.tref
+public AbstractNeuronModel, statevars, float_type, threshold, reset_value, refractory
 
 # The refractory timer is a remaining time, but it counts whole steps: each tick finds their number anew, since the
 # rounding of a repeated `r - dt` would add up to a step. A `NaN` fails every comparison and silences the neuron for good.

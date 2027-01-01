@@ -82,3 +82,35 @@ end
     @test integ.t ≈ 8.0
     @test DewdropSolution(integ).tspan == (5.0, integ.t)
 end
+
+@testitem "an integrator steps by a duration, and in a loop" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(m, 3; input = [25.0, 30.0, 35.0], tspan = (0.0, 50.0))
+    record = (V = Trace(:V), spikes = Spikes(), bins = Spikes(; bin = 7))
+    for kw in ((;), (; batch = 2))                                  # the integrators of a single run and of a batch
+        start() = init(net, FixedStep(0.1); record, kw...)
+        whole = solve(net, FixedStep(0.1); record, kw...)
+        integ = start()
+        @test step!(integ, 5) === integ && integ.n == 50            # ms, as everywhere
+        @test step!(integ, steps(5)).n == 55
+        @test step!(integ, 0.26).n == 58                            # the nearest number of steps
+        @test length(integ) == 442 && !isempty(integ) && integ.n == 58
+        @test count(i -> i === integ, integ) == 442 && integ.n == 500
+        @test iterate(integ) === nothing && length(integ) == 0 && isempty(integ)
+        sol = solve!(integ)
+        @test sol.spike_count == whole.spike_count
+        @test all(k -> sol.record[k].data == whole.record[k].data, keys(record))
+        for wrong in (0.0, 0.04, -1.0, NaN, Inf)
+            @test_throws ArgumentError step!(start(), wrong)
+        end
+        seen = Float64[]
+        for i in start()
+            i.n == 3 && break                                       # a loop may end early
+            push!(seen, i.t)
+        end
+        @test seen ≈ [0.1, 0.2]
+    end
+    # 7.5 steps in `Float32`, which the widened `dt` would put below the half
+    single = DewdropNetwork(convertfloat(Float32, m), 1; input = 0.0, tspan = (0.0, 0.75))
+    @test step!(init(single, FixedStep(0.1)), 0.75).n == solve(single, FixedStep(0.1)).nsteps == 8
+end

@@ -153,8 +153,8 @@ end
 
         # Spike TIMES do not survive binning, so the statistics built on them refuse the record.
         rb = solve(prob, FixedStep(dt); record = (s = Spikes(bin = 10),))
-        @test_throws ErrorException raster(rb)
-        @test_throws ErrorException cv_isi(rb)
+        @test_throws ArgumentError raster(rb)
+        @test_throws ArgumentError cv_isi(rb)
         @test !isempty(first(raster(ref; name = :s)))
         @test_throws "`record.v` holds no spikes" mua(ref; name = :v)     # a sum of voltages is no spike count
         @test_throws "`record.v` holds no spikes" susceptibility(ref; name = :v)
@@ -387,4 +387,24 @@ end
         end
     end
     @test_throws "Probe" init(net(0.0f0), alg; batch = 1, record = (; p = Probe(i -> i.itot; n)))
+end
+
+@testitem "wrong arguments give an ArgumentError, and results have names" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(m, 4; input = [25.0, 30.0, 35.0, 40.0], tspan = (0.0, 50.0), subpops = (E = 1:3, I = 4:4), positions = grid_positions(2, 2))
+    sol = solve(net, FixedStep(0.1); record = (spikes = Spikes(),))
+    nb = network(m, 1, 1; tspan = (0.0, 1.0))
+    for wrong in (
+            () -> sol[:X], () -> raster(sol; of = :X), () -> solve(net, FixedStep(0.1); record = (V = Trace(:V; of = :X),)),
+            () -> raster(solve(net, FixedStep(0.1))), () -> temporal_average(sol), () -> population!(nb, :E, m, 1),
+            () -> population!(nb, :all, m, 1), () -> MultiModel((), ()), () -> Heterogeneous(m; τ = 1.0), () -> batch(net),
+        )
+        @test_throws ArgumentError wrong()
+    end
+    times, ids = raster(sol)
+    @test (; times, ids) == raster(sol) && length(times) == sum(sol.spike_count)
+    @test keys(raster(sol; of = :E)) == (:times, :ids)
+    @test keys(power_spectrum(sol)) == (:psd, :freqs)
+    @test keys(grand_distribution([1.0, 2.0], 2)) == (:counts, :centers)
+    @test keys(radial_autocorrelation(sol)) == (:g_r, :r_bins)
 end

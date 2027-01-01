@@ -12,16 +12,31 @@
 # synapse), so `build` is the single dynamic boundary: it materialises everything into concretely
 # typed tuples via a function barrier, keeping the simulation step loop fully type-stable.
 
-# a deferred projection: `src => dst` over a synapse, with the connectivity built at `build` time
-# (when the final registry + positions are known). Either `fixed_prob` (`p`), `distance_prob`
-# (`kernel` + positions), or a prebuilt `connectivity`.
-struct _ProjSpec
+# What `build` turns into one projection, once the ranges and positions of the populations are known.
+abstract type _ProjSpec end
+struct _ConnSpec <: _ProjSpec      # `project!`: connections from `src` to `dst`
     src::Symbol
     dst::Symbol
     synapse::Any
     kw::Any            # NamedTuple of connectivity kwargs (p/weight/delay/seed/allow_self/kernel/period/connectivity)
     plasticity::Any
 end
+struct _SourceSpec <: _ProjSpec    # `drive!(nb, target, synapse; rate, …)`: virtual sources with connections of their own
+    dst::Symbol
+    synapse::Any
+    kw::Any
+end
+struct _InputSpec <: _ProjSpec     # `drive!(nb, target, synapse, stimulus)`
+    dst::Symbol
+    synapse::Any
+    stimulus::Any
+end
+# The name of the source that the network and its solution show.
+_source_name(spec::_ConnSpec) = spec.src
+_source_name(::_SourceSpec) = :poisson
+_source_name(::_InputSpec) = :input
+_wiring(spec::_ProjSpec) = spec.kw
+_wiring(::_InputSpec) = (;)
 
 """
     NetworkBuilder
@@ -93,8 +108,8 @@ function population!(
         nb::NetworkBuilder, name::Symbol, model::AbstractNeuronModel, N::Integer;
         input = 0.0, positions = nothing
     )
-    name === :all && error("population name :all is reserved (it always denotes the whole network)")
-    name in nb.names && error("population :$name already defined")
+    name === :all && throw(ArgumentError("population name :all is reserved (it always denotes the whole network)"))
+    name in nb.names && throw(ArgumentError("population :$name already defined"))
     positions = to_length(positions)            # may throw, so before anything is stored
     push!(nb.names, name)
     push!(nb.models, model)
@@ -140,7 +155,7 @@ function project!(
     )
     nt = NamedTuple(kw)
     _check_projkw(nt, pair)
-    push!(nb.projspecs, _ProjSpec(pair.first, pair.second, synapse, nt, plasticity))
+    push!(nb.projspecs, _ConnSpec(pair.first, pair.second, synapse, nt, plasticity))
     return nb
 end
 
@@ -207,7 +222,7 @@ function drive!(nb::NetworkBuilder, drive)
     return nb
 end
 function drive!(nb::NetworkBuilder, target::Symbol, drive)
-    target === :all || error("targeted drive (:$target) is not supported; use :all (the whole network)")
+    target === :all || throw(ArgumentError("targeted drive (:$target) is not supported; use :all (the whole network)"))
     nb.drive = drive
     return nb
 end
@@ -232,15 +247,15 @@ function drive!(
         rate, n_ext::Integer, p::Real, weight = 1.0, delay = 1.0, seed = nothing,
         fire_seed = nothing, adjust = nothing, index_type::Type = Int
     )
-    seed === nothing && (seed = _drive_seed(count(s -> s.src === :__poisson__, nb.projspecs)))
+    seed === nothing && (seed = _drive_seed(count(s -> s isa _SourceSpec, nb.projspecs)))
     push!(
-        nb.projspecs, _ProjSpec(
-            :__poisson__, target, synapse,
+        nb.projspecs, _SourceSpec(
+            target, synapse,
             (;
                 rate = rate, n_ext = Int(n_ext), p = p, weight = weight, delay = delay,
                 seed = seed % UInt64, fire_seed = fire_seed === nothing ? nothing : (fire_seed % UInt64),
                 adjust = adjust, index_type = index_type,
-            ), nothing
+            )
         )
     )
     return nb
@@ -261,8 +276,8 @@ input among those of `nb`, so the inputs are independent. Two inputs whose stimu
 seed other than 0 draw from one stream (see [`SynapticInput`](@ref)).
 """
 function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, stimulus)
-    stimulus = _own_seed(_check_input_stimulus(stimulus), count(s -> haskey(s.kw, :stimulus), nb.projspecs))
-    push!(nb.projspecs, _ProjSpec(:input, target, synapse, (; stimulus), nothing))
+    stimulus = _own_seed(_check_input_stimulus(stimulus), count(s -> s isa _InputSpec, nb.projspecs))
+    push!(nb.projspecs, _InputSpec(target, synapse, stimulus))
     return nb
 end
 export drive!
@@ -371,7 +386,7 @@ function _combine_inputs(inputs::Vector, sizes::Vector{Int}, ::Type{T}) where {T
     blocks = map(eachindex(inputs)) do g
         x = inputs[g]
         x isa Number && return fill(T(to_current(x)), sizes[g])
-        length(x) == sizes[g] || error("population $(g) input length $(length(x)) ≠ N = $(sizes[g])")
+        length(x) == sizes[g] || throw(ArgumentError("population $(g) input length $(length(x)) ≠ N = $(sizes[g])"))
         return T.(to_current.(x))
     end
     return reduce(vcat, blocks)
@@ -380,11 +395,11 @@ end
 # concatenate per-group positions (all-or-nothing); `nothing` if no population gave positions.
 function _combine_positions(positions::Vector, sizes::Vector{Int})
     all(isnothing, positions) && return nothing
-    any(isnothing, positions) && error("positions must be given for all populations or none")
+    any(isnothing, positions) && throw(ArgumentError("positions must be given for all populations or none"))
     return reduce(vcat, positions)
 end
 
-function _check_prebuilt(conn, spec::_ProjSpec, sources, targets, N::Int)
+function _check_prebuilt(conn, spec::_ConnSpec, sources, targets, N::Int)
     what = "project!(:$(spec.src) => :$(spec.dst), …): the prebuilt `connectivity`"
     npre(conn) == npost(conn) == N || throw(
         DimensionMismatch(
@@ -405,13 +420,10 @@ function _check_populations(conn, what, sources::Pair, targets::Pair)
     return nothing
 end
 
-_source_name(spec::_ProjSpec) = spec.src === :__poisson__ ? :poisson : spec.src
-
 # build one projection's connectivity from its spec, resolving src/dst names against the registry.
-function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N::Int)
-    spec.src === :__poisson__ && return _build_drive(spec, reg, arch, N)   # targeted Poisson drive
-    haskey(spec.kw, :stimulus) &&          # `drive!(nb, target, synapse, stimulus)`: `:input` is only its label
-        return Projection(SynapticInput(spec.synapse, spec.kw.stimulus, _subrange(reg, spec.dst)), _empty_csr(arch, N))
+_build_projection(spec::_InputSpec, reg::NamedTuple, positions, arch, N::Int) =
+    Projection(SynapticInput(spec.synapse, spec.stimulus, _subrange(reg, spec.dst)), _empty_csr(arch, N))
+function _build_projection(spec::_ConnSpec, reg::NamedTuple, positions, arch, N::Int)
     sources = _subrange(reg, spec.src)
     targets = _subrange(reg, spec.dst)
     kw = spec.kw
@@ -423,7 +435,7 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
         _check_prebuilt(kw.connectivity, spec, sources, targets, N)
         get(kw, :adjust, nothing) === nothing ? kw.connectivity : deepcopy(kw.connectivity)   # `adjust` works in place
     elseif haskey(kw, :kernel) && kw.kernel !== nothing
-        positions === nothing && error("distance-kernel projection :$(spec.src)=>:$(spec.dst) needs population `positions`")
+        positions === nothing && throw(ArgumentError("distance-kernel projection :$(spec.src)=>:$(spec.dst) needs population `positions`"))
         if haskey(kw, :count) && kw.count !== nothing
             distance_fixed_count(
                 CPU(), positions; kernel = kw.kernel, count = kw.count, weight = kw.weight,
@@ -464,11 +476,11 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
     return Projection(spec.synapse, on_architecture(arch, conn); plasticity = spec.plasticity)   # host → device
 end
 
-# Materialise a targeted Poisson drive spec (`drive!(nb, target, synapse; …)`, marked `src = :__poisson__`)
-# into a drive projection: build the `n_ext × N` external connectome into the destination sub-population's
+# Materialise a targeted Poisson drive spec (`drive!(nb, target, synapse; …)`) into a
+# drive projection: build the `n_ext × N` external connectome into the destination sub-population's
 # global range, optionally rescale its weights (`adjust`), and wrap a `PoissonSource` over the chosen synapse
 # with an empty outer CSR (so the network scatter is a no-op; the wiring lives inside the source).
-function _build_drive(spec::_ProjSpec, reg::NamedTuple, arch, N::Int)
+function _build_projection(spec::_SourceSpec, reg::NamedTuple, positions, arch, N::Int)
     rng = _subrange(reg, spec.dst)
     kw = spec.kw
     wseed = kw.seed ⊻ 0x243f6a8885a308d3     # wiring stream, independent of the per-step firing stream
@@ -493,13 +505,6 @@ end
 _apply_adjust(adj, conn, sources, targets) =
     applicable(adj, conn, (; sources, targets)) ? adj(conn, (; sources, targets)) : adj(conn)
 
-"""
-    build(nb; input=nothing, schedule=default_schedule()) -> DewdropNetwork
-
-Assemble the builder into a [`DewdropNetwork`](@ref): concatenate the populations into one flat SoA
-(recording their ranges in the subpop registry), merge the per-group models and inputs, and
-materialise the projections. `input` overrides the per-population inputs with a single global value.
-"""
 # The single assembly path, shared by `build(::NetworkBuilder)` and `materialize(::FrozenBuilder)` (the
 # deferred spec; see NetworkSpec.jl). Concatenates the populations, merges models/inputs, materialises the
 # projections, and records the named-projection labels: parameterised by `tspan` (so a frozen spec can
@@ -508,7 +513,7 @@ function _build_network(
         arch, tspan, names, models, sizes, inputs, positions_in, projspecs, drive;
         input = nothing, schedule::Schedule = default_schedule(), stimuli = ()
     )
-    isempty(names) && error("network has no populations: add them with `population!`")
+    isempty(names) && throw(ArgumentError("network has no populations: add them with `population!`"))
     N = sum(sizes)
     reg = merge((all = 1:N,), _registry(names, sizes))   # include the implicit :all so projections can target it
     model = _combine_models(models, sizes, arch)
@@ -525,6 +530,13 @@ function _build_network(
     )
 end
 
+"""
+    build(nb; input=nothing, schedule=default_schedule()) -> DewdropNetwork
+
+Assemble the builder into a [`DewdropNetwork`](@ref): concatenate the populations into one flat SoA
+(recording their ranges in the subpop registry), merge the per-group models and inputs, and
+materialise the projections. `input` overrides the per-population inputs with a single global value.
+"""
 build(nb::NetworkBuilder; input = nothing, schedule::Schedule = default_schedule()) =
     _build_network(
     nb.arch, nb.tspan, nb.names, nb.models, nb.sizes, nb.inputs, nb.positions, nb.projspecs,

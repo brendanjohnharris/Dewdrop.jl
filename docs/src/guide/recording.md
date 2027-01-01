@@ -102,7 +102,7 @@ times, ids = raster(sol; of = :E)   # restricted to :E, ids rebased into 1:|E|
 ```
 
 [`duration`](@ref) is the simulated time and [`firing_rate`](@ref) is per-unit rate in inverse units
-of `dt`. [`raster`](@ref) flattens a recorded [`Spikes`](@ref) monitor into parallel event vectors;
+of `dt`. [`raster`](@ref) flattens a recorded [`Spikes`](@ref) monitor into the parallel vectors `times` and `ids`;
 with no `name` it uses the first spike monitor, `name` picks a specific one, and `of` restricts to a
 subpopulation. [`with_units`](@ref) attaches `Unitful` units to a solution and so to what these functions return
 (see [units](units.md)).
@@ -142,6 +142,4 @@ subpopulation names:
 Timeseries(sol, [:E, :I]; vars = [:V])   # Population × Var of Time × Neuron cells
 ```
 
-The `Population` dimension is referenced by its name symbol (e.g. `dims(X, :Population)`); its name
-clashes with Dewdrop's core SoA `Population` struct, so the extension does not inject it into the
-Dewdrop namespace.
+Select the dimensions `Neuron` and `Population` by name, as in `dims(X, :Population)` or `V[Neuron = At(3)]`.
