@@ -49,10 +49,17 @@
         spikeraster!(Axis(fig[1, 1]), sol)                            # L3 adapter
         spikeraster!(Axis(fig[1, 2]), sol; sortby = :rate)            # sorted
         psth!(Axis(fig[2, 1]), sol; binwidth = 5.0)                   # via pooled spike times
-        ratemap!(Axis(fig[2, 2]), sol; binwidth = 10)                 # via _spike_raster
+        ratemap!(Axis(fig[2, 2]), sol; binwidth = 10)                 # via the record
         @test _saved(fig, "sol_spike_rate.png")
 
         @test _saved(plot(sol).figure, "sol_plottype_raster.png")     # plottype → raster
+        @test _saved(plot(sol.record.spikes).figure, "record_plottype_raster.png")
+        for T in (TimeseriesMakie.SpikeRaster, TimeseriesMakie.PSTH, TimeseriesMakie.RateMap)
+            @test Makie.convert_arguments(T, sol.record.spikes) == Makie.convert_arguments(T, sol)
+            @test_throws ArgumentError Makie.convert_arguments(T, sol.record.v)     # not as a matrix without times
+        end
+        some = solve(prob, FixedStep(dt); record = (; s = Spikes(; of = [35, 2])))
+        @test _saved(spikeraster(some.record.s).figure, "record_of_some_neurons.png") && _saved(spikeraster(some[:I]).figure, "subpop_of_some_neurons.png")
         @test _saved(traceplot(sol, :v).figure, "sol_traces.png")     # reuse `traces`
 
         fig = Figure()
@@ -107,6 +114,16 @@
         p = traceplot!(axt, sol, :probe)                              # a probe numbers its rows
         @test p.y[] == 1:2 && near(p.Z[], [spiral(i, t)[1] for t in ts, i in 1:2])
 
+        drawn(p) = map(to_value, p.args[])
+        @test drawn(traceplot!(axt, sol.record.w)) == drawn(traceplot!(axt, sol, :w))
+        @test drawn(traceplot!(axt, sol[:B], :w)) == drawn(traceplot!(axt, sol, :w; of = :B))
+        @test drawn(phaseplane!(axp, sol[:B])) == drawn(phaseplane!(axp, sol; neuron = 2))     # a part counts from its first neuron
+        @test_throws ArgumentError phaseplane!(axp, sol[:B]; neuron = 2)
+        @test_throws "different times" phaseplane!(axp, sol; vars = (:V, :slow))
+        mixed = solve(DewdropNetwork(m, 2; input = I, tspan = (0.0, 10.0)), FixedStep(dt); record = (; V = Trace(:V), n = Aggregate(Spikes(), sum)))
+        @test_throws "recording of each neuron" phaseplane!(axp, mixed; vars = (:n, :V))
+        @test_throws ArgumentError traceplot!(axt, solve(DewdropNetwork(m, 2; input = 0.0, tspan = (0.0, 1.0)), FixedStep(dt); record = (; r = SpikeRate())), :r)
+
         p = phaseplane!(axp, sol)                                     # defaults: `(V, w)` of neuron 1
         @test p in axp.scene.plots
         @test near(stack(p[1][]), stack(spiral(1, t) for t in ts))
@@ -131,6 +148,8 @@
         @test p[1][] == Point2f.(flat)
         @test p.color[] ≈ [0.0, 0.1, 0.0]                             # rate: 10 spikes in 100 ms
         @test positionplot!(ax, sol; color = :type).color[] == [1, 1, 2]
+        p = positionplot!(ax, sol[:I]; color = :type)
+        @test p[1][] == Point2f.(flat[3:3]) && p.color[] == [2]
         @test positionplot!(ax, sol; color = [5.0, 6.0, 7.0]).color[] == [5.0, 6.0, 7.0]
         @test positionplot!(ax3, run(solid))[1][] == Point3f.(solid)
         @test _saved(fig, "mutating_positions.png")

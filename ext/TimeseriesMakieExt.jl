@@ -7,95 +7,67 @@ module TimeseriesMakieExt
 # always loads Makie, so this activates whenever TimeseriesMakie is present.
 
 import Dewdrop
-import Dewdrop: DewdropSolution, SubSolution, DewdropNetwork, Projection, SparseCSR, to_time, to_rate, to_canonical
+import Dewdrop: AnySolution, DewdropSolution, SubSolution, Record, RecordMatrix, Trace, Spikes, Probe, DewdropNetwork, Projection, SparseCSR, to_time, to_rate, to_canonical
 using Makie
+import TimeseriesMakie
 import TimeseriesMakie: SpikeRaster, PSTH, RateMap, traces, traces!, trajectory, trajectory!
 
 # * L3: core recipe adapters
-# A solution feeds the base recipes as plain arrays: `raster` (times, ids), `_spike_raster` (the
-# Neuron × Time mask) and the recorded-column time axis. No TimeseriesBase needed. The plots are in Dewdrop's units
-# also for a solution that has units (`with_units`), which the recipes do not take.
+# The base recipes take the record of a `Spikes` monitor, or a solution or subpopulation that has one, as plain arrays:
+# `raster` (times, ids), the Neuron × Time mask, and the time axis. No TimeseriesBase needed. The plots are in Dewdrop's
+# units also for a solution that has units (`with_units`), which the recipes do not take.
+# A record of another kind is refused, not drawn as a matrix without its times.
+const Recorded = Union{AnySolution, RecordMatrix}
+_spikes(sol::AnySolution) = Dewdrop._spikes(Dewdrop._recorded(sol, nothing))
+_spikes(r::Record) = Dewdrop._spikes(r)
+_events(x) = (r = Dewdrop.raster(x); (Float64.(to_time(r.times)), r.ids))
 
-# spikeraster: a solution is a raster. Force concrete eltypes: with no spikes `raster` yields an empty
-# `Vector{Any}`, which Makie's argument conversion cannot reduce over.
-_typed_raster(sol; kw...) = (r = Dewdrop.raster(sol; kw...); (Float64.(to_time(r[1])), Int.(r[2])))
-Makie.convert_arguments(::Type{<:SpikeRaster}, sol::DewdropSolution) = _typed_raster(sol)
-Makie.convert_arguments(::Type{<:SpikeRaster}, ss::SubSolution) = _typed_raster(ss.parent; of = ss.name)
-Makie.plottype(::DewdropSolution) = SpikeRaster       # bare `plot(sol)` → raster
-Makie.plottype(::SubSolution) = SpikeRaster
-
-# psth: the pooled spike times
-Makie.convert_arguments(::Type{<:PSTH}, sol::DewdropSolution) = (first(_typed_raster(sol)),)
-Makie.convert_arguments(::Type{<:PSTH}, ss::SubSolution) = (first(_typed_raster(ss.parent; of = ss.name)),)
-
-# ratemap: the Neuron × Time spike mask + the real (recorded) time axis
-Makie.convert_arguments(::Type{<:RateMap}, sol::DewdropSolution) = (_rec_times(sol), Dewdrop._spike_raster(sol))
-Makie.convert_arguments(::Type{<:RateMap}, ss::SubSolution) =
-    (_rec_times(ss.parent), Dewdrop._spike_raster(ss.parent; of = ss.name))
-
-function _rec_times(sol)
-    res = Dewdrop._find_spikes(sol.record, nothing)
-    res === nothing && throw(ArgumentError("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`"))
-    return to_time(Dewdrop._coltimes(res, sol.dt, sol.tspan[1]))
-end
+Makie.plottype(::Union{AnySolution, RecordMatrix{Spikes}}) = SpikeRaster       # bare `plot(sol)` → raster
+Makie.convert_arguments(::Type{<:SpikeRaster}, x::Recorded) = _events(x)
+Makie.convert_arguments(::Type{<:PSTH}, x::Recorded) = (first(_events(x)),)    # the pooled spike times
+Makie.convert_arguments(::Type{<:RateMap}, x::Recorded) = (r = _spikes(x); (to_time(r.times), r.data))
+# From TimeseriesMakie 0.3.1 on, a raster has a row for each row of a Boolean matrix. The neurons of a record have other numbers.
+isdefined(TimeseriesMakie, :nneurons) && (TimeseriesMakie.nneurons(::RecordMatrix{Spikes}) = nothing)
 
 # * traces (reuse TimeseriesMakie `traces`)
-function Dewdrop.traceplot(sol::DewdropSolution, name::Symbol = :V; of = :all, kwargs...)
-    x, colorby, Z = _trace_args(sol, name, of)
-    return traces(x, colorby, Z; kwargs...)
-end
-function Dewdrop.traceplot!(ax, sol::DewdropSolution, name::Symbol = :V; of = :all, kwargs...)
-    x, colorby, Z = _trace_args(sol, name, of)
-    return traces!(ax, x, colorby, Z; kwargs...)
-end
+Dewdrop.traceplot(r::Record; kwargs...) = traces(_trace_args(r)...; kwargs...)
+Dewdrop.traceplot!(ax, r::Record; kwargs...) = traces!(ax, _trace_args(r)...; kwargs...)
+Dewdrop.traceplot(sol::AnySolution, name::Symbol = :V; of = :all, kwargs...) =
+    Dewdrop.traceplot(Dewdrop._recorded(Dewdrop._restrict(sol, of), name); kwargs...)
+Dewdrop.traceplot!(ax, sol::AnySolution, name::Symbol = :V; of = :all, kwargs...) =
+    Dewdrop.traceplot!(ax, Dewdrop._recorded(Dewdrop._restrict(sol, of), name); kwargs...)
 
-# (time vector, per-trace color values = neuron ids, time×unit matrix) from a per-unit Trace monitor
-function _trace_args(sol, name, of)
-    res = sol.record[name]
-    res.kind === :aggregate && throw(ArgumentError("`traceplot` needs a per-unit `Trace` monitor; `$name` is an aggregate"))
-    rows, neurons = _sub_rows(sol, res, of)
-    data = to_canonical(rows === Colon() ? res.data : res.data[rows, :])        # (unit, time)
-    x = to_time(Dewdrop._coltimes(res, sol.dt, sol.tspan[1]))
-    return (collect(x), collect(float.(neurons)), permutedims(data))   # Z: (time, unit)
-end
-
-# rows of a per-unit monitor for subpop `of` (Colon for :all), with the global neuron ids they carry
-function _sub_rows(sol, res, of)
-    of === :all && return (Colon(), res.idx isa Union{Colon, Nothing} ? collect(1:size(res.data, 1)) : collect(res.idx))
-    r = Dewdrop._subrange(sol.subpops, of)
-    res.idx isa Colon || throw(ArgumentError("subpop `of = :$of` needs a full recording (idx = :all)"))
-    return (r, collect(r))
-end
+# (time vector, per-trace color values = neuron ids, time×unit matrix)
+_trace_args(r::Record) = Dewdrop._refuse(r, "the `Trace` of one run")
+_trace_args(r::RecordMatrix{<:Union{Trace, Spikes, Probe}}) =
+    (collect(to_time(r.times)), collect(float.(Dewdrop._ids(r))), permutedims(to_canonical(r.data)))
 
 # * phase plane (reuse TimeseriesMakie `trajectory`)
-function Dewdrop.phaseplane(sol::DewdropSolution; vars = (:V, :w), neuron::Integer = 1, kwargs...)
+function Dewdrop.phaseplane(sol::AnySolution; vars = (:V, :w), neuron::Integer = 1, kwargs...)
     a, b = _phase_args(sol, vars, neuron)
     return trajectory(a, b; kwargs...)
 end
-function Dewdrop.phaseplane!(ax, sol::DewdropSolution; vars = (:V, :w), neuron::Integer = 1, kwargs...)
+function Dewdrop.phaseplane!(ax, sol::AnySolution; vars = (:V, :w), neuron::Integer = 1, kwargs...)
     a, b = _phase_args(sol, vars, neuron)
     return trajectory!(ax, a, b; kwargs...)
 end
 function _phase_args(sol, vars, neuron)
     length(vars) == 2 || throw(ArgumentError("`vars` must be a pair of record names, e.g. (:V, :w)"))
-    return (_trace_row(sol, vars[1], neuron), _trace_row(sol, vars[2], neuron))
+    a, b = map(name -> Dewdrop._recorded(sol, name), vars)
+    Dewdrop._times(a) == Dewdrop._times(b) || throw(ArgumentError("`$(vars[1])` and `$(vars[2])` were recorded at different times"))
+    return map(r -> _trace_row(r, neuron + Dewdrop._offset(sol)), (a, b))
 end
-function _trace_row(sol, name, neuron)
-    res = sol.record[name]
-    row = res.idx isa Colon ? Int(neuron) : findfirst(==(neuron), res.idx)
-    row === nothing && throw(ArgumentError("neuron $neuron not recorded in monitor `$name`"))
-    return collect(to_canonical(res.data[row, :]))
-end
+_trace_row(r, neuron) = collect(to_canonical(r.data[only(Dewdrop._rows(r, [neuron])), :]))
 
 # * positions
-function Dewdrop.positionplot(sol::DewdropSolution; color = :rate, kwargs...)
+function Dewdrop.positionplot(sol::AnySolution; color = :rate, kwargs...)
     pts = _pos_points(sol)
     fig = Figure()
     ax = eltype(pts) <: Point3 ? Axis3(fig[1, 1]) : Axis(fig[1, 1])
     p = scatter!(ax, pts; color = _pos_color(sol, color), kwargs...)
     return Makie.FigureAxisPlot(fig, ax, p)
 end
-Dewdrop.positionplot!(ax, sol::DewdropSolution; color = :rate, kwargs...) =
+Dewdrop.positionplot!(ax, sol::AnySolution; color = :rate, kwargs...) =
     scatter!(ax, _pos_points(sol); color = _pos_color(sol, color), kwargs...)
 
 function _pos_points(sol)
@@ -109,7 +81,7 @@ function _pos_color(sol, color)
     return color                                    # a per-neuron vector or a fixed color
 end
 # per-neuron integer subpopulation id (skipping the implicit `:all`), for `color = :type`
-function _subpop_index(sol)
+function _subpop_index(sol::DewdropSolution)
     idx = ones(Int, length(sol.spike_count))
     k = 0
     for (name, r) in pairs(sol.subpops)
@@ -119,6 +91,7 @@ function _subpop_index(sol)
     end
     return idx
 end
+_subpop_index(ss::SubSolution) = _subpop_index(ss.parent)[ss.range]
 
 # * connectivity
 Dewdrop.connectivity(x; kwargs...) = heatmap(_weight_matrix(x); kwargs...)
