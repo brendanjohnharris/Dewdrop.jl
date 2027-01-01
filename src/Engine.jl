@@ -258,7 +258,7 @@ function _check_batch_kwargs(batch, input, streams, syn_overrides, model_overrid
             )
         end
     else
-        (backend isa Auto && step === nothing) || throw(
+        (backend isa Union{Nothing, Auto} && step === nothing) || throw(
             ArgumentError(
                 "`backend` / `step` do not apply to a batched solve: `batch = B` always runs the fused " *
                     "megakernel. Drop the keyword, or run the members as separate scalar solves."
@@ -285,7 +285,7 @@ Base.@constprop :aggressive function _init(
         prob::DewdropNetwork, alg::FixedStep, threaded::Bool;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
-        scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
+        scatter::Symbol = :auto, backend::Union{Nothing, SimBackend} = nothing, step::Union{Nothing, Symbol} = nothing,
         progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
     )
     # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size and the
@@ -303,7 +303,7 @@ Base.@constprop :aggressive function _init(
     )
     # the execution backend (Auto/Serial/Fused/Turbo; see Backends.jl). `Auto` resolves to the best
     # available for this problem; the deprecated `step::Symbol` (:auto/:fused/…) maps onto a backend.
-    bk = _resolve_backend(step === nothing ? backend : _step_to_backend(step, backend), prob)
+    bk = _resolve_backend(_choose_backend(backend, step), prob)
     _check_backend(bk, prob)
     arch = prob.arch
     T = float_type(prob.model)
@@ -349,7 +349,7 @@ Base.@constprop :aggressive function _init(
     compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
-    _check_clocks(stimuli, prob.projections, tspan[1], dt)
+    _check_clocks(stimuli, prob.projections, tspan[1], alg.dt, nsteps)
     _check_noise(prob)
     foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
@@ -725,7 +725,7 @@ state_unit(::Type{<:FNSNeuron}, var) = get((; V = :mV, refrac = :ms, w = :nS), v
 _state_unit(m, var, neurons = Colon()) = state_unit(typeof(_scalar(m)), var)
 # The `w` of an `AdEx` and that of an `FNSNeuron` group differ, so a unit holds for neurons of groups that agree.
 function _state_unit(mm::MultiModel, var, neurons = Colon())
-    recorded(r) = !isempty(r) && (neurons isa Colon || any(in(r), neurons))
+    recorded(r) = !isempty(r) && (neurons isa Union{Colon, _Members} || any(in(r), neurons))
     units = Union{Nothing, Symbol}[_state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r) && var in statevars(typeof(m))]
     return !isempty(units) && allequal(units) ? first(units) : nothing
 end

@@ -1345,6 +1345,23 @@ end
     spikes(of) = solve(batch([a, b]), FixedStep(0.1); mode = :block, progress = false, record = (n = Aggregate(Spikes(; of), sum),)).raw.record.n.data
     each = spikes(:all)
     @test size(each, 1) == 2 && spikes(:member2) == each[2:2, :] && spikes(1:80) == sum(each; dims = 1)
+    # the unit of a voltage is that of every model in the stack
+    adapting = DewdropNetwork(AdaptLIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0, a = 0.0, b = 1.0, τw = 100.0), 3; input = 0.3, tspan = (0.0, 50.0))
+    mixed = run(batch([Dewdrop._respec(adapting; model = _lif()), adapting]); mode = :block, record = (V = Aggregate(Trace(:V), :mean),)).raw.record.V
+    @test size(mixed.data, 1) == 2 && mixed.unit === :mV
+end
+
+@testitem "members with the same input run together, however it was given" setup = [Blockbatch] begin
+    net(; kw...) = DewdropNetwork(_lif(), 4; input = 0.3, tspan = (0.0, 5.0), kw...)
+    counts(nets, mode) = solve(batch(nets), FixedStep(0.1); mode, streams = [0, 0], progress = false).spike_counts
+    for make in ((; kw...) -> PoissonDrive(; rate = 1.0, weight = 5.0, kw...), (; kw...) -> InhomogeneousPoisson(1.0; weight = 5.0, kw...))
+        for mode in _MODES
+            a, b = counts([net(stimuli = make()), net(stimuli = make(; seed = 0))], mode)
+            @test a == b && sum(a) > 0
+        end
+        @test_throws "differ in `stimuli`" counts([net(stimuli = make()), net(stimuli = make(; seed = 1))], :auto)
+    end
+    @test allequal(counts([net(drive = PoissonDrive(; rate = 1.0, weight = 5.0)), net(drive = PoissonDrive(; rate = 1.0, weight = 5.0, seed = 0))], :auto))
 end
 
 @testitem "a temporal statistic has the same values in every mode" setup = [Blockbatch] begin

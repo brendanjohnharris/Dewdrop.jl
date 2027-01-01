@@ -175,9 +175,10 @@ signal = [0.3 + 0.2sin(0.05k) for k in 0:(nsteps - 1)]
 DewdropNetwork(m, 100; input = 0.0, tspan = tspan, stimuli = TimedArray(signal))
 ```
 
-With `TimeseriesBase` loaded, a regularly sampled series can be passed directly. Its times must be those of the run: one
-sample every `dt`, from the start of the run or one step after it. `init` refuses any other series.
-`TimedArray(collect(ts))` drops the times, and plays one sample per step.
+With `TimeseriesBase` loaded, a time series can be passed directly, with time as either dimension. Its times must be
+those of the run: one sample every `dt`, from the start of the run or one step after it. Any other series is refused. A
+plain array has no times, and plays one sample per step. An [`InhomogeneousPoisson`](@ref) and a
+[`SpikeSourceArray`](@ref) take plain tables alone, and refuse a time series.
 
 ```julia
 using TimeseriesBase

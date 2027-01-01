@@ -158,7 +158,8 @@ member in the same way, and numbers the projections as the member does: `Trace(:
 records the first projection of member 2. One monitor can record several members only if they share that projection.
 An [`Aggregate`](@ref) over all neurons gives one row per member, as in the other modes. [`Trace`](@ref) and
 [`Spikes`](@ref) hold the neurons of all members in turn: those of member 2 are the rows `bs.raw.subpops[:member2]`.
-To reduce over the whole stack, add the rows, or select its neurons by their indices, as in `Spikes(; of = 1:N)`.
+To reduce over the whole stack, select its neurons by their indices, as in `Spikes(; of = 1:N)`. Sums, but not means, of the
+members also add up to it.
 
 A member gives the same result in every mode. Its stimuli see its own neuron indices, and it draws its
 random input and a `(lo, hi)` `v0` from the stream `streams[b]`, as in the ensemble batch: member 1

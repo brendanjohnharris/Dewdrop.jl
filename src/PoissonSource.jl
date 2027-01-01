@@ -122,6 +122,7 @@ function _upload_projection(p::Projection{<:Union{PoissonSource, SpikeSourceArra
     return Projection(source, p.conn; s.plasticity)
 end
 
+_check_clock(s::SpikeSourceArray, run...) = (_untimed("SpikeSourceArray", s.spikes); nothing)
 # `_source_spikes!` reads column `n + 1` every step, so a pattern shorter than the run is a BoundsError
 # deep in the loop. Say so at init instead, as `stim_validate` does for TimedArray.
 function _check_synapse(s::SpikeSourceArray, N, nsteps, dt)

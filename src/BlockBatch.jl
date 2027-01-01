@@ -352,6 +352,13 @@ function _same(a, b)
     return all(i -> _same(getfield(a, i), getfield(b, i)), 1:fieldcount(typeof(a)))
 end
 
+# What counts is the run: the key of a seed, given or not, and the samples of a series, whose times `_check_member_input` checks.
+_same(a::D, b::D) where {D <: Union{PoissonDrive, InhomogeneousPoisson}} =
+    _same((a.rate, a.weight, a.seed), (b.rate, b.weight, b.seed))
+_same(a::WhiteNoise, b::WhiteNoise) = _same((a.σ, a.seed), (b.σ, b.seed))
+_same(a::TimedArray{P}, b::TimedArray{P}) where {P} = _same(a.data, b.data)
+_same(a::Tuple, b::Tuple) = length(a) == length(b) && all(map(_same, a, b))
+
 # Every execution mode keys these off member 1, and none of them is expressible per member, so a
 # member that differs is refused rather than silently replaced. Per-member external input belongs in
 # `input` (which is per member), or in a per-member projection via `drive!` / `PoissonSource`.
@@ -402,7 +409,7 @@ function _check_member_input(net, alg, B)
     _check_drive(net.drive, dt)
     extras = (_opt_stim(net.noise)..., net.stimuli...)
     _validate_stimuli((ConstantCurrent(net.input), extras...), net.n, nsteps, dt)
-    _check_clocks(extras, net.projections, net.tspan[1], dt)
+    _check_clocks(extras, net.projections, net.tspan[1], alg.dt, nsteps)
     foreach(p -> _check_synapse(p.synapse, net.n, nsteps, dt), net.projections)
     for s in extras
         s isa ConstantCurrent && s.input isa AbstractMatrix && size(s.input, 2) != B &&
