@@ -147,8 +147,9 @@ signal = [0.3 + 0.2sin(0.05k) for k in 0:(nsteps - 1)]
 DewdropNetwork(m, 100; input = 0.0, tspan = tspan, stimuli = TimedArray(signal))
 ```
 
-With `TimeseriesBase` loaded, a regularly-sampled series (whose `samplingperiod` equals the run `dt`) can be
-passed directly:
+With `TimeseriesBase` loaded, a regularly sampled series can be passed directly. Its times must be those of the run: one
+sample every `dt`, from the start of the run or one step after it. `init` refuses any other series.
+`TimedArray(collect(ts))` drops the times, and plays one sample per step.
 
 ```julia
 using TimeseriesBase
@@ -221,7 +222,7 @@ array has a row for every neuron, targeted or not.
 Two inputs whose stimuli have the same type and seed draw from one stream. At equal rates they deliver the same events,
 for example one release that opens two kinds of receptor; at different rates, a neuron receives no more events in a step
 from the slower than from the faster. Give independent inputs different seeds. `drive!` does so for a Poisson stimulus
-left at seed 0, from the position of its input in the builder; a `SynapticInput` made by hand keeps the seed it has.
+without a `seed`, from the position of its input in the builder; a `SynapticInput` made by hand keeps the seed it has.
 
 [`PoissonSource`](@ref), the form of [`drive!`](@ref) with `rate`, `n_ext` and `p`, differs in three ways: its virtual
 sources each reach several neurons and so correlate them, their spikes are the same for all members of a batch, and

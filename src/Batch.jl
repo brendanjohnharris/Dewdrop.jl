@@ -487,6 +487,7 @@ Base.@constprop :aggressive function _batched_init(
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
     _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
+    _check_clocks(extras, prob.projections, prob.tspan[1], dt)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(

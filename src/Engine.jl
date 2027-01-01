@@ -89,25 +89,27 @@ end
 end
 
 """
-    PoissonDrive(; rate, weight, seed=0)
+    PoissonDrive(; rate, weight, seed=nothing)
 
 External Poisson drive: each step every neuron receives `n ~ Poisson(rate·dt)` independent
 external spikes, each an instantaneous voltage kick of `weight`. `rate` is the total external
 rate per neuron (per unit time); `init` refuses a mean of 700 or more spikes per step, `rate·dt`.
 Drawn reproducibly from the counter-based RNG keyed by `(seed, step, neuron)`, so the drive is
-identical across runs, threads and devices. Through a synapse ([`SynapticInput`](@ref)), `weight` is in the unit
-of the weights of that synapse instead.
+identical across runs, threads and devices. Without a `seed`, the drive draws as with `seed = 0`, unless a
+builder gives it a seed of its own (see [`drive!`](@ref)). Through a synapse ([`SynapticInput`](@ref)), `weight`
+is in the unit of the weights of that synapse instead.
 """
 struct PoissonDrive{T} <: AbstractStimulus
     rate::T
     weight::T
     seed::UInt64
     given::WeightKind
+    seeded::Bool          # whether the caller chose the seed, which a builder then keeps
 end
-PoissonDrive(rate, weight, seed) = PoissonDrive(rate, weight, seed, any_weight)
-function PoissonDrive(; rate, weight, seed = 0)
+PoissonDrive(rate, weight, seed, given = any_weight) = PoissonDrive(rate, weight, seed, given, true)
+function PoissonDrive(; rate, weight, seed = nothing)
     r, w = _promote_float(to_rate(rate), to_weight(weight))
-    return PoissonDrive(r, w, domain_seed(seed, DOMAIN_DRIVE), _weight_kind(weight))
+    return PoissonDrive(r, w, domain_seed(something(seed, 0), DOMAIN_DRIVE), _weight_kind(weight), seed !== nothing)
 end
 export PoissonDrive
 _given(d::PoissonDrive) = d.given
@@ -300,7 +302,7 @@ Base.@constprop :aggressive function _init(
     )
     # the execution backend (Auto/Serial/Fused/Turbo; see Backends.jl). `Auto` resolves to the best
     # available for this problem; the deprecated `step::Symbol` (:auto/:fused/…) maps onto a backend.
-    bk = _resolve_backend(step === nothing ? backend : _step_to_backend(step), prob)
+    bk = _resolve_backend(step === nothing ? backend : _step_to_backend(step, backend), prob)
     _check_backend(bk, prob)
     arch = prob.arch
     T = float_type(prob.model)
@@ -340,6 +342,7 @@ Base.@constprop :aggressive function _init(
     compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
+    _check_clocks(stimuli, prob.projections, tspan[1], dt)
     foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(

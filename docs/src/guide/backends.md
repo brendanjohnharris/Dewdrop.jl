@@ -112,8 +112,8 @@ CPU run with at least 4,000 `LIF` or `AdEx` neurons, it can suggest comparing `F
 
 ## Deprecated `step` keyword
 
-The older `step = :auto | :serial | :fused | :turbo` keyword still works and maps onto the
-corresponding backend; prefer `backend = …`.
+The older `step = :auto | :serial | :fused | :turbo` keyword maps onto the corresponding backend, and is removed in
+Dewdrop 0.2. Use `backend = …`. Giving both is an error.
 
 ```@docs
 SimBackend

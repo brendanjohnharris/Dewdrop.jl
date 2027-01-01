@@ -402,6 +402,7 @@ function _check_member_input(net, alg, B)
     _check_drive(net.drive, dt)
     extras = (_opt_stim(net.noise)..., net.stimuli...)
     _validate_stimuli((ConstantCurrent(net.input), extras...), net.n, nsteps, dt)
+    _check_clocks(extras, net.projections, net.tspan[1], dt)
     foreach(p -> _check_synapse(p.synapse, net.n, nsteps, dt), net.projections)
     for s in extras
         s isa ConstantCurrent && s.input isa AbstractMatrix && size(s.input, 2) != B &&
@@ -559,7 +560,16 @@ end
 
 # A monitor names projection `j` of a member; that of the block network names the one that holds `j` of all it records.
 _stacked_spec(spec, net, place) = spec
-_stacked_spec(a::Aggregate, net, place) = Aggregate(_stacked_spec(a.inner, net, place), a.reducer, a.every, a.bin)
+# An aggregate over all neurons reduces each member on its own, as in the other modes.
+function _stacked_spec(a::Aggregate, net, place)
+    inner = _stacked_spec(a.inner, net, place)
+    if inner.of === :all || inner.of isa Colon
+        inner = _select_units(inner, _Members([net.subpops[Symbol(:member, b)] for b in axes(place, 1)]))
+    end
+    return Aggregate(inner, a.reducer, a.every, a.bin)
+end
+_select_units(t::Trace, of) = Trace(t.var, of, t.projection, t.every, t.bin)
+_select_units(s::Spikes, of) = Spikes(of, s.every, s.bin)
 function _stacked_spec(t::Trace, net, place)
     j = t.projection
     j === nothing && return t

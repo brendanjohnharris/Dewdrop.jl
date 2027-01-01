@@ -56,6 +56,15 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- An `Aggregate` over a batch gives one row per member in the `:block` mode too. It added up all members (#74).
+- `TimedArray` of a time series is refused if its sampling period is not the `dt` of the run, or if it starts at another
+  time. It played one sample per step, whatever its times. `TimedArray(collect(series))` still does (#75).
+- `Dewdrop.coarsegrain` widens small integers as `sum` does. Sums of binned spike counts overflowed (#76).
+- `backend` beside the deprecated `step` is refused. `step` won, and the options of `backend` were dropped. `step` alone
+  gives a deprecation warning, and is removed in 0.2 (#77).
+- `drive!` keeps a `seed` of 0 that was given to a `PoissonDrive` or an `InhomogeneousPoisson`, and gives a seed of its
+  own only to an input without one. Such a network draws other events than before. The default is now
+  `seed = nothing`, with the same draws (#78).
 - A stimulus whose `stim_point` is not one of the four points is refused. A misspelled one, such as `Val(:curent)`, left
   the stimulus out of the run without an error.
 - `?build` and `?Dewdrop.draw_uniform` show the docstrings of their main forms, which Julia dropped.
