@@ -16,14 +16,10 @@ end
 # out of the CPU loop even with an inlined exponential.
 @inline function _ring_take!(buf, x)
     slot = buf.slots isa Array ? signed(unsigned(x.n) % unsigned(buf.L)) + 1 : _slotof(x.n, buf.L)
-    @inbounds due = buf.slots[x.index..., slot]
-    @inbounds buf.slots[x.index..., slot] = _emptied(due)
-    return _fp_value(due, buf.scale)
+    @inbounds due = _fp_value(buf.slots[x.index..., slot], buf.scale)
+    @inbounds buf.slots[x.index..., slot] = zero(eltype(buf.slots))
+    return due
 end
-# Julia copies a constant zero from memory, which LLVM cannot tell from the table of a `Float64` exponential. The loop
-# over neurons would not be vectorized.
-@inline _emptied(due::Integer) = due - due
-@inline _emptied(due) = zero(typeof(due))
 
 @inline function _syn_one(s, x, vj, gtot, itot, due = _ring_take!(_transmission(s).buf, x))
     syn = _transmission(s)
@@ -139,10 +135,19 @@ function _step_group!(backend, rule, m, state, inputs, clock, rows, threaded)
     return nothing
 end
 
-# A single run has no trailing axes, so CartesianIndices visits one empty tuple.
+# A single run has no trailing axes, so CartesianIndices visits one empty tuple. A cell reads and writes only its own
+# entries. LLVM cannot always tell, and then does not vectorize: in Julia 1.12 a column that it reads seems to overlap the
+# same column that it writes, and in any version an emptied slot of the delay ring the table of a `Float64` exponential.
+# Say so with `ivdep`, unless the function of a stimulus could share something between cells (methods of a model are pure).
 @inline function _step_rows!(rule, m, state, inputs, clock, rows, member)
-    @inbounds for i in rows
-        _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+    if _vectorizes(m, inputs.syns, inputs.stimuli)
+        @inbounds @simd ivdep for i in rows
+            _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+        end
+    else
+        @inbounds for i in rows
+            _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+        end
     end
     return nothing
 end

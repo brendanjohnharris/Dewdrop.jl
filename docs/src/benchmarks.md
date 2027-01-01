@@ -8,7 +8,7 @@ CurrentModule = Dewdrop
 
 Time in ns per neuron and step on one thread, for 4,000 neurons with a current of their own. The projection is one
 [`ConductanceSynapse`](@ref) with four targets per neuron, including its delay and scatter. Each time is the minimum
-of six runs of 340 steps, on an Intel Xeon 6730P. All four models run on `Fused`; `Turbo` has kernels for two.
+of six runs of 340 steps, on an Intel Xeon 6730P with Julia 1.13. All four models run on `Fused`; `Turbo` has kernels for two.
 
 | Precision | Model | `Fused`, no synapse | `Turbo`, no synapse | `Fused`, conductance | `Turbo`, conductance |
 |---|---|---:|---:|---:|---:|
