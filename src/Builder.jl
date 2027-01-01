@@ -334,9 +334,9 @@ unit of the synapse's weights and rates in events per unit of time (per ms, not 
 form with `rate`, `n_ext`, and `p`). As for [`stimulate!`](@ref), its arrays and functions are indexed by the neuron
 in the whole network.
 
-A [`PoissonDrive`](@ref) or [`InhomogeneousPoisson`](@ref) left at seed 0 gets a seed from the position of its
-input among those of `nb`, so the inputs are independent. Two inputs whose stimuli have the same type and the same
-seed other than 0 draw from one stream (see [`SynapticInput`](@ref)).
+A [`PoissonDrive`](@ref) or [`InhomogeneousPoisson`](@ref) without a `seed` gets one from the position of its
+input among those of `nb`, so the inputs are independent. Two inputs whose stimuli have the same type and were given
+the same seed draw from one stream (see [`SynapticInput`](@ref)).
 """
 function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, stimulus)
     stimulus = _own_seed(_check_input_stimulus(stimulus), count(s -> s isa _InputSpec, nb.projspecs))
@@ -345,12 +345,12 @@ function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseMode
 end
 export drive!
 
-# The stimulus of the input that follows `k` others: one left at seed 0 gets its own, as a drive of virtual sources does.
+# The stimulus of the input that follows `k` others: one without a seed gets its own, as a drive of virtual sources does.
 _own_seed(stimulus, k) = stimulus
 _own_seed(d::PoissonDrive, k) =
-    d.seed == domain_seed(0, DOMAIN_DRIVE) ? PoissonDrive(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_DRIVE), d.given) : d
-_own_seed(d::InhomogeneousPoisson, k) = d.seed == domain_seed(0, DOMAIN_INHOMPOISSON) ?
-    InhomogeneousPoisson(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_INHOMPOISSON), d.given) : d
+    d.seeded ? d : PoissonDrive(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_DRIVE), d.given)
+_own_seed(d::InhomogeneousPoisson, k) =
+    d.seeded ? d : InhomogeneousPoisson(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_INHOMPOISSON), d.given)
 
 # The default `seed` of a drive that follows `k` others. Mixed by Philox: `_rng_key` folds the source index in
 # with `⊻`, so simply related seeds would give some sources of one drive the spikes of another's.

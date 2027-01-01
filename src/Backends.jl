@@ -105,8 +105,11 @@ function _resolve_backend(::Auto, prob)
 end
 
 # The deprecated `step::Symbol` kwarg maps onto a backend.
-_step_to_backend(::Nothing) = nothing
-function _step_to_backend(step::Symbol)
+function _step_to_backend(step::Symbol, backend)
+    backend isa Auto || throw(
+        ArgumentError("`step = :$step` and `backend = $(nameof(typeof(backend)))(…)` both choose the backend. Give `backend` alone, since `step` is deprecated.")
+    )
+    Base.depwarn("`step = :$step` is deprecated and will be removed in Dewdrop 0.2. Use `backend = …`.", :init)
     step === :auto && return Auto()
     step === :fused && return Fused()
     step === :serial && return Serial()

@@ -88,7 +88,7 @@ end
         drive = PoissonDrive(rate = 20.0, weight = 0.5, seed = UInt64(3))
     )
     serial = solve(prob, FixedStep(0.1); backend = Serial(), advise = false, record = (spikes = Spikes(), V = Trace(:V)))
-    fused = solve(prob, FixedStep(0.1); step = :fused, advise = false, record = (spikes = Spikes(), V = Trace(:V)))
+    fused = solve(prob, FixedStep(0.1); backend = Fused(), advise = false, record = (spikes = Spikes(), V = Trace(:V)))
     @test sum(serial.spike_count) > 0
     @test fused.spike_count == serial.spike_count
     @test fused.state.state.V == serial.state.state.V
@@ -101,7 +101,7 @@ end
         a = 0.0, b = 40.0, τw = 100.0, tref = 0.0
     )
     padex = DewdropNetwork(ad, 200; input = 400.0, tspan = (0.0, 60.0))
-    @test solve(padex, FixedStep(0.1); step = :fused, advise = false).spike_count ==
+    @test solve(padex, FixedStep(0.1); backend = Fused(), advise = false).spike_count ==
         solve(padex, FixedStep(0.1); backend = Serial(), advise = false).spike_count
 
     @test_throws ArgumentError Dewdrop.init(prob, FixedStep(0.1); step = :bogus)

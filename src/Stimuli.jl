@@ -346,14 +346,18 @@ export FunctionalConductance
 
 A precomputed, time-varying input read live by step index: `data` is a length-`nsteps` vector (space-uniform)
 or an `N × nsteps` matrix (per neuron), applied at the `as` point (`:current` → `itot`, `:kick` → `v`). Use
-for recorded / tabulated signals; for closed-form signals prefer [`FunctionalCurrent`](@ref). A TimeseriesBase
-`RegularTimeseries` (with `samplingperiod == dt`) can be passed directly, via the TimeseriesBase extension.
+for recorded / tabulated signals; for closed-form signals prefer [`FunctionalCurrent`](@ref).
+
+A regularly sampled time series of TimeseriesBase can be passed directly. `init` refuses one whose sampling period is
+not the `dt` of the run, or that starts at another time. The first sample may lie one step after the start of the
+run, as in a recording. `TimedArray(collect(series))` drops the times, and plays one sample per step.
 """
-struct TimedArray{P, A} <: AbstractStimulus
+struct TimedArray{P, A, C} <: AbstractStimulus
     data::A
     given::WeightKind     # of kicks, whose unit depends on the synapse that they pass through, if any
+    clock::C              # the start and the sampling period of a time series (ms), or `nothing`
+    TimedArray{P}(data, given = any_weight, clock = nothing) where {P} = new{P, typeof(data), typeof(clock)}(data, given, clock)
 end
-TimedArray{P, A}(data) where {P, A} = TimedArray{P, A}(data, any_weight)
 _given(ta::TimedArray) = ta.given
 function TimedArray(data; as::Symbol = :current)
     # unchecked, `as` becomes a type parameter matching no application point, so the stimulus is a
@@ -361,15 +365,15 @@ function TimedArray(data; as::Symbol = :current)
     as in (:current, :kick) ||
         throw(ArgumentError("TimedArray `as` must be :current or :kick (got :$as)"))
     plain = as === :kick ? to_weight(data) : to_current(data)
-    return TimedArray{as, typeof(plain)}(plain, as === :kick ? _weight_kind(data) : any_weight)
+    return TimedArray{as}(plain, as === :kick ? _weight_kind(data) : any_weight)
 end
-Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = (d = adapt(to, ta.data); TimedArray{P, typeof(d)}(d, ta.given))
+Adapt.adapt_structure(to, ta::TimedArray{P}) where {P} = TimedArray{P}(adapt(to, ta.data), ta.given, ta.clock)
 stim_point(::Type{<:TimedArray{P}}) where {P} = Val(P)
 @inline _timed_read(data::AbstractVector, i, n) = @inbounds data[n + 1]     # step n (0-based) → 1-based slot
 @inline _timed_read(data::AbstractMatrix, i, n) = @inbounds data[i, n + 1]
 @inline stim_current(ta::TimedArray{:current}, x) = _timed_read(ta.data, x.i, x.n)
 @inline stim_kick(ta::TimedArray{:kick}, x) = _timed_read(ta.data, x.i, x.n)
-stim_upload(ta::TimedArray{P}, arch) where {P} = (d = on_architecture(arch, ta.data); TimedArray{P, typeof(d)}(d, ta.given))
+stim_upload(ta::TimedArray{P}, arch) where {P} = TimedArray{P}(on_architecture(arch, ta.data), ta.given, ta.clock)
 _check_table(what, table) = ndims(table) ≤ 2 || throw(
     ArgumentError(
         "$what is an array of size $(size(table)), but a table has at most one row per neuron and one column per step; " *
@@ -385,6 +389,27 @@ function stim_validate(ta::TimedArray, N, nsteps, dt)
     return nothing
 end
 _step_limit(ta::TimedArray, nsteps) = size(ta.data)[end]
+# A table is read one column per step, so a time series has to keep time with the run that starts at `t0`.
+_check_clock(s, t0, dt) = nothing
+function _check_clock(ta::TimedArray{<:Any, <:Any, <:Tuple}, t0, dt)
+    start, period = ta.clock
+    drift = min(1.0e-3, 0.5 / size(ta.data)[end])             # less than half a step by the end
+    isapprox(period, dt; rtol = drift) || throw(
+        ArgumentError(
+            "the time series of a TimedArray has a sample every $period ms, but the run a step every $dt ms. " *
+                "Resample the series, or pass `TimedArray(collect(series))` to play one sample per step"
+        )
+    )
+    -dt / 2 < start - t0 < 3dt / 2 || throw(
+        ArgumentError(
+            "the time series of a TimedArray starts at $start ms, but the run at $t0 ms. Cut the series to the window of " *
+                "the run, or pass `TimedArray(collect(series))` to play it from its first sample"
+        )
+    )
+    return nothing
+end
+_check_clocks(stimuli, projections, t0, dt) =
+    (foreach(s -> _check_clock(s, t0, dt), stimuli); foreach(p -> _check_clock(p.synapse, t0, dt), projections))
 export TimedArray
 
 # * InhomogeneousPoisson (:kick, per-neuron / time-varying rate)
@@ -397,14 +422,15 @@ export TimedArray
 @inline _rate_at(r, x) = to_rate(_call_it(r, x))                          # a lifted rate function
 
 """
-    InhomogeneousPoisson(rate; weight, seed = 0)
+    InhomogeneousPoisson(rate; weight, seed = nothing)
 
 A Poisson voltage drive whose rate varies in space and/or time (the generalisation of [`PoissonDrive`](@ref)).
 `rate` is in events per unit time, in the same units as `dt` (the canonical kHz, so 20 Hz is `0.02`), and
 may be a shared scalar, a per-neuron vector `rate[i]`, an `N × nsteps` matrix `rate[i, n]`, or a
 live function `rate(t)` / `rate(i, t)` / `rate(i, t, b)`, with `b` the member of a batch (see
 [`FunctionalCurrent`](@ref)); each step every neuron draws `weight · Poisson(rate · dt)` from the
-counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). A per-neuron vector
+counter RNG keyed by `(seed, step, neuron[, stream])` (independent per batch column). Without a `seed`, it draws
+as with `seed = 0`, unless a builder gives it a seed of its own (see [`drive!`](@ref)). A per-neuron vector
 that is zero outside a subpopulation targets the drive to that subpopulation.
 
 `init` refuses a scalar or an array whose largest mean in the run, `rate · dt`, is 700 or more events per step. The
@@ -415,11 +441,13 @@ struct InhomogeneousPoisson{R, W} <: AbstractStimulus
     weight::W
     seed::UInt64
     given::WeightKind
+    seeded::Bool          # as in `PoissonDrive`
 end
-InhomogeneousPoisson(rate, weight, seed) = InhomogeneousPoisson(rate, weight, seed, any_weight)
-function InhomogeneousPoisson(rate; weight, seed = 0)
+InhomogeneousPoisson(rate, weight, seed, given = any_weight) = InhomogeneousPoisson(rate, weight, seed, given, true)
+function InhomogeneousPoisson(rate; weight, seed = nothing)
     r = rate isa Number ? float(to_rate(rate)) : rate isa AbstractArray ? to_rate(rate) : _lift_it(rate)
-    return InhomogeneousPoisson(r, float(to_weight(weight)), domain_seed(seed, DOMAIN_INHOMPOISSON), _weight_kind(weight))
+    key = domain_seed(something(seed, 0), DOMAIN_INHOMPOISSON)
+    return InhomogeneousPoisson(r, float(to_weight(weight)), key, _weight_kind(weight), seed !== nothing)
 end
 _given(d::InhomogeneousPoisson) = d.given
 stim_point(::Type{<:InhomogeneousPoisson}) = Val(:kick)
