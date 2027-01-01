@@ -135,10 +135,19 @@ function _step_group!(backend, rule, m, state, inputs, clock, rows, threaded)
     return nothing
 end
 
-# A single run has no trailing axes, so CartesianIndices visits one empty tuple.
+# A single run has no trailing axes, so CartesianIndices visits one empty tuple. A cell reads and writes only its own
+# entries. LLVM cannot always tell, and then does not vectorize: in Julia 1.12 a column that it reads seems to overlap the
+# same column that it writes, and in any version an emptied slot of the delay ring the table of a `Float64` exponential.
+# Say so with `ivdep`, unless the function of a stimulus could share something between cells (methods of a model are pure).
 @inline function _step_rows!(rule, m, state, inputs, clock, rows, member)
-    @inbounds for i in rows
-        _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+    if _vectorizes(m, inputs.syns, inputs.stimuli)
+        @inbounds @simd ivdep for i in rows
+            _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+        end
+    else
+        @inbounds for i in rows
+            _step_cell!(rule, m, state, inputs, clock, (i, Tuple(member)...))
+        end
     end
     return nothing
 end
@@ -167,29 +176,35 @@ function _step_group!(::_KA.CPU, rule, m, state, inputs, clock, rows, threaded)
     return nothing
 end
 
-# Thread the dense loop only if the work pays for the `@threads` dispatch of every step (5 µs on 2 threads, 25 µs on
-# 16). Most neurons take 7 to 40 ns each, so `_TIGHT_MIN_PER_THREAD` of them per thread are enough. The loop of a `LIF`
-# without random draws is vectorized and takes 0.5 ns, and more for each synapse and for coefficients that every neuron
-# has to compute: with a conductance, or a `τ`, `R` or `tref` of its own. Its arrays must be plain, since others (sparse,
-# or of `Real`s) take long to read. Bit-identical either way (the dense update is per-neuron-independent), so this only
-# changes speed, never results.
+# Thread the loop only if its work pays for starting tasks at every step, which takes 10 to 25 µs. With plain arrays and
+# constant input the loop is vectorized, and its work is estimated from the cost of a cell. Random draws, arrays that are
+# slow to read (sparse, or of `Real`s) and other number types take long enough for `_TIGHT_MIN_PER_THREAD` neurons per
+# thread to pay. The choice changes only speed, since the cells are independent.
 const _TIGHT_MIN_PER_THREAD = 256
-_threads_pay(m, syns, stimuli, N, nt) = N ≥ _TIGHT_MIN_PER_THREAD * nt
-function _threads_pay(
-        m::Union{LIF{T}, Heterogeneous{LIF{T}}}, syns::Tuple, stimuli::Tuple{ConstantCurrent}, N, nt
-    ) where {T <: Union{Float32, Float64}}
+function _threads_pay(m, syns, stimuli, N, nt)
     N ≥ _TIGHT_MIN_PER_THREAD * nt || return false
-    syns isa Tuple{Vararg{Union{SynState, BatchedSyn}}} || return true
+    _vectorizes(m, syns, stimuli) || return true
     pays(ns) = N * ns ≥ 1000 * (10 + nt)
-    ns = 0.5 + 0.85 * length(syns)
-    (pays(ns) || !(_plain(m) && _plain(only(stimuli).input))) && return true
-    return pays(ns + (T === Float32 ? 2.0 : 7.8)) && (_varies(m) || any(_shunts, syns))
+    ns = _cell_ns(m) + 0.2 * length(syns)
+    return pays(ns) || (pays(ns + 2) && (_varies(m) || any(_shunts, syns)))    # 2 ns if each cell finds its own coefficients
 end
-_plain(::Union{Number, LIF}) = true
+_vectorizes(m, syns, stimuli) =
+    float_type(m) <: Union{Float32, Float64} && syns isa Tuple{Vararg{Union{SynState, BatchedSyn}}} &&
+    stimuli isa Tuple{ConstantCurrent} && _plain(m) && _plain(only(stimuli).input)
+
+# Time in ns for one cell without synapses, on one thread. For a model written by hand it is not known, and may be long.
+_cell_ns(::AbstractNeuronModel) = Inf
+_cell_ns(::LIF) = 0.5
+_cell_ns(::AdaptLIF) = 0.75
+_cell_ns(::AdEx) = 3.0
+_cell_ns(::FNSNeuron) = 2.0
+_cell_ns(h::Heterogeneous) = _cell_ns(h.base)
+
+_plain(::Union{Number, AbstractNeuronModel}) = true
 _plain(a::AbstractArray) = a isa Union{StridedArray, AbstractRange} && isbitstype(eltype(a))
 _plain(h::Heterogeneous) = all(_plain, values(h.params))
-_varies(::LIF) = false
-_varies(h::Heterogeneous) = any(k -> k in (:τ, :R, :tref), keys(h.params))
+_varies(::AbstractNeuronModel) = false
+_varies(h::Heterogeneous) = any(k -> k in (:τ, :R, :tref, :C, :gL, :τw, :τK), keys(h.params))
 _shunts(s) = _syn_couple(typeof(s.model)) === Val(:conductance)
 
 # Device stream ordering keeps the scatter visible to the next step without a host sync.
@@ -206,8 +221,7 @@ function _fused_step!(integ, rule = ThresholdSpikes())
     return nothing
 end
 
-# `backend = Turbo`: the deliver / accumulate / decay / scatter / monitor work stays scalar (it is not
-# vectorisable: ring buffers, the projection tuple, the sparse scatter), and only the dense
+# `backend = Turbo`: the deliver / accumulate / decay / scatter / monitor work runs in phases, and only the dense
 # membrane + threshold + reset + count phase is replaced by a SIMD `@turbo` kernel chosen per model
 # (`turbo_kernel`, registered by the LoopVectorization extension). So this orchestration lives in the
 # core; the vectorised kernels live in the extension. `_check_backend` (init) guarantees a supported

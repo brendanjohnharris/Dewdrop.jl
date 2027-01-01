@@ -290,7 +290,7 @@ Base.@constprop :aggressive function _init(
     tspan = map(_primal, prob.tspan)
     _check_drive(prob.drive, dt)
     # a Heterogeneous / MultiModel model (per-neuron / per-group resolution) runs the fused per-neuron
-    # path (`_resolve_backend` returned `Fused`) and needs the canonical schedule. Validate the
+    # path (`Fused` or `Differentiable`) and needs the canonical schedule. Validate the
     # override array lengths / group ranges against N.
     hetero = _is_hetero(prob.model)
     hetero && _check_hetero(prob.model, N)
@@ -532,7 +532,7 @@ end
 # the accumulated conductance `gtot` and current `itot`. The engine calls this rather than
 # inlining any particular model's fields, so a model defined by hand or by `@neuron` plugs in
 # by providing its own method.
-@inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt, _inline_exp)
+@inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
 
 # Synapses and kicks read the voltage at the start of the step.
 @inline function _accum_base!(integ, V, step)

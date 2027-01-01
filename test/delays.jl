@@ -37,3 +37,16 @@
     @test gbuf.slots isa JLArray
     @test Dewdrop.maxdelay(gbuf) == maxd
 end
+
+@testitem "taking an arrival out of the ring empties its slot, whatever the slot holds" tags = [:fast] begin
+    struct Count                        # like the slot for Enzyme, it has a zero for its type alone
+        n::Int
+    end
+    Base.zero(::Type{Count}) = Count(0)
+    Dewdrop._fp_value(c::Count, scale) = c.n / scale
+    for (slot, value, empty) in ((4, 2.0, 0), (Count(4), 2.0, Count(0)), (Inf, Inf, 0.0))
+        buf = Dewdrop.DelayBuffer([slot;;], 1, 2.0)
+        @test Dewdrop._ring_take!(buf, (; n = 0, index = (1,))) == value
+        @test only(buf.slots) === empty
+    end
+end

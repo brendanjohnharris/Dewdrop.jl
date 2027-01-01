@@ -4,9 +4,9 @@ module DewdropLoopVectorizationExt
 # which registers a `@turbo`-vectorised dense membrane+threshold+reset+count kernel for the built-in
 # model families. The orchestration (deliver / accumulate / decay / scatter) stays in the core
 # `_turbo_step!`; only the per-neuron dense update is vectorised here. The kernels replicate the
-# engine's scalar math exactly (the w-first split, the exact-propagator `_coba_step`, the AdEx cutoff)
-# so results are spike-identical; they differ only at the `exp` ULP (SLEEF SIMD exp vs scalar
-# `libm`), which is why `Turbo` is opt-in and never an `Auto` default.
+# model equations (the w-first split, the exact propagator and the AdEx cutoff).
+# Fused can vectorize Julia's exp directly. Turbo uses a different approximation,
+# so voltages can differ in the last digits and a spike near threshold can move.
 #
 # `_turbo_adex!` / `_turbo_lif!` below are the templates for a new model's specialisation; the docs
 # guide on Turbo walks through writing one.

@@ -1,15 +1,5 @@
 # * @neuron: linear neuron models
 
-# Generic linear, COBA-capable subthreshold step shared by every @neuron-generated model: a
-# conductance `gtot` sets an effective leak `denom`, scaling both the fixed point and the decay
-# rate. `V∞I` is the current-driven asymptote `asymptote(m, itot)`; with `gtot = 0` this is the
-# plain exact propagator. (LIF defines its own equivalent `_coba_step` rather than routing through this.)
-@inline function _linear_membrane_step(V∞I, R, τ, V, gtot, dt)
-    denom = 1 + R * gtot
-    V∞ = V∞I / denom
-    return V∞ + (V - V∞) * _inline_exp(-dt * denom / τ)
-end
-
 # Rewrite parameter symbols to `m.<param>` field accesses; leave reserved args (V, I) and
 # everything else (functions, literals) untouched.
 _subparams(ex, ::Vector{Symbol}) = ex
@@ -133,6 +123,7 @@ macro neuron(name, block)
             $(_threshold_voltage(name, st))
             @inline $D.reset_value(m::$name) = $sr
             @inline $D.refractory(m::$name) = $sf
+            $D._cell_ns(::$name) = 0.5         # its loop vectorizes like that of `LIF`
             $name
         end
     )

@@ -6,6 +6,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
+  group can have its own trained parameters (#24).
+- `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.
 - `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
   and per-member parameters. The same method serves synapse parameters and learning rules.
 
@@ -192,6 +195,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- `AdaptLIF`, `AdEx`, and `FNSNeuron` are faster on `Fused`, with the same bits: a step of `AdEx` takes 2.6 instead of
+  13.7 ns per neuron on one thread in `Float32`. In `Float64`, all models with a conductance synapse are 2 to 3 times as
+  fast. For these models, threads no longer start before they pay (#42).
 - A batch on the CPU (`batch = B`) is faster, and its members share the threads: a step of 8 `LIF` networks takes
   1.5 instead of 12.0 ns per neuron on one thread. An `@neuron` model with a current synapse takes 1.4 instead of
   7.8 ns on `Fused` (#43).

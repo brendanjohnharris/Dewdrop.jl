@@ -158,6 +158,8 @@ end
             ("LIF, Turbo", net(lif; projection = current), (; backend = Dewdrop.Turbo())),
             ("LIF, Differentiable", net(lif; projection = current), (; backend = Differentiable())),
             ("LIF, smooth spikes", net(lif; projection = current), (; backend = Differentiable(; smooth = true))),
+            ("Heterogeneous, Differentiable", net(varied), (; backend = Differentiable())),
+            ("MultiModel, Differentiable", net(mixed), (; backend = Differentiable())),
             ("Heterogeneous", net(varied), (; backend = fused)),
             ("MultiModel", net(mixed), (; backend = fused)),
             ("STDP", net(lif; projection = stdp), (; backend = serial)),

@@ -165,6 +165,23 @@ end
     @test D._resolve(Heterogeneous(Derived(10.0); τ = [5]), 1) === Derived(5.0)
 end
 
+@testitem "training a derived field gives the same gradient as the equation of an @neuron model" setup = [Rebuilding, Macro] begin
+    using ForwardDiff
+    D.rebuild(::Derived, fields) = Derived(fields.τ)
+    D.threshold_voltage(::Derived) = 10
+
+    τ = ForwardDiff.Dual(5.0, 1.0)
+    nb = network(; tspan = (0, 20))
+    population!(nb, :direct, MacroLIF(; τ, Vθ = 10, Vr = 0, tref = 0), 1; input = 20)
+    population!(nb, :cached, Heterogeneous(Derived(2τ); τ = [τ]), 1; input = 20)
+    record = (; spikes = Aggregate(Spikes(; of = :cached), sum))
+    sol = solve(build(nb), alg; backend = Differentiable(; β = 0.3), record)
+    count = only(sol[:cached].spike_count)
+    @test ForwardDiff.partials(count, 1) != 0
+    @test count == only(sol[:direct].spike_count)
+    @test sum(sol.record.spikes.data) ≈ count
+end
+
 @testitem "respec and input sweeps keep the uploaded model even with a user adaptation" tags = [:fast] setup = [Rebuilding] begin
     Adapt.@adapt_structure Table
     m = table(10.0)
