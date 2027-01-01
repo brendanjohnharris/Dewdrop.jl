@@ -12,16 +12,31 @@
 # synapse), so `build` is the single dynamic boundary: it materialises everything into concretely
 # typed tuples via a function barrier, keeping the simulation step loop fully type-stable.
 
-# a deferred projection: `src => dst` over a synapse, with the connectivity built at `build` time
-# (when the final registry + positions are known). Either `fixed_prob` (`p`), `distance_prob`
-# (`kernel` + positions), or a prebuilt `connectivity`.
-struct _ProjSpec
+# What `build` turns into one projection, once the ranges and positions of the populations are known.
+abstract type _ProjSpec end
+struct _ConnSpec <: _ProjSpec      # `project!`: connections from `src` to `dst`
     src::Symbol
     dst::Symbol
     synapse::Any
     kw::Any            # NamedTuple of connectivity kwargs (p/weight/delay/seed/allow_self/kernel/period/connectivity)
     plasticity::Any
 end
+struct _SourceSpec <: _ProjSpec    # `drive!(nb, target, synapse; rate, …)`: virtual sources with connections of their own
+    dst::Symbol
+    synapse::Any
+    kw::Any
+end
+struct _InputSpec <: _ProjSpec     # `drive!(nb, target, synapse, stimulus)`
+    dst::Symbol
+    synapse::Any
+    stimulus::Any
+end
+# The name of the source that the network and its solution show.
+_source_name(spec::_ConnSpec) = spec.src
+_source_name(::_SourceSpec) = :poisson
+_source_name(::_InputSpec) = :input
+_wiring(spec::_ProjSpec) = spec.kw
+_wiring(::_InputSpec) = (;)
 
 """
     NetworkBuilder
@@ -140,7 +155,7 @@ function project!(
     )
     nt = NamedTuple(kw)
     _check_projkw(nt, pair)
-    push!(nb.projspecs, _ProjSpec(pair.first, pair.second, synapse, nt, plasticity))
+    push!(nb.projspecs, _ConnSpec(pair.first, pair.second, synapse, nt, plasticity))
     return nb
 end
 
@@ -232,15 +247,15 @@ function drive!(
         rate, n_ext::Integer, p::Real, weight = 1.0, delay = 1.0, seed = nothing,
         fire_seed = nothing, adjust = nothing, index_type::Type = Int
     )
-    seed === nothing && (seed = _drive_seed(count(s -> s.src === :__poisson__, nb.projspecs)))
+    seed === nothing && (seed = _drive_seed(count(s -> s isa _SourceSpec, nb.projspecs)))
     push!(
-        nb.projspecs, _ProjSpec(
-            :__poisson__, target, synapse,
+        nb.projspecs, _SourceSpec(
+            target, synapse,
             (;
                 rate = rate, n_ext = Int(n_ext), p = p, weight = weight, delay = delay,
                 seed = seed % UInt64, fire_seed = fire_seed === nothing ? nothing : (fire_seed % UInt64),
                 adjust = adjust, index_type = index_type,
-            ), nothing
+            )
         )
     )
     return nb
@@ -261,8 +276,8 @@ input among those of `nb`, so the inputs are independent. Two inputs whose stimu
 seed other than 0 draw from one stream (see [`SynapticInput`](@ref)).
 """
 function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel, stimulus)
-    stimulus = _own_seed(_check_input_stimulus(stimulus), count(s -> haskey(s.kw, :stimulus), nb.projspecs))
-    push!(nb.projspecs, _ProjSpec(:input, target, synapse, (; stimulus), nothing))
+    stimulus = _own_seed(_check_input_stimulus(stimulus), count(s -> s isa _InputSpec, nb.projspecs))
+    push!(nb.projspecs, _InputSpec(target, synapse, stimulus))
     return nb
 end
 export drive!
@@ -384,7 +399,7 @@ function _combine_positions(positions::Vector, sizes::Vector{Int})
     return reduce(vcat, positions)
 end
 
-function _check_prebuilt(conn, spec::_ProjSpec, sources, targets, N::Int)
+function _check_prebuilt(conn, spec::_ConnSpec, sources, targets, N::Int)
     what = "project!(:$(spec.src) => :$(spec.dst), …): the prebuilt `connectivity`"
     npre(conn) == npost(conn) == N || throw(
         DimensionMismatch(
@@ -405,13 +420,10 @@ function _check_populations(conn, what, sources::Pair, targets::Pair)
     return nothing
 end
 
-_source_name(spec::_ProjSpec) = spec.src === :__poisson__ ? :poisson : spec.src
-
 # build one projection's connectivity from its spec, resolving src/dst names against the registry.
-function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N::Int)
-    spec.src === :__poisson__ && return _build_drive(spec, reg, arch, N)   # targeted Poisson drive
-    haskey(spec.kw, :stimulus) &&          # `drive!(nb, target, synapse, stimulus)`: `:input` is only its label
-        return Projection(SynapticInput(spec.synapse, spec.kw.stimulus, _subrange(reg, spec.dst)), _empty_csr(arch, N))
+_build_projection(spec::_InputSpec, reg::NamedTuple, positions, arch, N::Int) =
+    Projection(SynapticInput(spec.synapse, spec.stimulus, _subrange(reg, spec.dst)), _empty_csr(arch, N))
+function _build_projection(spec::_ConnSpec, reg::NamedTuple, positions, arch, N::Int)
     sources = _subrange(reg, spec.src)
     targets = _subrange(reg, spec.dst)
     kw = spec.kw
@@ -464,11 +476,11 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
     return Projection(spec.synapse, on_architecture(arch, conn); plasticity = spec.plasticity)   # host → device
 end
 
-# Materialise a targeted Poisson drive spec (`drive!(nb, target, synapse; …)`, marked `src = :__poisson__`)
-# into a drive projection: build the `n_ext × N` external connectome into the destination sub-population's
+# Materialise a targeted Poisson drive spec (`drive!(nb, target, synapse; …)`) into a
+# drive projection: build the `n_ext × N` external connectome into the destination sub-population's
 # global range, optionally rescale its weights (`adjust`), and wrap a `PoissonSource` over the chosen synapse
 # with an empty outer CSR (so the network scatter is a no-op; the wiring lives inside the source).
-function _build_drive(spec::_ProjSpec, reg::NamedTuple, arch, N::Int)
+function _build_projection(spec::_SourceSpec, reg::NamedTuple, positions, arch, N::Int)
     rng = _subrange(reg, spec.dst)
     kw = spec.kw
     wseed = kw.seed ⊻ 0x243f6a8885a308d3     # wiring stream, independent of the per-step firing stream
