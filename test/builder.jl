@@ -165,12 +165,41 @@ end
     )
 end
 
+@testitem "project! gives each neuron the same number of inputs" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
+    start() = network(m, 40, 10; tspan = (0.0, 20.0))
+    common = (; weight = 0.2, delay = 1.5, seed = 3)
+    wire(pair; kw...) = only(build(project!(start(), pair, DeltaSynapse(); common..., kw...)).projections).conn
+    inputs(c) = [count(==(p), c.post) for p in 1:50]
+    EI = wire(:E => :I; indegree = 8)
+    @test inputs(EI) == [fill(0, 40); fill(8, 10)] && issubset(EI.src, 1:40)
+    @test EI.src == fixed_indegree(CPU(), 50, 50, 8; common..., sources = 1:40, targets = 41:50).src
+    all = wire(:I => :all; indegree = 9)
+    @test inputs(all) == fill(9, 50) && !any(all.src .== all.post)                     # no self-connections by default
+    @test_throws "only 9 possible sources" wire(:I => :all; indegree = 10)
+    @test inputs(wire(:I => :all; indegree = 25, replace = true)) == fill(25, 50)
+    @test inputs(wire(:I => :all; indegree = 10, allow_self = true)) == fill(10, 50)
+
+    # each way to choose the connections excludes the others; `nothing` stands for a keyword left out
+    @test inputs(wire(:E => :I; indegree = 8, p = nothing, kernel = nothing, count = nothing)) == inputs(EI)
+    @test_throws "got `indegree` and `p`" wire(:E => :I; indegree = 8, p = 0.1)
+    @test_throws "got `indegree` and `kernel` and `count`" wire(:E => :I; indegree = 8, kernel = box_kernel(1.0), count = 4)
+    @test_throws "got `indegree` and `connectivity`" wire(:E => :I; indegree = 8, connectivity = EI)
+    @test_throws "only `indegree` can connect a pair more than once" wire(:E => :I; p = 0.1, replace = true)
+    @test_throws "only `indegree` can connect a pair more than once" wire(:E => :I; connectivity = EI, replace = true)
+    @test wire(:E => :I; indegree = 8, replace = nothing).src == EI.src
+    @test_throws "is missing `p`" wire(:E => :I; p = nothing, indegree = nothing)
+    @test_throws "is missing `seed`" project!(start(), :E => :I, DeltaSynapse(); indegree = 8, weight = 0.2, delay = 1.5)
+    shown = repr(MIME("text/plain"), project!(start(), :E => :I, DeltaSynapse(); indegree = 8, common...))
+    @test occursin("indegree=8", shown)
+end
+
 # A prebuilt connectome holds flat indices: made for other populations, it ran without an error and drove
 # the wrong neurons.
 @testitem "a prebuilt connectome must fit its projection" tags = [:fast] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
     csr(edges, npre = 4, npost = npre) =
-        Dewdrop.SparseCSR(Dewdrop.CPU(), [(e..., 1.0, 1) for e in edges]; npre, npost)
+        Dewdrop.SparseCSR(Dewdrop.CPU(), [(e..., 1.0, steps(1)) for e in edges]; npre, npost)
     function wire(pair, conn)                             # :E is 1:2, :I is 3:4
         nb = network(m, 2, 2; tspan = (0.0, 10.0))
         project!(nb, pair, DeltaSynapse(); connectivity = conn)

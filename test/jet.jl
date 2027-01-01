@@ -37,7 +37,7 @@
                 JET.@test_call target_modules = (Dewdrop,) solve(prob, FixedStep(0.1))
                 JET.@test_call target_modules = (Dewdrop,) Dewdrop.draw_uniform(Float64, UInt64(1), 1, 1)
 
-                conn = SparseCSR(Dewdrop.CPU(), [(1, 2, 40.0, 15)]; npre = 2, npost = 2)
+                conn = SparseCSR(Dewdrop.CPU(), [(1, 2, 40.0, steps(15))]; npre = 2, npost = 2)
                 cprob = DewdropNetwork(
                     m, 2; input = [0.5, 0.0], tspan = (0.0, 5.0),
                     projection = Projection(CurrentSynapse(τ = 5.0), conn)
@@ -80,7 +80,7 @@
                 # the CONNECTED (synapse-coupled) step must also be dispatch-free: the phase
                 # dispatch on synaptic-state type, per-unit input, and the KA scatter launch all
                 # resolve at compile time.
-                conn = SparseCSR(Dewdrop.CPU(), [(1, 2, 40.0, 15)]; npre = 2, npost = 2)
+                conn = SparseCSR(Dewdrop.CPU(), [(1, 2, 40.0, steps(15))]; npre = 2, npost = 2)
                 cprob = DewdropNetwork(
                     m, 2; input = [0.5, 0.0], tspan = (0.0, 10.0),
                     projection = Projection(CurrentSynapse(τ = 5.0), conn)
@@ -91,7 +91,7 @@
                 JET.@test_opt target_modules = (Dewdrop,) init(cprob, FixedStep(0.1))
 
                 # the Brunel path: delta synapses + Poisson drive must also be dispatch-free
-                dconn = SparseCSR(Dewdrop.CPU(), [(1, 2, 0.2, 15), (2, 1, -1.0, 15)]; npre = 2, npost = 2)
+                dconn = SparseCSR(Dewdrop.CPU(), [(1, 2, 0.2, steps(15)), (2, 1, -1.0, steps(15))]; npre = 2, npost = 2)
                 dprob = DewdropNetwork(
                     m, 2; input = 0.0, tspan = (0.0, 5.0),
                     projection = Projection(DeltaSynapse(), dconn),
@@ -104,7 +104,7 @@
 
                 # multiple heterogeneous projections (COBA E + COBA I): the tuple-recursion
                 # dispatch and conductance accumulation must stay dispatch-free.
-                mconn = SparseCSR(Dewdrop.CPU(), [(1, 2, 15.0, 1)]; npre = 2, npost = 2)
+                mconn = SparseCSR(Dewdrop.CPU(), [(1, 2, 15.0, steps(1))]; npre = 2, npost = 2)
                 mprob = DewdropNetwork(
                     m, 2; input = [0.5, 0.0], tspan = (0.0, 5.0),
                     projections = (

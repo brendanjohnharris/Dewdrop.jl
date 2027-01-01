@@ -17,7 +17,7 @@
     # isolates the weight rule, so Δw vs Δt is analytically exact.
     function stdp_pair_dw(rule, Δt_steps; w0 = 5.0, d = 1, dt = 1.0, pre = 1, post = 2)
         m = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e6, Vr = -65.0, R = 1.0, tref = 0.0)  # never self-fires
-        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(pre, post, w0, d)]; npre = 2, npost = 2)
+        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(pre, post, w0, steps(d))]; npre = 2, npost = 2)
         proj = Dewdrop.Projection(DeltaSynapse(), conn; plasticity = rule)
         integ = init(DewdropNetwork(m, 2; input = 0.0, tspan = (0.0, 100.0), projection = proj), FixedStep(dt))
         s0 = 40
@@ -65,7 +65,7 @@ end
     # repeated potentiating pairs drive w up to wmax; repeated depressing pairs down to wmin
     pot = Dewdrop.STDP(; Aplus = 0.5, Aminus = 0.5, τplus = 20.0, τminus = 20.0, wmin = 1.0, wmax = 6.0)
     m = LIF(; τ = 20.0, EL = -65.0, Vθ = 1.0e6, Vr = -65.0, R = 1.0, tref = 0.0)
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 3.0, 1)]; npre = 2, npost = 2)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 3.0, steps(1))]; npre = 2, npost = 2)
     integ = init(
         DewdropNetwork(
             m, 2; input = 0.0, tspan = (0.0, 10.0),
@@ -88,7 +88,7 @@ end
 
 @testitem "STDP: mutable weight is separate; shared CSR immutable" tags = [:fast] setup = [Plasticity] begin
     rule = Dewdrop.STDP(; Aplus = 0.1, Aminus = 0.1, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 100.0)
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 5.0, 1)]; npre = 2, npost = 2)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 5.0, steps(1))]; npre = 2, npost = 2)
     dw, integ = stdp_pair_dw(rule, 10)
     @test dw != 0.0
     # the learned change landed in the plastic state's weight, NOT the shared connectivity array
@@ -103,7 +103,7 @@ end
         # broadcast path bit-for-bit (exactly-representable weights -> order-independent atomic deposit).
         m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
         rule = Dewdrop.STDP(; Aplus = 0.5, Aminus = 0.25, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 64.0)
-        edges = [(i, mod(i, 8) + 1, 4.0, 1) for i in 1:8]      # ring of 8, exact weights
+        edges = [(i, mod(i, 8) + 1, 4.0, steps(1)) for i in 1:8]      # ring of 8, exact weights
         conn = Dewdrop.SparseCSR(Dewdrop.CPU(), edges; npre = 8, npost = 8)
         proj = Dewdrop.Projection(DeltaSynapse(), conn; plasticity = rule)
         prob = DewdropNetwork(m, 8; input = 30.0, tspan = (0.0, 300.0), projection = proj)   # supra-threshold
@@ -157,7 +157,7 @@ end
 @testitem "STDP: the limit of the delay ring stays above the starting weights" tags = [:fast] setup = [Plasticity] begin
     # one neuron with 2000 synapses, all but one silent, and no plasticity that would make room for more
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(i, 1, i == 2 ? 1.0 : 0.0, 1) for i in 1:2000]; npre = 2000, npost = 2000)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(i, 1, i == 2 ? 1.0 : 0.0, steps(1)) for i in 1:2000]; npre = 2000, npost = 2000)
     for (wmax, kept) in ((1.0, 1.0), (Inf, 2.0^9), (1.0e30, 2.0^9))
         plasticity = STDP(; Aplus = 0.0, Aminus = 0.0, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax)
         prob = DewdropNetwork(m, 2000; input = 0.0, tspan = (0.0, 1.0), projection = Projection(CurrentSynapse(; τ = 5.0), conn; plasticity))
@@ -171,13 +171,13 @@ end
 
 @testitem "the STDP limits leave room for updates and starting weights" tags = [:fast] setup = [Plasticity] begin
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
-    silent = (2, 1, 0.0, 1)
-    weak = [(2, 1, 2.0^-10, 1)]
+    silent = (2, 1, 0.0, steps(1))
+    weak = [(2, 1, 2.0^-10, steps(1))]
     for (edges, Aplus, Aminus, room) in (
             (fill(silent, 3), 1.25, 0.0, 1.25 * 2^19),
             (weak, 1.0, 0.0, 2^19),
             (weak, 0.0, 1.0, 2^19),
-            ([fill(silent, 2049); (1, 2, 1.25, 1)], 0.0, 0.0, 1.25 * 2^9),
+            ([fill(silent, 2049); (1, 2, 1.25, steps(1))], 0.0, 0.0, 1.25 * 2^9),
         )
         plasticity = STDP(; Aplus, Aminus, τplus = 20.0, τminus = 20.0)
         conn = SparseCSR(Dewdrop.CPU(), edges; npre = 2, npost = 2)
@@ -207,7 +207,7 @@ end
         m = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(0), R = T(1), tref = T(2))
         rule = STDP(; Aplus = T(0.01), Aminus = T(0.01), τplus = T(20), τminus = T(20), wmin = T(-wmax), wmax = T(wmax))
         for (w, rtol) in ((1.0e-3, 1.0e-6), (1.0e-6, 1.0e-3), (1.0e-8, 0.05))
-            conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(j, K + 1, T(j == 1 ? w : 1), 1) for j in 1:K]; npre = K + 1, npost = K + 1)
+            conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(j, K + 1, T(j == 1 ? w : 1), steps(1)) for j in 1:K]; npre = K + 1, npost = K + 1)
             prob = DewdropNetwork(m, K + 1; input = T(0), tspan = (T(0), T(1)), projection = Projection(CurrentSynapse(; τ = T(5)), conn; plasticity = rule))
             syn = init(prob, FixedStep(T(0.1))).syns[1]
             Dewdrop.plastic_scatter!(syn, (1:(K + 1)) .== 1, 0)
@@ -252,7 +252,7 @@ end
     let
         U, τD, τ, w, d, dt, nsteps = 0.4, 50.0, 20.0, 2.0, 3, 1.0, 400
         m = LIF(; τ, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 9.0)
-        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, w, d)]; npre = 2, npost = 2)
+        conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, w, steps(d))]; npre = 2, npost = 2)
         prob = DewdropNetwork(
             m, 2; input = [1.0e6, 0.0], tspan = (0.0, nsteps * dt),
             projection = Projection(DeltaSynapse(), conn; plasticity = STD(; U, τD))
@@ -291,7 +291,7 @@ end
     m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 2.0)
     net(npre) = DewdropNetwork(
         m, 2; input = 0.0, tspan = (0.0, 1.0),
-        projection = Projection(DeltaSynapse(), Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, 1)]; npre, npost = 2); plasticity = STD())
+        projection = Projection(DeltaSynapse(), Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, steps(1))]; npre, npost = 2); plasticity = STD())
     )
     @test_throws ArgumentError init(net(1), FixedStep(0.1))                      # the resource is per neuron: npre == npost
     @test_throws ArgumentError init(net(2), FixedStep(0.1); scatter = :compacted)

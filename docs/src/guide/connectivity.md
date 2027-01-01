@@ -6,7 +6,7 @@ CurrentModule = Dewdrop
 
 A connectome maps presynaptic spikes onto postsynaptic targets. Dewdrop stores it as a single
 sparse type, [`SparseCSR`](@ref), and gives you constructors that build one from a rule: a fixed
-edge probability, or a distance kernel over neuron positions. Each edge carries its own weight and
+edge probability, a fixed number of inputs per neuron, or a distance kernel over neuron positions. Each edge carries its own weight and
 its own conduction delay, so heterogeneous wiring costs the same per-step traffic as a uniform one.
 
 Connectivity is usually reached through `project!(...)` in the [builder](networks.md); the
@@ -23,7 +23,7 @@ target, the weight, and the delay. You rarely build it by hand; the rules below 
 | field | meaning |
 |---|---|
 | weight | per-synapse weight (its sign sets excitatory/inhibitory; for a conductance synapse, `Erev` does) |
-| delay | per-synapse conduction delay; ms (Float) or integer steps (Int) until resolved |
+| delay | per-synapse conduction delay; ms (`Float64`), or a number of steps (integer) if it was given with [`steps`](@ref) |
 
 (The other fields are bookkeeping for the CSR layout: `rowptr`, `post`, `src`, `maxdeg`, `npre`,
 `npost`.) `index_type` is not a stored field but a constructor keyword: passing `index_type =
@@ -57,6 +57,19 @@ conn = fixed_prob(CPU(), 1000, 1000, 0.05; weight = w, delay = 1.0, seed = 0x1)
 `sources` and `targets` restrict the presynaptic and postsynaptic sets (contiguous global-index
 ranges), which is how a named-subpopulation projection such as `:E => :I` is wired; flat `pre`/`post`
 indices stay absolute. `allow_self = false` drops self-edges.
+
+## A fixed number of inputs: `fixed_indegree`
+
+With [`fixed_prob`](@ref) the number of inputs varies from neuron to neuron. [`fixed_indegree`](@ref) instead gives
+every target exactly `k` inputs, drawn at random from the sources:
+
+```julia
+conn = fixed_indegree(CPU(), 1000, 1000, 20; weight = 0.5, delay = 1.5, seed = 0x1234)
+```
+
+A neuron draws each source at most once, so `k` cannot exceed the number of sources. `replace = true` draws
+with replacement, so that a source can connect to the same neuron more than once; their weights add up. In
+the builder, pass `indegree = k` to [`project!`](@ref) in place of `p`.
 
 ## Positions and kernels
 
@@ -125,8 +138,11 @@ step count, wrap it with [`steps`](@ref):
 
 ```julia
 delay = 1.5          # 1.5 ms; becomes 15 steps at dt = 0.1, 3 steps at dt = 0.5
+delay = 2            # 2 ms: a whole number is a time too
 delay = steps(5)     # exactly 5 steps regardless of dt
 ```
+
+The same holds for the delays in a list of edges given to [`SparseCSR`](@ref).
 
 With `Unitful` loaded, a delay may also be a quantity, such as `1500u"μs"` (see [units](units.md)).
 

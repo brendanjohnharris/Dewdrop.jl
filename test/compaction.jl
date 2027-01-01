@@ -84,8 +84,8 @@ end
     @testset "hubs: a step scatters by edge where the compacted launch would be larger" begin
         N, alg = 64, FixedStep(0.1)
         wire(edges) = Dewdrop.SparseCSR(ARCH, edges; npre = N, npost = N)
-        star = wire([(1, j, 0.5, 2) for j in 1:N])                                 # N edges, all from neuron 1
-        ring = wire([(i, mod1(i + 1, N), 0.25, 3) for i in 1:N])
+        star = wire([(1, j, 0.5, steps(2)) for j in 1:N])                                 # N edges, all from neuron 1
+        ring = wire([(i, mod1(i + 1, N), 0.25, steps(3)) for i in 1:N])
         @test Dewdrop._compacts(star, 1) && !Dewdrop._compacts(star, 2)            # N threads for every spike
         @test Dewdrop._compacts(ring, N)
         net = DewdropNetwork(

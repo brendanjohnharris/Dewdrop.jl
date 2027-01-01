@@ -94,18 +94,12 @@ function distance_prob(
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
     npost = length(positions)
-    # no sources or targets ⇒ no edges, and no real index for the type probe below (see `fixed_prob`)
-    (isempty(sources) || isempty(targets)) &&
-        return SparseCSR(arch, Tuple{Int, Int, Float32, Int}[]; npre = npost, npost = npost, index_type = index_type)
+    (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npost; index_type)
     dseed = domain_seed(seed, DOMAIN_DISTPROB)                         # independent of positions / other builders
-    probe = first(sources)                                             # type probe: a real source index
-    wtype = typeof(to_weight(weight isa Function ? weight(probe) : weight))
-    dtype = typeof(_delayval(delay isa Function ? delay(probe) : delay))   # Int (steps) or Float (ms)
-    edges = Tuple{Int, Int, wtype, dtype}[]
+    of_source = SourceValues(weight, delay, sources)
+    edges = _edge_list(of_source)
     for pre in sources
-        w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
-        d = _delayval(delay isa Function ? delay(pre) : delay)         # ms or steps; resolved at init
-        _check_delay_unit(d, dtype <: Integer)
+        w, d = of_source(pre)
         ppos = positions[pre]
         for post in targets
             (!allow_self && pre == post) && continue
@@ -113,7 +107,7 @@ function distance_prob(
             push!(edges, (Int(pre), Int(post), w, d))
         end
     end
-    return SparseCSR(arch, edges; npre = npost, npost = npost, index_type = index_type)
+    return _csr(identity, arch, edges; npre = npost, npost, index_type)
 end
 export distance_prob
 
@@ -200,13 +194,8 @@ function distance_fixed_count(
     )
     cnt = Int(count)
     cnt ≥ 0 || throw(ArgumentError("count must be ≥ 0 (got $cnt)"))
-    # no sources or targets ⇒ no pairs to draw, and no real index for the type probe below. A non-zero
-    # `count` against an empty set is caught by the exact-count check instead, which says more.
-    (isempty(sources) || isempty(targets)) && cnt == 0 &&
-        return SparseCSR(
-        arch, Tuple{Int, Int, Float32, Int}[];
-        npre = length(positions), npost = length(positions), index_type = index_type
-    )
+    # a non-zero `count` without sources or targets is caught by the exact-count check below, which says more
+    (isempty(sources) || isempty(targets)) && cnt == 0 && return _empty_csr(arch, length(positions); index_type)
     dseed = domain_seed(seed, DOMAIN_DISTCOUNT)                        # independent of positions / other builders
     h = _TopK(cnt)
     for pre in sources
@@ -227,20 +216,10 @@ function distance_fixed_count(
                 "probability; widen the kernel, enlarge `sources`/`targets`, or lower `count`"
         )
     )
-    probe = first(sources)                                             # type probe: a real source index
-    wtype = typeof(to_weight(weight isa Function ? weight(probe) : weight))
-    dtype = typeof(_delayval(delay isa Function ? delay(probe) : delay))   # Int (steps) or Float (ms)
-    edges = Tuple{Int, Int, wtype, dtype}[]
-    sizehint!(edges, h.n)
-    for k in 1:h.n
-        pre, post = h.pre[k], h.post[k]
-        w = wtype(to_weight(weight isa Function ? weight(pre) : weight))
-        d = _delayval(delay isa Function ? delay(pre) : delay)         # ms or steps; resolved at init
-        _check_delay_unit(d, dtype <: Integer)
-        push!(edges, (pre, post, w, d))
-    end
+    of_source = SourceValues(weight, delay, sources)
+    edges = append!(_edge_list(of_source), ((pre, post, of_source(pre)...) for (pre, post) in zip(h.pre, h.post)))
     sort!(edges; by = e -> (e[1], e[2]))                      # CSR order (by source, then target)
     npost = length(positions)
-    return SparseCSR(arch, edges; npre = npost, npost = npost, index_type = index_type)
+    return _csr(identity, arch, edges; npre = npost, npost, index_type)
 end
 export distance_fixed_count

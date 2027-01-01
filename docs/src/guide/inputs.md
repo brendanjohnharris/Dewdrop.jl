@@ -235,7 +235,7 @@ deterministic sibling of [`PoissonSource`](@ref)). It routes through the same sc
 spikes, so the postsynaptic kinetics are exactly the wrapped synapse's.
 
 ```julia
-extconn = Dewdrop.SparseCSR(arch, [(1, 5, 0.5, 1)]; npre = 1, npost = N)   # source 1 → neuron 5
+extconn = Dewdrop.SparseCSR(arch, [(1, 5, 0.5, 1.5)]; npre = 1, npost = N)   # source 1 → neuron 5, after 1.5 ms
 spikes = fill(false, 1, nsteps); spikes[1, 100:100:end] .= true
 DewdropNetwork(m, N; input = 0.0, tspan = tspan,
                projection = SpikeSourceArray(DeltaSynapse(), extconn, spikes))

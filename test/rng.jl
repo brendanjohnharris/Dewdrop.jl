@@ -112,7 +112,7 @@ end
         Dewdrop.DOMAIN_POSITIONS, Dewdrop.DOMAIN_DISTPROB, Dewdrop.DOMAIN_DISTCOUNT,
         Dewdrop.DOMAIN_FIXEDPROB, Dewdrop.DOMAIN_WEIGHTS, Dewdrop.DOMAIN_POISSON,
         Dewdrop.DOMAIN_INITIALV, Dewdrop.DOMAIN_NOISE, Dewdrop.DOMAIN_DRIVE,
-        Dewdrop.DOMAIN_INHOMPOISSON,
+        Dewdrop.DOMAIN_INHOMPOISSON, Dewdrop.DOMAIN_INDEGREE,
     )
     @test length(unique(tags)) == length(tags)
     ks = [Dewdrop.domain_seed(seed, t) for t in tags]

@@ -6,12 +6,13 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `fixed_indegree` gives every target exactly `k` inputs, as does `project!(…; indegree = k)` in place of `p`. Each
+  source connects to a target at most once, unless `replace = true` (#65).
 - `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
   group can have its own trained parameters (#24).
 - `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.
 - `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
   and per-member parameters. The same method serves synapse parameters and learning rules.
-
 - `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
   `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
@@ -200,6 +201,11 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- **Breaking:** a whole number is a delay in milliseconds in the edges of a `SparseCSR` too, as in every other
+  function; it was a number of steps there, so `2` was 0.2 ms at `dt = 0.1`. A list whose delays are all whole
+  numbers runs without an error, but with other delays: write `steps(2)` for 2 steps. One that mixes them with
+  `steps(n)` is refused (#64).
+- A negative, infinite, or `NaN` delay in ms is refused. A negative one counted as one step.
 - On the CPU, an `Aggregate` of a batch member has the same bits as that of its own run, and the order of its sum no
   longer depends on the processor. This changes the last digits of floating-point sums and means. A single run takes
   `MADev`, `Welch`, `SpikeRate`, and `Fano` too, and gives the result of a batch of one (#45).

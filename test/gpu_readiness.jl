@@ -22,7 +22,7 @@
             @test gpop.state.V isa JLArray{Float32}
             @test isbitstype(eltype(gpop.state))
 
-            edges = [(i, mod1(i + 1, 8), 1.0f0, 1) for i in 1:8]
+            edges = [(i, mod1(i + 1, 8), 1.0f0, steps(1)) for i in 1:8]
             conn = Dewdrop.SparseCSR(arch, edges; npre = 8, npost = 8)
             gconn = adapt(JLArray, conn)
             @test gconn.post isa JLArray

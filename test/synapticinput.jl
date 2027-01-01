@@ -358,7 +358,7 @@ end
     @test net(; projections = (input, Projection(DeltaSynapse(), conn))).projections[1].conn isa Dewdrop.SparseCSR
     @test Array(solve!(init(net(; projection = input, arch = InputDevice()), FixedStep(0.1); batch = 2)).state.state.V)[:, 1] == ref[:, end]
     @test_throws "connectome" net(; projection = ampa)        # a synapse between neurons needs its connections
-    extconn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 5, 0.5, 1)]; npre = 1, npost = N)             # and so may the other sources
+    extconn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 5, 0.5, steps(1))]; npre = 1, npost = N)             # and so may the other sources
     replay = net(; projection = SpikeSourceArray(DeltaSynapse(), extconn, fill(true, 1, 600))).projections[1]
     @test replay.synapse isa SpikeSourceArray && Dewdrop.nedges(replay.conn) == 0
 end

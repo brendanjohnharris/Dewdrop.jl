@@ -308,7 +308,7 @@ end
     D.rebuild(m::Rule{true}, fields) = D.rebuild(typeof(m), fields)
 
     m = LIF(10.0, 0.0, 10.0, 0.0, 1.0, 1.0)
-    conn = SparseCSR(D.CPU(), [(1, 2, 10.0, 1)]; npre = 2, npost = 2)
+    conn = SparseCSR(D.CPU(), [(1, 2, 10.0, steps(1))]; npre = 2, npost = 2)
     net(s; plasticity = nothing) = DewdropNetwork(
         m, 2; input = [30.0, 15.0], tspan = (0, 50), projection = Projection(s, conn; plasticity)
     )

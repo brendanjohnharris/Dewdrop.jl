@@ -33,7 +33,7 @@ external `PoissonDrive`:
 
 ```julia
 N, NE, J, g = 1000, 800, 0.1, 5.0      # 800 E, 200 I; inhibition g× stronger
-conn  = fixed_prob(CPU(), N, N, 0.1; weight = pre -> pre ≤ NE ? J : -g*J, delay = 15, seed = UInt64(1))
+conn  = fixed_prob(CPU(), N, N, 0.1; weight = pre -> pre ≤ NE ? J : -g*J, delay = 1.5, seed = UInt64(1))
 prob  = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, 600.0),
                        projection = Projection(DeltaSynapse(), conn),
                        drive = PoissonDrive(; rate = 10.0, weight = J, seed = UInt64(2)))

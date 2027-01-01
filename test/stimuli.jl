@@ -263,7 +263,7 @@ end
 
     @testset "SpikeSourceArray: replay, deterministic, generic synapse, batched" begin
         N = 4; dt = 0.1; tspan = (0.0, 200.0); nsteps = 2000
-        extconn = Dewdrop.SparseCSR(SARCH, [(1, 1, 25.0, 1)]; npre = 1, npost = N)   # 1 source → neuron 1
+        extconn = Dewdrop.SparseCSR(SARCH, [(1, 1, 25.0, steps(1))]; npre = 1, npost = N)   # 1 source → neuron 1
         spikes = fill(false, 1, nsteps); spikes[1, 10:10:end] .= true                # one spike every 1 ms
         mk(syn) = DewdropNetwork(
             _slif(), N; input = 0.0, tspan = tspan,
@@ -315,7 +315,7 @@ end
         N = 40; dt = 0.1; tspan = (0.0, 60.0); nsteps = 600
         data = [22.0 + 6.0 * sin(0.05 * k) for k in 0:(nsteps - 1)]
         rate = fill(200.0, N)
-        extconn = Dewdrop.SparseCSR(SARCH, [(1, 3, 25.0, 1)]; npre = 1, npost = N)
+        extconn = Dewdrop.SparseCSR(SARCH, [(1, 3, 25.0, steps(1))]; npre = 1, npost = N)
         spikes = fill(false, 1, nsteps); spikes[1, 50:50:end] .= true
         p = DewdropNetwork(
             _slif(), N; input = fill(5.0, N), tspan = tspan,
@@ -616,7 +616,7 @@ end
 
 # Tabulated inputs hold one value per step and are read without a bounds check.
 @testitem "a step past the end needs data in the input tables" setup = [Stimuli] begin
-    ext = Dewdrop.SparseCSR(SARCH, [(1, 1, 1.0, 1)]; npre = 1, npost = 3)
+    ext = Dewdrop.SparseCSR(SARCH, [(1, 1, 1.0, steps(1))]; npre = 1, npost = 3)
     inputs(L) = (
         (; stimuli = TimedArray(ones(L))), (; stimuli = TimedArray(ones(3, L); as = :kick)),
         (; stimuli = InhomogeneousPoisson(ones(3, L); weight = 0.1)),

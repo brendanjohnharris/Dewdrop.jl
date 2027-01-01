@@ -8,7 +8,7 @@
     using JLArrays
 
     m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 100.0, tref = 2.0)
-    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 15.0, 1)]; npre = 2, npost = 2)
+    conn = Dewdrop.SparseCSR(Dewdrop.CPU(), [(1, 2, 15.0, steps(1))]; npre = 2, npost = 2)
     base() = (input = [0.5, 0.0], tspan = (0.0, 300.0))
 
     # two CUBA projections (fast + slow) onto neuron 2: contributions sum

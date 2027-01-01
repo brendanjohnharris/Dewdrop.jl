@@ -191,7 +191,7 @@ _offset_synapse(s::SynapticInput, off::Int, Ntot::Int, arch) = SynapticInput(s.s
 function _shift_post(conn::SparseCSR, off::Int, Ntot::Int, arch)
     src, post, w, d = _host_edges(conn)
     edges = [(Int(src[e]), Int(post[e]) + off, w[e], d[e]) for e in 1:nedges(conn)]
-    return SparseCSR(arch, edges; npre = npre(conn), npost = Ntot)
+    return _csr(identity, arch, edges; npre = npre(conn), npost = Ntot)
 end
 
 # `init` sees only the stacked network, where an index past the member's own neurons is one of the next member.
@@ -273,7 +273,7 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
             p = ps[first(bs)]
             edges = reduce(vcat, [_offset_edges(ps[b].conn, offs[b]) for b in bs])
             syn = _member_synapse(_offset_synapse(p.synapse, offs[first(bs)], Ntot, arch), cells)
-            return Projection(syn, SparseCSR(arch, edges; npre = Ntot, npost = Ntot); plasticity = p.plasticity)
+            return Projection(syn, _csr(identity, arch, edges; npre = Ntot, npost = Ntot); plasticity = p.plasticity)
         end
         shared = map(1:B) do b
             p = ps[b]

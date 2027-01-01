@@ -33,7 +33,7 @@ end
     arch = Dewdrop.CPU()
     N = 4
     # one virtual Poisson source wired to ONLY neuron 1; a big delta kick → each delivered event = a spike
-    extconn = Dewdrop.SparseCSR(arch, [(1, 1, 25.0, 1)]; npre = 1, npost = N)
+    extconn = Dewdrop.SparseCSR(arch, [(1, 1, 25.0, steps(1))]; npre = 1, npost = N)
     mknet(rate; seed = UInt64(1)) = DewdropNetwork(
         _lif(), N; input = 0.0, tspan = (0.0, 200.0), arch = arch,
         projections = (
@@ -55,7 +55,7 @@ end
 
 @testitem "PoissonSource is generic over the inner synapse family" tags = [:fast] setup = [Poissonsource] begin
     arch = Dewdrop.CPU()
-    extconn = Dewdrop.SparseCSR(arch, [(1, 1, 30.0, 1)]; npre = 1, npost = 1)   # 1 source → 1 neuron, strong
+    extconn = Dewdrop.SparseCSR(arch, [(1, 1, 30.0, steps(1))]; npre = 1, npost = 1)   # 1 source → 1 neuron, strong
     fires(syn) = solve(
         DewdropNetwork(
             _lif(), 1; input = 0.0, tspan = (0.0, 200.0), arch = arch,
@@ -109,7 +109,7 @@ end
 end
 
 @testitem "a source decays a unit event in the precision of the neurons" setup = [Poissonsource] begin
-    ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 1.0f0, 1)]; npre = 1, npost = 1)
+    ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 1.0f0, steps(1))]; npre = 1, npost = 1)
     lif = convertfloat(Float32, _lif())
     decay = exp(-1.0f0 / 0.03f0)                          # rounding the time constant after division changes the decay
     for (syn, var) in ((CurrentSynapse(0.03), :Isyn), (ConductanceSynapse(0.03, 0.0), :g))
@@ -186,7 +186,7 @@ end
 
 @testitem "PoissonSource renders cleanly (no CSR dump)" tags = [:fast] setup = [Poissonsource] begin
     arch = Dewdrop.CPU()
-    extconn = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, 1), (2, 1, 1.0, 1)]; npre = 3, npost = 2)
+    extconn = Dewdrop.SparseCSR(arch, [(1, 1, 1.0, steps(1)), (2, 1, 1.0, steps(1))]; npre = 3, npost = 2)
     ps = PoissonSource(ConductanceSynapse(; τ = 5.0, Erev = 0.0), extconn; rate = 12.0)
     s = sprint(show, MIME"text/plain"(), ps)
     @test occursin("PoissonSource", s)
@@ -202,7 +202,7 @@ end
 @testitem "SpikeSourceArray pattern length is checked at init" tags = [:fast] setup = [Poissonsource] begin
     N, next, nsteps = 6, 4, 200
     ext = Dewdrop.SparseCSR(
-        Dewdrop.CPU(), [(i, j, 0.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N
+        Dewdrop.CPU(), [(i, j, 0.5, steps(1)) for i in 1:next for j in 1:N]; npre = next, npost = N
     )
     mk(nrows) = DewdropNetwork(
         LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0), N;
@@ -228,7 +228,7 @@ end
 @testitem "SpikeSourceArray needs one row per source" tags = [:fast] setup = [Poissonsource] begin
     N, next, nsteps = 6, 4, 10
     ext = Dewdrop.SparseCSR(
-        Dewdrop.CPU(), [(i, j, 0.5, 1) for i in 1:next for j in 1:N]; npre = next, npost = N
+        Dewdrop.CPU(), [(i, j, 0.5, steps(1)) for i in 1:next for j in 1:N]; npre = next, npost = N
     )
     start(rows; kw...) = init(
         DewdropNetwork(

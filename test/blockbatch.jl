@@ -309,7 +309,7 @@ end
 
     @testset "large multirun members keep the order of voltage jumps" begin
         N = 1000 * (10 + Threads.nthreads())                     # enough for threads of its own
-        p = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, 2, 0.1, 1)]; npre = N, npost = N))
+        p = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, 2, 0.1, steps(1))]; npre = N, npost = N))
         # Neuron 1 fires at once. Adding 0.1 twice to -70 rounds differently from adding 0.2.
         net = DewdropNetwork(_lif(), N; input = [100.0; zeros(N - 1)], tspan = (0.0, 0.2), projections = (p, p))
         own = _solve(net)
@@ -663,7 +663,7 @@ end
         # the edge 1 → 6 of the first member would end at neuron 2 of the second
         small(target, n) = DewdropNetwork(
             _lif(), 4; input = 0.3, tspan = (0.0, 20.0),
-            projection = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, target, 100.0, 1)]; npre = n, npost = n))
+            projection = Projection(DeltaSynapse(), SparseCSR(Dewdrop.CPU(), [(1, target, 100.0, steps(1))]; npre = n, npost = n))
         )
         @test_throws ArgumentError solve(batch([small(6, 8), small(2, 4)]), alg; mode = :block, progress = false)
     end
@@ -678,12 +678,12 @@ end
             CurrentSynapse(τ = 5.0), SparseCSR(Dewdrop.CPU(), edges; npre = n, npost = n); plasticity
         )
     )
-    onto1(weights) = [(i + 1, 1, w, 5) for (i, w) in pairs(weights)]
+    onto1(weights) = [(i + 1, 1, w, steps(5)) for (i, w) in pairs(weights)]
     onto1(k, w) = onto1(fill(w, k))
     # the starting weights sum to the same value, but 3 and 5 synapses may grow to 8
     bounded = [mk(6, onto1(3, 4.1), rule(0.02; wmax = 8.0)), mk(6, onto1(5, 2.46), rule(0.02; wmax = 8.0))]
     # many weak synapses count by the largest weight of the projection, which is another one in the stack
-    unbounded = [mk(1501, [onto1(1500, 1.0e-6); (1, 2, 1.0, 5)], rule(2.0e-4)), mk(6, onto1(1, 1.9), rule(2.0e-4))]
+    unbounded = [mk(1501, [onto1(1500, 1.0e-6); (1, 2, 1.0, steps(5))], rule(2.0e-4)), mk(6, onto1(1, 1.9), rule(2.0e-4))]
     # rings of one scale, whose limits are 2^20 for 2 synapses and 2^10 for 2048 weak ones
     limited = [mk(3, onto1(2, 1.0), rule(2.0^-10)), mk(2049, onto1(2048, 2.0^-10), rule(2.0^-10))]
     alike = [mk(6, onto1(3, w), rule(0.02; wmax = 8.0)) for w in (4.1, 2.3)]
@@ -1152,7 +1152,7 @@ end
 end
 
 @testitem "`:fused` needs no constructor for models of equal content" setup = [Blockbatch] begin
-    conn = SparseCSR(Dewdrop.CPU(), [(1, 1, 2.0, 1)]; npre = 1, npost = 1)
+    conn = SparseCSR(Dewdrop.CPU(), [(1, 1, 2.0, steps(1))]; npre = 1, npost = 1)
     net(levels, τ) = DewdropNetwork(_Ranged(levels), 1; input = 2.0, tspan = (0.0, 3.0), projection = Projection(CurrentSynapse(; τ), conn))
     record = (i = Trace(:Isyn; projection = 1),)
     run(x; kw...) = solve(x, FixedStep(1.0); record, progress = false, kw...)
