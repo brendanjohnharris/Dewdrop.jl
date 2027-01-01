@@ -1,0 +1,6 @@
+# Report once all jobs of the test matrix in workflows/CI.yml (3 versions, 3 systems) have uploaded
+codecov:
+  notify:
+    after_n_builds: 9
+comment:
+  after_n_builds: 9
