@@ -109,7 +109,8 @@ end
             @test size(counts, 2) == size(r.p.data, 1) == something(batch, 1)
             for b in axes(counts, 2)
                 @test counts[:, b, :] == expected
-                @test sum(counts[:, b, :]) == sum(r.p.data[b, :]) == tot
+                @test r.p.data[b, :] == vec(sum(expected; dims = 1))    # each count in its own bin
+                @test sum(r.p.data[b, :]) == tot
             end
         end
 
@@ -334,7 +335,9 @@ end
         single = solve(net, FixedStep(0.1); record).record
         members = solve(net, FixedStep(0.1); record, batch = 2).record
         for name in keys(record)
-            @test all(x -> x === only(single[name].data), members[name].data)
+            total = only(single[name].data)
+            @test total ≈ sum(input) atol = n * eps(T) * sum(abs, input)
+            @test all(isequal(total), members[name].data)
         end
     end
 end
@@ -364,7 +367,9 @@ end
         return solve!(g).record
     end
     together = run(net(0.0f0); input, batch = B)
-    @test any(together.spikes.data)
+    @test all(r -> any(!iszero, r.data), together)
+    kept = together.v.data[:, :, 1:3:end]
+    @test together.total.data ≈ dropdims(sum(kept; dims = 1); dims = 1)
     for b in 1:B
         alone = run(net(input[:, b]))
         for name in keys(record)

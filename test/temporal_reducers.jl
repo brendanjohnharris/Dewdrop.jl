@@ -184,7 +184,7 @@ end
     input = [30.0 + i + b for i in 1:4, b in 1:2]
     for batch in (1, 2)
         members = solve(net(0.0), alg; batch, input = input[:, 1:batch], record).record
-        @test any(>(0), members.d.data)
+        @test all(r -> any(>(0), r.data), members)
         @test_throws "no time axis" Dewdrop._coltimes(members.r, alg.dt, 0.0)
         for b in 1:batch
             alone = solve(net(input[:, b]), alg; record).record
