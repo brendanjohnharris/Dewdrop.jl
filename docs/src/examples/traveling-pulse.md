@@ -1,0 +1,289 @@
+```@meta
+CurrentModule = Dewdrop
+DocTestSetup = quote
+    using Dewdrop
+end
+```
+
+# A traveling pulse
+
+How fast does activity spread along a line of neurons, and when does it move in jumps?
+We simulate a pulse in the excitatory network of
+[Golomb and Ermentrout (2000)](https://doi.org/10.1088/0954-898X_11_3_304), following
+[Figs. 1 and 2(A) of their paper](https://sites.pitt.edu/~phase/bard/pubs/network11.pdf).
+
+We set the weight and delay of each connection from the distance between the two neurons,
+then measure the speed of the pulse from the spike times.
+
+```@example pulse
+using Dewdrop, Statistics, CairoMakie, Fathom
+set_theme!(fathom())
+nothing # hide
+```
+
+## 1. The neuron and the synapse
+
+Each leaky integrate-and-fire neuron ([`LIF`](@ref)) rests at 0 mV. We set the firing
+threshold to ``V_T = 1`` mV and the refractory period `tref` to 2,000 ms, longer than
+any run, so each neuron fires at most once.
+
+The membrane time constant is ``\tau_0 = 30`` ms and the resistance is ``R = 1`` GΩ.
+An incoming spike at a [`CurrentSynapse`](@ref) raises the current instantaneously
+(rise time ``\tau_1 = 0`` ms). The current then decays exponentially with time constant
+``\tau_2 = 2`` ms.
+
+```@example pulse
+τ0, τ2 = 30.0, 2.0    # ms
+VT = 1.0              # mV
+m = LIF(; τ = τ0, EL = 0.0, Vθ = VT, Vr = 0.0, R = 1.0, tref = 2000.0)
+syn = CurrentSynapse(; τ = τ2)
+nothing # hide
+```
+
+To convert the coupling strength ``g_{\mathrm{syn}}`` (mV) to a current, consider the
+membrane equation ``\tau_0\,dV/dt = -V + RI``, with voltage ``V`` in mV, time ``t`` in ms,
+and current ``I`` in pA.
+
+Golomb and Ermentrout use a current waveform of unit area (Eqs. 2–4), so the synaptic
+term in ``dV/dt`` integrates to ``g_{\mathrm{syn}}`` before we account for distance.
+Dewdrop uses an exponential of unit peak. A peak current ``G`` (pA) gives an area of
+``G\tau_2`` under the current, so ``g_{\mathrm{syn}} = R G \tau_2/\tau_0``.
+
+```@example pulse
+peak_current(gsyn) = gsyn * τ0 / (m.R * τ2)
+G = peak_current(10 * VT)
+```
+
+The coupling ``g_{\mathrm{syn}}/V_T = 10`` in Fig. 1 gives ``G = 150`` pA.
+
+## 2. Weights and delays along the line
+
+Connection strength falls by a factor of ``e`` over one synaptic footprint length
+``\sigma`` (Eq. 5). We place ``\rho = 50`` neurons per footprint, spaced
+``\Delta x = \sigma/\rho`` apart. Neuron `i` is at position ``x_i = i\,\Delta x``.
+Replacing the integral in Eq. 3 by a sum gives the weight (pA) from neuron `i` to neuron `j`,
+
+```math
+G\,\Delta x\,\frac{e^{-|x_i-x_j|/\sigma}}{2\sigma}.
+```
+
+We measure distance `d` in units of ``\sigma`` and axonal conduction speed `c` in
+``\sigma``/ms. The delay (ms) is the sum of a fixed delay ``\tau_d`` and the travel
+time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 5`, and ``\tau_d = 10`` ms.
+
+Build a [`SparseCSR`](@ref) on the [`CPU`](@ref) from `(source, target, weight, delay)`
+tuples. We connect each neuron to its neighbors within ``10\sigma`` on either side.
+
+```@example pulse
+function connections(N, ρ; G, τd, c = Inf)
+    radius = 10ρ
+    edges = Tuple{Int, Int, Float64, Float64}[]
+    sizehint!(edges, 2 * radius * N)
+    for i in 1:N, j in max(1, i - radius):min(N, i + radius)
+        i == j && continue
+        d = abs(i - j) / ρ
+        push!(edges, (i, j, G * exp(-d) / (2ρ), τd + d / c))
+    end
+    SparseCSR(CPU(), edges; npre = N, npost = N)
+end
+
+N, ρ = 5000, 50
+conn10 = connections(N, ρ; G, τd = 10, c = 5)
+length(conn10.weight)
+```
+
+Each neuron has up to 500 targets on each side, with fewer near the ends of the line.
+
+## 3. Starting the pulse
+
+Golomb and Ermentrout inject current over at least one footprint length at the left end
+of the line. We start the first 100 neurons (two footprint lengths) above threshold by
+passing their initial voltages `v0` to [`solve`](@ref).
+
+A [`Projection`](@ref) pairs the synapse with the connections in the [`DewdropNetwork`](@ref).
+We run for `T = 1100` ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
+recording, [`raster`](@ref) gives a time (ms) and a neuron index for each spike. We store
+each time at the corresponding index, leaving `NaN` for neurons that never fire.
+
+```@example pulse
+function pulse(conn; dt = 0.1, T = 1100.0)
+    N = conn.npre
+    v0 = zeros(N)
+    v0[1:2ρ] .= 2VT
+    proj = Projection(syn, conn)
+    prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, T), projection = proj)
+    sol = solve(prob, FixedStep(dt); v0, record = (spikes = Spikes(),))
+    t, ids = raster(sol)
+    times = fill(NaN, N)
+    times[ids] .= t
+    return times
+end
+
+t10 = pulse(conn10)
+count(isfinite, t10)
+```
+
+The first 100 neurons fire together at 0.1 ms and excite their neighbors. All 5,000
+neurons fire, so the pulse reaches the right end of the line.
+
+## 4. Continuous and lurching pulses
+
+For this coupling, the paper gives a critical delay of 11.15 ms. Increase ``\tau_d``
+from 10 ms (a) to 12 ms (b), keeping the time step at 0.1 ms. As in Fig. 1, plot every
+fifth neuron over the last ten footprint lengths. We shift the time windows to account
+for the different starting stimulus.
+
+```@example pulse
+conn12 = connections(N, ρ; G, τd = 12, c = 5)
+t12 = pulse(conn12)
+neurons = 4500:5:5000
+
+fig = TwoPanel()
+for (i, τd, t, start) in ((1, 10, t10, 755), (2, 12, t12, 915))
+    ax = Axis(fig[1, i]; title = "Fixed delay $τd ms", xlabel = "Time (ms)",
+              ylabel = "Position x/σ", limits = (start, start + 120, 90, 100))
+    scatter!(ax, t[neurons], neurons ./ ρ; markersize = 4)
+end
+addlabels!(fig)
+fig
+```
+
+At 10 ms the spikes fall along a straight line (a). The pulse is *continuous*, traveling
+at constant speed. At 12 ms the pulse *lurches* (b). Neighboring neurons fire in quick
+succession, with a pause between groups.
+
+To check that the pauses persist at a finer time step, repeat (b) at 0.05 ms. Measure the
+longest interval (ms) between spikes of adjacent neurons, including those omitted from the plot.
+
+```@example pulse
+t12fine = pulse(conn12; dt = 0.05)
+longest_gap(t) = maximum(diff(t[4500:5000]))
+round.(longest_gap.((t10, t12, t12fine)); digits = 2)
+```
+
+The longest gap grows from 0.2 to 4.8 ms as we increase the delay. At the finer step,
+the longest gap in the lurching pulse spans 113 steps (5.65 ms).
+
+## 5. Pulse velocity
+
+For a continuous pulse, the firing time increases linearly with position. With no axonal
+travel time (`c = Inf`), the velocity ``\nu_\infty`` (``\sigma``/ms) satisfies Eq. 18,
+
+```math
+\frac{(\tau_0\nu_\infty+\sigma)(\tau_2\nu_\infty+\sigma)}
+     {\tau_0\nu_\infty\sigma}
+\exp\left(\frac{\tau_d\nu_\infty}{\sigma}\right)
+= \frac{g_{\mathrm{syn}}}{2V_T}.
+```
+
+At finite `c`, the axonal travel time adds to the time per unit distance, so the pulse
+velocity ``\nu`` obeys ``1/\nu = 1/\nu_\infty + 1/c`` (Eq. 47).
+
+Fit a straight line to firing time against position away from both ends of the network.
+The slope is the time per footprint length, so its reciprocal gives ``\nu/\sigma`` (ms⁻¹).
+For the lurching pulse the fit estimates the mean speed over many groups.
+
+```@example pulse
+function speed(t, neurons)
+    x = neurons ./ ρ
+    var(x) / cov(x, t[neurons])
+end
+
+round.((speed(t10, 2500:4500), speed(t12, 2500:4500)); digits = 3)
+```
+
+The continuous pulse travels at ``0.115\sigma``/ms and the lurching pulse averages
+``0.096\sigma``/ms. Dewdrop holds the synaptic current constant within a step, increasing
+the total charge by 2.5% at `dt = 0.1` ms. We reduce the step to 0.01 ms for the remaining
+runs, bringing the excess to 0.25%.
+
+For a check, set ``g_{\mathrm{syn}}/V_T = 4`` (``G = 60`` pA), `c = Inf`, and
+``\tau_d = 0`` ms. Equation 18 becomes a quadratic with fast solution
+``\nu_\infty/\sigma = (7+\sqrt{34})/30 \approx 0.428`` ms⁻¹. Dewdrop rounds a zero
+delay up to one step. We allow 1% for the time step and neuron spacing, measuring the
+travel time over ``8\sigma`` between neurons 400 and 800.
+
+```jldoctest
+let N = 1000, ρ = 50
+    m = LIF(; τ = 30.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 2000.0)
+    edges = [(i, j, 60 * exp(-abs(i - j) / ρ) / (2ρ), 0.0)
+             for i in 1:N for j in max(1, i - 10ρ):min(N, i + 10ρ) if i != j]
+    conn = SparseCSR(CPU(), edges; npre = N, npost = N)
+    proj = Projection(CurrentSynapse(; τ = 2.0), conn)
+    prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, 50.0), projection = proj)
+    v0 = [fill(2.0, 2ρ); zeros(N - 2ρ)]
+    record = (spikes = Spikes(of = [400, 800]),)
+    sol = solve(prob, FixedStep(0.01); v0, record)
+    t, _ = raster(sol)
+    isapprox(8 / (t[2] - t[1]), (7 + sqrt(34)) / 30; rtol = 0.01)
+end
+
+# output
+true
+```
+
+## 6. Velocity against coupling strength
+
+We follow the curves for instantaneous rise (``\tau_1 = 0`` ms) in Fig. 2(A), with
+`c = Inf`. For each speed ``v = \nu/\sigma`` (ms⁻¹), solve Eq. 18 for the horizontal
+coordinate ``V_T/g_{\mathrm{syn}}``. As ``v`` increases, the curve doubles back, giving
+two speeds for the same coupling.
+
+```@example pulse
+ratio(v, τd) = τ0 * v * exp(-τd * v) / (2 * (1 + τ0 * v) * (1 + τ2 * v))
+nothing # hide
+```
+
+For the simulation points, use 1,000 neurons and the same 0.01 ms step as in the check.
+Build the connections once per delay with ``G = 1`` pA, then rescale the weights for
+each ratio `q` of threshold to coupling strength.
+
+```@example pulse
+function speeds(ratios, τd)
+    conn = connections(1000, ρ; G = 1.0, τd)
+    footprint = copy(conn.weight)
+    map(ratios) do q
+        conn.weight .= peak_current(VT / q) .* footprint
+        t = pulse(conn; dt = 0.01, T = 200.0)
+        speed(t, 350:850)
+    end
+end
+
+q0 = 0.24:0.01:0.31
+q10 = [0.01, 0.02, 0.04, 0.06, 0.08, 0.10, 0.12]
+nothing # hide
+```
+
+Solid lines denote stable pulses and dashed lines unstable pulses. Follow the fast
+branch to the right as the coupling weakens. At zero delay the pulse loses stability
+at the turn, ``v = 1/\sqrt{\tau_0\tau_2}``. At 10 ms the pulse loses stability before
+the turn, at ``v \approx 0.084`` ms⁻¹ (Eqs. 22–24).
+
+```@example pulse
+fig = OnePanel()
+ax = Axis(fig[1, 1]; xlabel = "Threshold / coupling", ylabel = "Speed ν/σ (ms⁻¹)",
+          xticks = 0:0.1:0.3, yticks = 0:0.1:0.5, limits = (0, 0.36, 0, 0.5))
+cases = ((0, q0, 1 / sqrt(τ0 * τ2)), (10, q10, 0.08384))
+for (i, (τd, q, critical)) in enumerate(cases)
+    stable = range(critical, 0.5; length = 200)
+    unstable = range(0, critical; length = 200)
+    lines!(ax, ratio.(stable, τd), stable)
+    lines!(ax, ratio.(unstable, τd), unstable; color = Cycled(i), linestyle = :dash)
+    scatter!(ax, q, speeds(q, τd); markersize = 11)
+end
+text!(ax, 0.04, 0.28; text = "10 ms")
+text!(ax, 0.30, 0.35; text = "0 ms")
+fig
+```
+
+For both delays the simulated speeds follow the fast branch, where stronger coupling
+makes the pulse travel faster. The slow branch is unstable at every coupling.
+
+## Next steps
+
+- Halve `c` in step 2 and repeat step 3. Use `speed` to check how much longer the pulse
+  takes to travel one footprint length (Eq. 47).
+- [Connectivity and spatial networks](../guide/connectivity.md) describes how Dewdrop rounds
+  delays to time steps.
+- [Neuron and synapse models](../guide/models.md#Accuracy-of-the-time-step) explains how the
+  time step affects the total synaptic charge.
