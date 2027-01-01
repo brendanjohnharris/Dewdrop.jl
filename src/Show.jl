@@ -410,6 +410,7 @@ function _builder_proj_head(s::_ProjSpec)
     kw = s.kw
     parts = String[]
     (haskey(kw, :p) && kw.p isa Number) && push!(parts, "p=$(_fmt(kw.p))")
+    (haskey(kw, :indegree) && kw.indegree isa Number) && push!(parts, "indegree=$(_fmt(kw.indegree))")
     (haskey(kw, :weight) && kw.weight isa Number) && push!(parts, "w=$(_fmt(kw.weight))")
     (haskey(kw, :delay) && kw.delay isa Number) && push!(parts, "delay=$(_fmt(kw.delay))")
     isempty(parts) || (head *= "  " * join(parts, " "))

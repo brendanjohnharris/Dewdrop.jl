@@ -109,6 +109,7 @@ FrozenDualExpSynapse
 ```@docs
 SparseCSR
 fixed_prob
+fixed_indegree
 steps
 correlate_weights
 correlate_weights!

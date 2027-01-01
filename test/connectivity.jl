@@ -172,6 +172,7 @@ end
     connect = (
         delay -> SparseCSR(Dewdrop.CPU(), [(1, 2, 1.0, delay), (2, 3, 1.0, delay)]; npre = 12, npost = 12),
         delay -> fixed_prob(Dewdrop.CPU(), 12, 12, 0.5; delay, common...),
+        delay -> fixed_indegree(Dewdrop.CPU(), 12, 12, 3; delay, common...),
         delay -> distance_prob(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), delay, common...),
         delay -> distance_fixed_count(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), count = 40, delay, common...),
     )
@@ -200,9 +201,68 @@ end
     @test calls(w -> distance_prob(Dewdrop.CPU(), pos[1:2]; kernel = near, weight = w, delay = 1.0, seed = 1)) == ([2, 3], 3)
     count3(w; kw...) = distance_fixed_count(Dewdrop.CPU(), pos[1:3]; kernel = d -> 1.0, sources = [1], targets = [2, 3], count = 2, weight = w, delay = 1.0, seed = 1)
     @test sort(first(calls(count3))) == [2, 3]
+    @test last(calls(w -> fixed_indegree(Dewdrop.CPU(), 5, 4, 3; weight = w, delay = 1.0, seed = 1))) == 6
     # sources that cannot be indexed still do for the older rules
     any_sources = (i for i in 1:2)
     @test distance_fixed_count(Dewdrop.CPU(), pos; kernel = near, sources = any_sources, targets = 3:3, count = 1, weight = 1.0, delay = 1.0, seed = 1).src == [2]
+end
+
+@testitem "a fixed number of inputs per neuron" tags = [:fast] setup = [Connectivity] begin
+    connect(k; npre = 40, npost = 30, weight = 1.0, delay = 1.5, seed = 1, kw...) =
+        fixed_indegree(Dewdrop.CPU(), npre, npost, k; weight, delay, seed, kw...)
+    inputs(c, post) = c.src[c.post .== post]
+    for k in (0, 1, 7, 39, 40), repeats in (false, true)
+        c = connect(k; allow_self = true, allow_repeats = repeats)
+        @test all(p -> length(inputs(c, p)) == k, 1:30)
+        @test repeats || all(p -> allunique(inputs(c, p)), 1:30)
+        @test issorted(zip(c.src, c.post)) && extrema(c.src; init = (1, 1)) ⊆ 1:40
+    end
+    # `k` may be the float of a product, but not a fraction of a connection
+    @test connect(0.1 * 40).src == connect(4).src
+    @test_throws "whole number" connect(4.5)
+    @test_throws "whole number" connect(-1)
+
+    # a neuron skips itself unless told otherwise, and still gets all its inputs
+    for repeats in (false, true)
+        c = connect(39; npost = 40, allow_repeats = repeats)
+        @test !any(c.src .== c.post) && all(p -> length(inputs(c, p)) == 39, 1:40)
+    end
+    @test all(p -> sort(inputs(connect(39; npost = 40), p)) == setdiff(1:40, p), 1:40)
+    @test any(c -> any(c.src .== c.post), (connect(20; npost = 40, allow_self = true),))
+    @test_throws "only 39 possible sources" connect(40; npost = 40)
+    @test_throws "allow_repeats = true" connect(41)
+    @test all(p -> length(inputs(connect(100; allow_repeats = true), p)) == 100, 1:30)
+    @test_throws "has only 0 possible sources" connect(1; sources = Int[])
+    @test_throws r"only 0 possible sources$" connect(1; sources = [7], targets = 7:7, allow_repeats = true)
+    @test_throws "only 39 possible sources" connect(typemax(Int))                     # before any memory is set aside
+    @test Dewdrop.nedges(connect(1; targets = Int[])) == Dewdrop.nedges(connect(0; sources = Int[])) == 0
+    for twice in ((; sources = [3, 3]), (; targets = [5, 5]))
+        @test_throws "a neuron at most once" connect(1; twice...)
+    end
+
+    # the same seed gives the same connections, whatever the other targets are
+    a, b = connect(5), connect(5; targets = 11:20)
+    @test a.src == connect(5).src && a.src != connect(5; seed = 2).src
+    @test all(p -> inputs(a, p) == inputs(b, p), 11:20) && isempty(inputs(b, 21))
+    # sets of neurons, in ranges or lists
+    for sources in (21:30, [3, 9, 27, 28, 33, 34])
+        c = connect(4; sources, targets = 5:9, npost = 40)
+        @test issubset(c.src, sources) && sort(unique(c.post)) == 5:9 && !any(c.src .== c.post)
+    end
+    # weights and delays follow the source, and indices can be narrow
+    c = connect(6; weight = pre -> pre ≤ 20 ? 0.5f0 : -2.0f0, delay = pre -> steps(pre), index_type = Int32)
+    @test c.weight == [s ≤ 20 ? 0.5f0 : -2.0f0 for s in c.src] && c.delay == c.src
+    @test eltype(c.weight) === Float32 && eltype(c.post) === eltype(c.delay) === Int32
+
+    # each source is drawn equally often: 20,000 draws of 40 sources, within 5 standard deviations
+    for repeats in (false, true)
+        n = connect(10; npost = 2000, seed = 3, allow_self = true, allow_repeats = repeats)
+        times = [count(==(s), n.src) for s in 1:40]
+        @test all(x -> abs(x - 500) < 5 * sqrt(500), times)
+        # with repeats, a pair of draws agrees with probability 1/40
+        same = sum(p -> 10 - length(unique(inputs(n, p))), 1:2000)
+        @test repeats ? 1800 < same < 2400 : same == 0
+    end
 end
 
 @testitem "correlate_weights! rejects edges outside `targets`" tags = [:fast] setup = [Connectivity] begin
@@ -218,6 +278,7 @@ end
         pos = line_positions(12)
         build = (
             delay -> fixed_prob(Dewdrop.CPU(), 12, 12, 0.5; weight = 1.0, delay, seed = UInt64(1)),
+            delay -> fixed_indegree(Dewdrop.CPU(), 12, 12, 5; weight = 1.0, delay, seed = UInt64(1)),
             delay -> distance_prob(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), weight = 1.0, delay, seed = UInt64(1)),
             delay -> distance_fixed_count(Dewdrop.CPU(), pos; kernel = box_kernel(5.0), count = 40, weight = 1.0, delay, seed = UInt64(1)),
         )

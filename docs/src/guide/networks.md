@@ -63,6 +63,7 @@ targets the whole network (`src => :all`). Connectivity is chosen by which keywo
 | keyword | connectivity | notes |
 |---|---|---|
 | `p` | [`fixed_prob`](@ref) | each source--target pair connected with probability `p` |
+| `indegree` | [`fixed_indegree`](@ref) | each target gets exactly `indegree` inputs; with `allow_repeats = true`, a pair can connect more than once |
 | `kernel` | [`distance_prob`](@ref) | distance-dependent probability; needs population `positions` |
 | `kernel` + `count` | [`distance_fixed_count`](@ref) | exactly `count` distance-weighted edges in total |
 | `connectivity` | prebuilt | a [`SparseCSR`](@ref) over the flat indices of the whole network, every edge from `src` to `dst` |

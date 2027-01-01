@@ -118,12 +118,14 @@ _registry(nb::NetworkBuilder) = _registry(nb.names, nb.sizes)
 
 """
     project!(nb, src => dst, synapse; p, weight, delay, seed, allow_self=false, plasticity=nothing) -> nb
+    project!(nb, src => dst, synapse; indegree, allow_repeats=false, weight, delay, seed, …) -> nb
     project!(nb, src, synapse; …) -> nb
 
 Add a projection from subpopulation `src` onto `dst` (a `src => dst` pair of subpop names; the
-single-symbol form targets the whole network, `src => :all`). Connectivity is `fixed_prob` with
-probability `p` by default, `distance_prob` if a `kernel` is given (using the populations'
-`positions`), or a prebuilt `connectivity`: an `N × N` [`SparseCSR`](@ref) over the flat indices of the
+single-symbol form targets the whole network, `src => :all`). Connectivity is [`fixed_prob`](@ref) with
+probability `p`; [`fixed_indegree`](@ref) with exactly `indegree` inputs from `src` for each neuron of `dst`;
+[`distance_prob`](@ref) if a `kernel` is given (using the populations' `positions`), or
+[`distance_fixed_count`](@ref) with a `count` beside it; or a prebuilt `connectivity`: an `N × N` [`SparseCSR`](@ref) over the flat indices of the
 whole network, every edge from `src` to `dst`. `weight`/`delay` may be scalars or per-source functions
 of the presynaptic index; `delay` is a physical time in **milliseconds** (resolved to integer steps at
 the solve `dt`), or use `steps(n)` for an explicit step count. An optional `adjust = conn -> …` hook
@@ -144,7 +146,8 @@ end
 # `_build_projection` reads these as plain fields, so a missing one would otherwise surface as
 # `type NamedTuple has no field weight` at `build` time, far from the offending call.
 const _PROJ_KWARGS = (
-    :p, :weight, :delay, :seed, :connectivity, :kernel, :count, :allow_self, :period, :adjust, :index_type,
+    :p, :indegree, :weight, :delay, :seed, :connectivity, :kernel, :count, :allow_self, :allow_repeats, :period,
+    :adjust, :index_type,
 )
 
 function _check_projkw(kw::NamedTuple, pair)
@@ -159,16 +162,29 @@ function _check_projkw(kw::NamedTuple, pair)
         )
     )
     _given(k) = haskey(kw, k) && getfield(kw, k) !== nothing
+    _given(:indegree) && any(_given, (:p, :kernel, :count, :connectivity)) && throw(
+        ArgumentError(
+            "project!(:$(pair.first) => :$(pair.second), …) got `indegree` and " *
+                join(("`$k`" for k in (:p, :kernel, :count, :connectivity) if _given(k)), ", ", " and ") *
+                ", which set the connections in different ways; give one"
+        )
+    )
+    get(kw, :allow_repeats, false) === true && !_given(:indegree) && throw(
+        ArgumentError(
+            "project!(:$(pair.first) => :$(pair.second), …): only `indegree` can connect a pair more than once, " *
+                "so `allow_repeats = true` needs it"
+        )
+    )
     _given(:connectivity) && return nothing                    # prebuilt: nothing else is read
-    needed = _given(:kernel) ? (:weight, :delay, :seed) : (:p, :weight, :delay, :seed)
-    missing_kw = filter(k -> !haskey(kw, k), needed)
+    needed = _given(:kernel) || _given(:indegree) ? (:weight, :delay, :seed) : (:p, :weight, :delay, :seed)
+    missing_kw = filter(!_given, needed)
     isempty(missing_kw) || throw(
         ArgumentError(
             "project!(:$(pair.first) => :$(pair.second), …) is missing " *
                 join(("`$k`" for k in missing_kw), ", ", " and ") *
                 (
                 _given(:kernel) ? " (a `kernel` projection needs `weight`, `delay` and `seed`)" :
-                    " (pass `p` for fixed-probability wiring, `kernel` for distance-dependent, or `connectivity` for a prebuilt connectome)"
+                    " (pass `p` for fixed-probability wiring, `indegree` for a fixed number of inputs, `kernel` for distance-dependent, or `connectivity` for a prebuilt connectome)"
             )
         )
     )
@@ -420,6 +436,12 @@ function _build_projection(spec::_ProjSpec, reg::NamedTuple, positions, arch, N:
                 period = get(kw, :period, nothing), sources = sources, targets = targets, index_type = it
             )
         end
+    elseif haskey(kw, :indegree) && kw.indegree !== nothing
+        fixed_indegree(
+            CPU(), N, N, kw.indegree; weight = kw.weight, delay = kw.delay, seed = kw.seed,
+            allow_self = get(kw, :allow_self, false), allow_repeats = something(get(kw, :allow_repeats, nothing), false),
+            sources = sources, targets = targets, index_type = it
+        )
     else
         fixed_prob(
             CPU(), N, N, kw.p; weight = kw.weight, delay = kw.delay, seed = kw.seed,

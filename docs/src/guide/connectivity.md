@@ -6,7 +6,7 @@ CurrentModule = Dewdrop
 
 A connectome maps presynaptic spikes onto postsynaptic targets. Dewdrop stores it as a single
 sparse type, [`SparseCSR`](@ref), and gives you constructors that build one from a rule: a fixed
-edge probability, or a distance kernel over neuron positions. Each edge carries its own weight and
+edge probability, a fixed number of inputs per neuron, or a distance kernel over neuron positions. Each edge carries its own weight and
 its own conduction delay, so heterogeneous wiring costs the same per-step traffic as a uniform one.
 
 Connectivity is usually reached through `project!(...)` in the [builder](networks.md); the
@@ -57,6 +57,19 @@ conn = fixed_prob(CPU(), 1000, 1000, 0.05; weight = w, delay = 1.0, seed = 0x1)
 `sources` and `targets` restrict the presynaptic and postsynaptic sets (contiguous global-index
 ranges), which is how a named-subpopulation projection such as `:E => :I` is wired; flat `pre`/`post`
 indices stay absolute. `allow_self = false` drops self-edges.
+
+## A fixed number of inputs: `fixed_indegree`
+
+With [`fixed_prob`](@ref) the number of inputs varies from neuron to neuron. [`fixed_indegree`](@ref) instead gives
+every target exactly `k` inputs, drawn at random from the sources:
+
+```julia
+conn = fixed_indegree(CPU(), 1000, 1000, 20; weight = 0.5, delay = 1.5, seed = 0x1234)
+```
+
+A neuron draws each source at most once, so `k` cannot exceed the number of sources. `allow_repeats = true` draws
+every input independently, so that a source can connect to the same neuron more than once; their weights add up. In
+the builder, pass `indegree = k` to [`project!`](@ref) in place of `p`.
 
 ## Positions and kernels
 

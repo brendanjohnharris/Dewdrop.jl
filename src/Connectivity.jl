@@ -317,8 +317,8 @@ named-subpopulation projections, e.g. `:E => :I`); flat `pre` / `post` indices s
 absolute (`1:npre` / `1:npost`). Returns a [`SparseCSR`](@ref).
 
 !!! note "`allow_self` defaults to `true` here"
-    [`distance_prob`](@ref) and [`distance_fixed_count`](@ref) default to `false` instead, and
-    [`project!`](@ref) passes `false` to all three unless told otherwise. So a bare `fixed_prob` call is
+    [`fixed_indegree`](@ref), [`distance_prob`](@ref), and [`distance_fixed_count`](@ref) default to `false`
+    instead, and [`project!`](@ref) passes `false` to all four unless told otherwise. So a bare `fixed_prob` call is
     the one place autapses appear by default; pass `allow_self = false` to match the others.
 """
 function fixed_prob(
@@ -363,3 +363,61 @@ function fixed_prob(
     return _csr(identity, arch, edges; npre, npost, index_type)
 end
 export fixed_prob
+
+"""
+    fixed_indegree(arch, npre, npost, k; weight, delay, seed, allow_self=false, allow_repeats=false, sources=1:npre, targets=1:npost)
+
+Random connectivity in which every target receives exactly `k` connections, from sources drawn with equal
+probability. The number of targets of each source still varies. By default the `k` sources of a target all
+differ. With `allow_repeats = true` they are drawn independently, so that a source can connect to the same target
+more than once, and `k` can exceed the number of sources. The weights of such connections add up; under
+[`STDP`](@ref), each of them learns on its own.
+
+The draws of a target depend only on `seed` and the index of the target. `weight`, `delay`, `sources`, and
+`targets` are as in [`fixed_prob`](@ref), which instead draws each connection on its own. Returns a
+[`SparseCSR`](@ref).
+"""
+function fixed_indegree(
+        arch::AbstractArchitecture, npre::Integer, npost::Integer, k::Real;
+        weight, delay, seed::Integer, allow_self::Bool = false, allow_repeats::Bool = false,
+        sources = 1:npre, targets = 1:npost, index_type::Type = Int,
+    )
+    isinteger(k) && k ≥ 0 || throw(ArgumentError("fixed_indegree: the number of inputs k must be a whole number, 0 or more (got $k)"))
+    k = Int(k)                                                 # a product such as `0.1 * 8000` is a float
+    allunique(sources) && allunique(targets) ||
+        throw(ArgumentError("fixed_indegree: `sources` and `targets` must each name a neuron at most once"))
+    (k == 0 || isempty(targets)) && return _empty_csr(arch, npre, npost; index_type)
+    n_sources = length(sources)
+    possible(post) = n_sources - (!allow_self && post in sources)
+    for post in targets
+        n = possible(post)
+        n ≥ (allow_repeats ? 1 : k) || throw(
+            ArgumentError(
+                "fixed_indegree: each target needs k = $k inputs, but neuron $post has only $n possible sources" *
+                    (allow_repeats || n == 0 ? "" : "; lower k, or pass `allow_repeats = true`")
+            )
+        )
+    end
+    of_source = SourceValues(weight, delay, sources)
+    edges = _edge_list(of_source)
+    sizehint!(edges, k * length(targets))
+    drawable = map(of_source, sources)                         # a function of the source is called once for each
+    dseed = domain_seed(seed, DOMAIN_INDEGREE)
+    drawn = zeros(Int, n_sources)                              # the last target that drew each source
+    for (j, post) in enumerate(targets)
+        n = possible(post)
+        self = n == n_sources ? nothing : findfirst(==(post), sources)
+        # Without repeats, this is Floyd's algorithm: draw from a range that grows to `n`, and take its
+        # new end in place of a source drawn before. All sets of `k` sources are equally likely.
+        for i in 1:k
+            top = allow_repeats ? n : n - k + i
+            s = min(floor(Int, draw_uniform(Float64, dseed, i, post) * top) + 1, top)
+            !allow_repeats && drawn[s] == j && (s = top)
+            drawn[s] = j
+            s += self !== nothing && s ≥ self                  # step over the target itself
+            push!(edges, (Int(sources[s]), Int(post), drawable[s]...))
+        end
+    end
+    return _csr(identity, arch, edges; npre, npost, index_type)
+end
+export fixed_indegree
