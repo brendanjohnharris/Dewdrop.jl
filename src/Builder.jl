@@ -166,6 +166,7 @@ function project!(
         weight = nothing, delay = nothing, seed = nothing, index_type = nothing,
         plasticity = nothing, adjust = nothing, kw...
     )
+    _check_plasticity(_project_call(pair), plasticity)
     rule = _connection_rule(pair, rule; kw...)
     if rule isa AbstractConnectivity
         _reject_options(
@@ -289,6 +290,7 @@ function drive!(
         rate = nothing, n_ext = nothing, spikes = nothing, weight = nothing, delay = nothing, seed = nothing,
         fire_seed = nothing, plasticity = nothing, adjust = nothing, index_type = nothing, p = nothing
     )
+    _check_plasticity("drive!", plasticity)
     p === nothing || throw(ArgumentError("drive! got a rule and `p`. Omit `p` or pass only `p` for fixed probability."))
     connections isa _DistanceRule && throw(
         ArgumentError(
@@ -319,10 +321,21 @@ function drive!(
     push!(nb.projspecs, _SourceSpec(target, synapse, connections, args, adjust, plasticity, Int(n_ext), firing))
     return nb
 end
-drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel; p::Real, kw...) =
-    drive!(nb, target, synapse, FixedProbability(p); kw...)
+function drive!(nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel; p = nothing, plasticity = nothing, kw...)
+    _check_plasticity("drive!", plasticity)
+    p isa Real || throw(ArgumentError("drive! needs connections. Pass the probability `p`, or a rule such as FixedIndegree(k) as the fourth argument."))
+    return drive!(nb, target, synapse, FixedProbability(p); plasticity, kw...)
+end
 drive!(::NetworkBuilder, ::Symbol, ::AbstractSynapseModel, rule::AbstractPlasticityRule; kw...) =
     throw(ArgumentError("drive! got $(nameof(typeof(rule))) as the connection rule. Pass it as `plasticity` and choose connections with `p` or a rule such as FixedIndegree(k)."))
+
+_check_plasticity(call, ::Union{Nothing, AbstractPlasticityRule}) = nothing
+_check_plasticity(call, rule) = throw(
+    ArgumentError(
+        "$call got $(nameof(typeof(rule))) for `plasticity`. Use STDP, STD, or nothing." *
+            (rule isa AbstractConnectionRule ? " Pass the rule for the connections as the fourth argument." : "")
+    )
+)
 
 """
     drive!(nb, target, synapse, stimulus) -> nb
