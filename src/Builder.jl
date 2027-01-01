@@ -142,8 +142,9 @@ single-symbol form targets the whole network, `src => :all`). Connectivity is [`
 probability `p`; [`fixed_indegree`](@ref) with exactly `indegree` inputs from `src` for each neuron of `dst`;
 [`distance_prob`](@ref) if a `kernel` is given (using the populations' `positions`), or
 [`distance_fixed_count`](@ref) with a `count` beside it; or a prebuilt `connectivity`: an `N × N` [`SparseCSR`](@ref) over the flat indices of the
-whole network, every edge from `src` to `dst`. `weight`/`delay` may be scalars or per-source functions
-of the presynaptic index; `delay` is a physical time in **milliseconds** (resolved to integer steps at
+whole network, every edge from `src` to `dst`. `weight` and `delay` are numbers, functions `f(pre)` or
+`f(pre, post)` of indices in the whole network, or, with a `kernel`, functions of the distance
+([`by_distance`](@ref)); `delay` is a physical time in **milliseconds** (resolved to integer steps at
 the solve `dt`), or use `steps(n)` for an explicit step count. An optional `adjust = conn -> …` hook
 runs over the materialized connectivity (e.g. to rescale/correlate weights), or over a copy of a prebuilt
 `connectivity`. (Named `project!` rather than `connect!` to avoid clashing with `Observables.connect!`,
@@ -246,6 +247,9 @@ function drive!(
         nb::NetworkBuilder, target::Symbol, synapse::AbstractSynapseModel;
         rate, n_ext::Integer, p::Real, weight = 1.0, delay = 1.0, seed = nothing,
         fire_seed = nothing, adjust = nothing, index_type::Type = Int
+    )
+    any(x -> x isa _ByDistance, (weight, delay)) && throw(
+        ArgumentError("drive! cannot use `by_distance` because virtual sources have no positions. Use a number, `f(pre)` or `f(pre, post)`.")
     )
     seed === nothing && (seed = _drive_seed(count(s -> s isa _SourceSpec, nb.projspecs)))
     push!(

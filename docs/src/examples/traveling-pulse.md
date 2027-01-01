@@ -71,20 +71,16 @@ We measure distance `d` in units of ``\sigma`` and axonal conduction speed `c` i
 ``\sigma``/ms. The delay (ms) is the sum of a fixed delay ``\tau_d`` and the travel
 time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 5`, and ``\tau_d = 10`` ms.
 
-Build a [`SparseCSR`](@ref) on the [`CPU`](@ref) from `(source, target, weight, delay)`
-tuples. We connect each neuron to its neighbors within ``10\sigma`` on either side.
+Place the neurons with [`line_positions`](@ref) and connect them on the [`CPU`](@ref) with
+[`distance_prob`](@ref). The [`box_kernel`](@ref) connects every pair within ``10\sigma``, and
+[`by_distance`](@ref) computes the weight and the delay of each connection from the distance.
 
 ```@example pulse
 function connections(N, ρ; G, τd, c = Inf)
-    radius = 10ρ
-    edges = Tuple{Int, Int, Float64, Float64}[]
-    sizehint!(edges, 2 * radius * N)
-    for i in 1:N, j in max(1, i - radius):min(N, i + radius)
-        i == j && continue
-        d = abs(i - j) / ρ
-        push!(edges, (i, j, G * exp(-d) / (2ρ), τd + d / c))
-    end
-    SparseCSR(CPU(), edges; npre = N, npost = N)
+    kernel = box_kernel(10 + 0.5 / ρ)    # Cut off halfway between two neurons
+    weight = by_distance(d -> G * exp(-d) / (2ρ))
+    delay = by_distance(d -> τd + d / c)
+    return distance_prob(CPU(), line_positions(N; spacing = 1 / ρ); kernel, weight, delay, seed = 1)
 end
 
 N, ρ = 5000, 50
@@ -93,6 +89,7 @@ length(conn10.weight)
 ```
 
 Each neuron has up to 500 targets on each side, with fewer near the ends of the line.
+The kernel gives a probability of 0 or 1, so the `seed` has no effect here.
 
 ## 3. Starting the pulse
 
@@ -206,9 +203,9 @@ travel time over ``8\sigma`` between neurons 400 and 800.
 ```jldoctest
 let N = 1000, ρ = 50
     m = LIF(; τ = 30.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 2000.0)
-    edges = [(i, j, 60 * exp(-abs(i - j) / ρ) / (2ρ), 0.0)
-             for i in 1:N for j in max(1, i - 10ρ):min(N, i + 10ρ) if i != j]
-    conn = SparseCSR(CPU(), edges; npre = N, npost = N)
+    conn = distance_prob(CPU(), line_positions(N; spacing = 1 / ρ);
+                         kernel = box_kernel(10 + 0.5 / ρ), seed = 1, delay = 0.0,
+                         weight = by_distance(d -> 60 * exp(-d) / (2ρ)))
     proj = Projection(CurrentSynapse(; τ = 2.0), conn)
     prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, 50.0), projection = proj)
     v0 = [fill(2.0, 2ρ); zeros(N - 2ρ)]

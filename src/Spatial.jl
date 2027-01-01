@@ -59,9 +59,70 @@ end
 # and any other kernel gets the plain number.
 function _takes_length(kernel)
     unit = _unit(Val(:μm))
-    unit === nothing || applicable(kernel, 1.0) || !applicable(kernel, 1.0 * unit) || return d -> kernel(d * unit)
+    f = _innermost(kernel)
+    unit === nothing || applicable(f, 1.0) || !applicable(f, 1.0 * unit) || return d -> kernel(d * unit)
     return kernel
 end
+
+struct _ByDistance{F, P, L}
+    f::F
+    positions::P
+    period::L
+end
+"""
+    by_distance(f)
+    by_distance(f, positions; period = nothing)
+
+Set a `weight` or `delay` from the distance `d` between the two neurons. [`distance_prob`](@ref)
+and [`distance_fixed_count`](@ref) supply the positions and periodic boundaries of the kernel.
+For [`fixed_prob`](@ref) and [`fixed_indegree`](@ref), supply one vector of coordinate tuples
+indexed by both `pre` and `post`, and optionally a tuple of box lengths `period`.
+
+Dewdrop calls `f(d)` once per connection in the order described in [`fixed_prob`](@ref).
+The distance is a plain number, in μm for positions with units. A function that requires
+`d::Unitful.Length` gets a quantity in μm.
+
+```julia
+using Dewdrop, Unitful
+pos = line_positions(10; spacing = 50u"μm")
+lag(d::Unitful.Length) = 1u"ms" + d / 0.3u"m/s"
+conn = distance_prob(CPU(), pos; kernel = box_kernel(0.2u"mm"),
+                     weight = 0.1u"mV", delay = by_distance(lag), seed = 1)
+```
+"""
+by_distance(f, positions = nothing; period = nothing) = _ByDistance(f, positions, period)
+export by_distance
+
+function _connection_value(x::_ByDistance, call, name, pre, positions, period)
+    pos, box = if positions === nothing
+        x.positions === nothing && throw(
+            ArgumentError("In $call, `$name = by_distance(f)` needs positions. Use `$name = by_distance(f, positions)`.")
+        )
+        to_length(x.positions), to_length(x.period)
+    else
+        x.positions === nothing && x.period === nothing ||
+            throw(ArgumentError("$call supplies the positions and period. Use `$name = by_distance(f)`."))
+        positions, period
+    end
+    f = _takes_length(x.f)
+    function at(i, j)
+        max(i, j) ≤ length(pos) || throw(
+            DimensionMismatch("In $call, give `$name = by_distance(f, positions)` a position for each neuron, including $(max(i, j)).")
+        )
+        a, b = pos[i], pos[j]
+        applicable(distance, a, b, box) || throw(
+            ArgumentError("In $call, give `$name = by_distance(f, positions)` coordinate tuples of equal length.")
+        )
+        box === nothing || length(box) == length(a) || throw(
+            DimensionMismatch("In $call, give `$name = by_distance(f, positions; period)` one box length per coordinate.")
+        )
+        d = distance(a, b, box)
+        applicable(f, d) || throw(ArgumentError("In $call, `$name = by_distance(f)` needs a function `f(d)` of one distance."))
+        return f(d)
+    end
+    return _PerPair(at, call)
+end
+
 # Connection kernels: distance → probability in [0, 1]
 """
     gaussian_kernel(σ; pmax=1.0)
@@ -92,24 +153,25 @@ export gaussian_kernel, exponential_kernel, box_kernel
 Distance-dependent random connectivity: each ordered `(pre, post)` pair (with `pre` in
 `sources`, `post` in `targets`) is connected with probability
 `kernel(distance(positions[pre], positions[post]))`, sampled reproducibly from the
-counter-based RNG. `weight`/`delay` may be scalars or per-source functions; `period` (a tuple
-of box side lengths) enables periodic boundaries. `sources` / `targets` restrict the
-presynaptic / postsynaptic neuron sets (for named-subpopulation projections, e.g. `:E => :I`);
-flat indices stay absolute. Returns a [`SparseCSR`](@ref). Together with
+counter-based RNG. `weight` and `delay` take numbers, `f(pre)`, or `f(pre, post)` as in
+[`fixed_prob`](@ref). Use [`by_distance(f)`](@ref by_distance) for a function of the same
+distance as the kernel. `period` (a tuple of box side lengths) enables periodic boundaries.
+`sources` and `targets` restrict the two sets of neurons. Indices stay absolute.
+Returns a [`SparseCSR`](@ref). Together with
 [`grid_positions`](@ref)/[`ring_positions`](@ref) and the kernel helpers this expresses
 distance-kernel, ring and grid topologies.
 """
 function distance_prob(
-        arch::AbstractArchitecture, positions; kernel, weight, delay,
+        arch::AbstractArchitecture, positions; kernel, weight::W, delay::D,
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
-    )
+    ) where {W, D}
     positions, period = to_length(positions), to_length(period)
     kernel = _takes_length(kernel)
     npost = length(positions)
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npost; index_type)
     dseed = domain_seed(seed, DOMAIN_DISTPROB)                         # independent of positions / other builders
-    of_source = SourceValues(weight, delay, sources)
+    of_source = SourceValues(:distance_prob, weight, delay, sources, positions, period)
     edges = _edge_list(of_source)
     for pre in sources
         w, d = of_source(pre)
@@ -120,7 +182,7 @@ function distance_prob(
             push!(edges, (Int(pre), Int(post), w, d))
         end
     end
-    return _csr(identity, arch, edges; npre = npost, npost, index_type, of_source.given)
+    return _csr(identity, arch, edges; npre = npost, npost, index_type, values = of_source)
 end
 export distance_prob
 
@@ -199,12 +261,16 @@ Gumbel-max top-k trick (`score = log p + Gumbel`, keep the top `count`), reprodu
 counter-based RNG. Unlike per-pair Bernoulli [`distance_prob`](@ref) (random edge count), this fixes
 the total exactly; the degrees of the neurons still vary. `sources`/`targets` restrict the pair set; pairs
 with zero kernel probability are never selected. O(|sources|·|targets|) time, O(count) memory.
+
+`weight`, `delay`, and `period` are as in [`distance_prob`](@ref). A function of the source
+alone runs once on the first source and once per selected pair before sorting. Functions
+of both neurons or of distance run in order of source, then target.
 """
 function distance_fixed_count(
-        arch::AbstractArchitecture, positions; kernel, count, weight, delay,
+        arch::AbstractArchitecture, positions; kernel, count, weight::W, delay::D,
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
-    )
+    ) where {W, D}
     positions, period = to_length(positions), to_length(period)
     kernel = _takes_length(kernel)
     cnt = Int(count)
@@ -231,10 +297,10 @@ function distance_fixed_count(
                 "probability; widen the kernel, enlarge `sources`/`targets`, or lower `count`"
         )
     )
-    of_source = SourceValues(weight, delay, sources)
+    of_source = SourceValues(:distance_fixed_count, weight, delay, sources, positions, period)
     edges = append!(_edge_list(of_source), ((pre, post, of_source(pre)...) for (pre, post) in zip(h.pre, h.post)))
     sort!(edges; by = e -> (e[1], e[2]))                      # CSR order (by source, then target)
     npost = length(positions)
-    return _csr(identity, arch, edges; npre = npost, npost, index_type, of_source.given)
+    return _csr(identity, arch, edges; npre = npost, npost, index_type, values = of_source)
 end
 export distance_fixed_count

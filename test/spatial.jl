@@ -166,6 +166,37 @@ end
     @test d((0.0, 0.0), (9.0, 9.0); period = (10.0, 10.0)) ≈ sqrt(2)
 end
 
+@testitem "weights and conduction delays use the distance of the kernel" tags = [:fast] begin
+    pos = [(0.0f0, 0.0f0), (3.0f0, 4.0f0), (19.0f0, 0.0f0)]
+    weight(d) = 0.5f0 * exp(-d / 3.0f0)
+    delay(d) = 1.0 + d / 0.3
+    for (period, distances) in ((nothing, (5.0f0, 19.0f0)), ((10.0f0, 10.0f0), (5.0f0, 1.0f0)))
+        edges = [(1, j, weight(d), delay(d)) for (j, d) in zip(2:3, distances)]
+        expected = SparseCSR(CPU(), edges; npre = 3, npost = 3)
+        kw = (; sources = 1:1, targets = 2:3, seed = 1)
+        spatial = (; kw..., kernel = box_kernel(20.0), period, weight = by_distance(weight), delay = by_distance(delay))
+        fixed = (; kw..., weight = by_distance(weight, pos; period), delay = by_distance(delay, pos; period))
+        for c in (
+                distance_prob(CPU(), pos; spatial...),
+                distance_fixed_count(CPU(), pos; count = 2, spatial...),
+                fixed_prob(CPU(), 3, 3, 1.0; fixed...),
+                fixed_indegree(CPU(), 3, 3, 1; fixed...),
+            )
+            @test c.src == expected.src && c.post == expected.post
+            @test c.weight == expected.weight && eltype(c.weight) === Float32
+            @test c.delay == expected.delay
+        end
+    end
+    fixed_weight(w) = fixed_prob(CPU(), 3, 3, 1; weight = w, delay = 1, seed = 1)
+    @test_throws r"fixed_prob.*weight.*by_distance\(f, positions\)" fixed_weight(by_distance(weight))
+    @test_throws r"fixed_prob.*weight.*position for each neuron" fixed_weight(by_distance(weight, pos[1:2]))
+    @test_throws r"fixed_prob.*weight.*coordinate tuples" fixed_weight(by_distance(weight, [0, 1, 2]))
+    @test_throws r"fixed_prob.*weight.*one box length" fixed_weight(by_distance(weight, pos; period = (10,)))
+    wire(d) = distance_prob(CPU(), pos; kernel = box_kernel(20.0), weight = 1, delay = d, seed = 1)
+    @test_throws r"distance_prob.*delay = by_distance\(f\)" wire(by_distance(delay, pos))
+    @test_throws r"distance_prob.*delay.*f\(d\)" wire(by_distance((i, j) -> 1))
+end
+
 # `distance_fixed_count` promises an exact total edge count, so a request the kernel and the
 # source/target sets cannot meet is an error rather than a quietly smaller connectome.
 @testitem "fixed-count connectivity refuses an unreachable count" tags = [:fast] setup = [Spatial] begin

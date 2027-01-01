@@ -489,6 +489,26 @@ end
     @test_throws "no unit for a quantity of dimension" Dewdrop.to_canonical(1u"K")
 end
 
+@testitem "weights and delays by pair or distance take units" tags = [:fast] begin
+    using Unitful
+    pos = [(0u"μm",), (0.09u"mm",), (50u"μm",)]
+    w(d::Unitful.Length) = 0.002u"V" * exp(-d / 10u"μm")
+    lag(d::Unitful.Length) = 500u"μs" + d / 0.1u"m/s"
+    period = (0.1u"mm",)
+    kw = (; sources = 1:1, targets = 2:3, seed = 1)
+    spatial = distance_prob(CPU(), pos; kernel = box_kernel(60u"μm"), period, weight = by_distance(w), delay = by_distance(lag), kw...)
+    fixed = fixed_indegree(CPU(), 3, 3, 1; weight = by_distance(identity ∘ w, pos; period), delay = by_distance(lag, pos; period), kw...)
+    wire(weight, delay) = fixed_prob(CPU(), 3, 3, 1.0; weight, delay, kw...)
+    pair = wire((i, j) -> 2u"mV" * exp(-(j == 2 ? 1 : 5)), (i, j) -> (j == 2 ? 600 : 1000) * u"μs")
+    for c in (spatial, fixed, pair)
+        @test c.weight ≈ 2 .* exp.([-1, -5])
+        @test c.delay ≈ [0.6, 1.0]
+        @test_throws "takes weights in pA" Projection(CurrentSynapse(; τ = 1.0), c)
+    end
+    @test_throws "weights mix mV and nS" wire((i, j) -> j == 2 ? 1u"mV" : 1u"nS", 1)
+    @test_throws Unitful.DimensionError wire(1, (i, j) -> j == 2 ? 1u"ms" : 1u"mV")
+end
+
 @testitem "units in less common places" setup = [UnitInputs] begin
     using Unitful
     (; N, ALG, lif, run, stimulus, WithUnits, Plain) = UnitInputs

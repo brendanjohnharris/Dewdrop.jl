@@ -126,6 +126,7 @@ random_positions
 gaussian_kernel
 exponential_kernel
 box_kernel
+by_distance
 distance_prob
 distance_fixed_count
 ```

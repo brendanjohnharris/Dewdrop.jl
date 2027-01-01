@@ -66,7 +66,7 @@ end
 An explicit synaptic delay of `n` integer time steps (units of `dt`), bypassing the default millisecond
 interpretation: e.g. `delay = steps(5)`. A bare number is a delay in milliseconds. Requires `n ≥ 1`
 (the fixed-step engine delivers in the next step, so it cannot represent a within-step delay). The delays of
-one connectome share a unit, so a `delay` function returns `steps(n)` for every neuron or for none.
+one connectome share a unit, so a `delay` function returns `steps(n)` for every connection or for none.
 """
 steps(n::Integer) = Steps(n)
 export steps
@@ -92,7 +92,7 @@ SparseCSR(arch::AbstractArchitecture, edges; kw...) = _csr(_edgedelay, arch, edg
 # Dewdrop made or took from another connectome hold such values already, and pass `identity`.
 function _csr(
         stored::F, arch::AbstractArchitecture, edges; npre::Integer, npost::Integer,
-        index_type::Type{IT} = Int, given::WeightKind = any_weight,
+        index_type::Type{IT} = Int, given::WeightKind = any_weight, values = nothing,
     ) where {F, IT <: Integer}
     Tw = isempty(edges) ? Float32 : typeof(to_weight(edges[1][3]))
     nE = length(edges)
@@ -137,6 +137,10 @@ function _csr(
         fillpos[pre] += 1
     end
 
+    if values !== nothing
+        weight, delay = _pair_values(values, src, post, weight, delay)
+        given = values.given
+    end
     return SparseCSR(
         on_architecture(arch, rowptr),
         on_architecture(arch, post),
@@ -157,25 +161,91 @@ nedges(c::SparseCSR) = length(c.post)
 _empty_csr(arch, npre, npost = npre; index_type = Int) =
     _csr(identity, arch, Tuple{Int, Int, Float32, Int}[]; npre, npost, index_type)
 
-# Called with a source, it gives the weight and the delay of the source as a connectome stores them, from numbers or
-# functions. The first source sets the two types, and whether the delays are in ms or in steps.
+# Leave a function of both indices until the edges are in CSR order.
+struct _PerPair{F}
+    f::F
+    call::Symbol
+end
+function _connection_value(x, call, name, pre, positions, period)
+    (x isa Number || (name === :delay && x isa Steps)) && return x
+    f = _innermost(x)                         # a composition itself takes any number of arguments
+    applicable(f, pre) && return x            # preserve the calls of functions that take either form
+    applicable(f, 1, 1) && return _PerPair(x, call)
+    throw(
+        ArgumentError(
+            "In $call, give `$name` as a number, `f(pre)`, or `f(pre, post)` with integer indices. " *
+                "For a function of distance, use `by_distance`."
+        )
+    )
+end
+
+# The first source sets the types of the values known at each source. A pair function leaves
+# `nothing` in the edge list, so its values take space only in the final arrays.
 mutable struct SourceValues{W, D, FW, FD}
     const weight::FW
     const delay::FD
     given::WeightKind                                          # the kind of the weights so far
 end
-_of_source(x, pre) = x isa Function ? x(pre) : x
-function SourceValues(weight, delay, sources)
-    w, d = _of_source(weight, first(sources)), _delayval(_of_source(delay, first(sources)))
-    return SourceValues{typeof(to_weight(w)), typeof(d), typeof(weight), typeof(delay)}(weight, delay, _weight_kind(w))
+_of_source(x::Union{Number, Steps}, pre) = x
+_of_source(f, pre) = f(pre)
+function _source_values(weight, delay, pre)
+    w = weight isa _PerPair ? nothing : _of_source(weight, pre)
+    d = delay isa _PerPair ? nothing : _delayval(_of_source(delay, pre))
+    return to_weight(w), d, _weight_kind(w)
+end
+function SourceValues(call, weight, delay, sources, positions = nothing, period = nothing)
+    pre = first(sources)
+    weight = _connection_value(weight, call, :weight, pre, positions, period)
+    delay = _connection_value(delay, call, :delay, pre, positions, period)
+    w, d, given = _source_values(weight, delay, pre)
+    return SourceValues{typeof(w), typeof(d), typeof(weight), typeof(delay)}(weight, delay, given)
 end
 function (values::SourceValues{W, D})(pre) where {W, D}
-    w, d = _of_source(values.weight, pre), _delayval(_of_source(values.delay, pre))
-    values.given = _join_kinds(values.given, _weight_kind(w))
+    w, d, given = _source_values(values.weight, values.delay, pre)
+    values.given = _join_kinds(values.given, given)
     _check_delay_unit(d, D <: Integer)
-    return W(to_weight(w)), d::D
+    return values.weight isa _PerPair ? nothing : W(w), d::D
 end
 _edge_list(::SourceValues{W, D}) where {W, D} = Tuple{Int, Int, W, D}[]
+
+# Start with the zero-size element type Nothing. When an integer is followed by a float, for
+# example, resume with a wider array so the loop stays specialized and no draw is repeated.
+function _fill_pairs!(f::F, a::Vector{T}, src, post, start = 1) where {F, T}
+    for e in start:length(a)
+        x = f(Int(src[e]), Int(post[e]), T)
+        U = T === Nothing ? typeof(x) : promote_type(T, typeof(x))
+        if U !== T
+            wide = copyto!(similar(a, U), 1, a, 1, e - 1)
+            wide[e] = x
+            return _fill_pairs!(f, wide, src, post, e + 1)
+        end
+        a[e] = x
+    end
+    return a
+end
+
+function _pair_values(values::SourceValues, src, post, weight, delay)
+    if values.weight isa _PerPair
+        weight = _fill_pairs!(weight, src, post) do i, j, _
+            w = values.weight.f(i, j)
+            w isa Number || throw(ArgumentError("In $(values.weight.call), `weight($i, $j)` must return a number (got $w)."))
+            values.given = _join_kinds(values.given, _weight_kind(w))
+            return to_weight(w)
+        end
+    end
+    if values.delay isa _PerPair
+        delay = _fill_pairs!(delay, src, post) do i, j, T
+            x = values.delay.f(i, j)
+            applicable(_delayval, x) || throw(
+                ArgumentError("In $(values.delay.call), `delay($i, $j)` must return a time or `steps(n)` (got $x).")
+            )
+            d = _delayval(x)
+            T === Nothing || _check_delay_unit(d, T <: Integer)
+            return d isa Integer ? eltype(src)(d) : d
+        end
+    end
+    return weight, delay
+end
 
 # The scatters index by the edge arrays under `@inbounds`, so a connectome of another size than the network's,
 # or an index outside it, would read and write out of bounds. Called once per run, at `init`.
@@ -321,13 +391,19 @@ export correlate_weights
 """
     fixed_prob(arch, npre, npost, p; weight, delay, seed, allow_self=true, sources=1:npre, targets=1:npost)
 
-Random connectivity in which each `(pre, post)` edge is present with probability `p`,
-sampled reproducibly from the counter-based RNG (so a given `seed`
-yields a fixed, copyable connectome). `weight` and `delay` may be scalars or functions of
-the presynaptic index `pre`: the latter gives excitatory/inhibitory neurons signed
-weights. `sources` / `targets` restrict the presynaptic / postsynaptic neuron sets (for
-named-subpopulation projections, e.g. `:E => :I`); flat `pre` / `post` indices stay
-absolute (`1:npre` / `1:npost`). Returns a [`SparseCSR`](@ref).
+Connect each ordered pair `(pre, post)` with probability `p`, reproducibly from `seed`.
+`sources` and `targets` restrict the two sets of neurons, as in a projection from `:E` to
+`:I`. Indices stay absolute (`1:npre` and `1:npost`). Returns a [`SparseCSR`](@ref).
+
+Each of `weight` and `delay` takes a number, a function `f(pre)` of the source, a function
+`f(pre, post)` of both neurons, or [`by_distance(f, positions)`](@ref by_distance).
+A function that accepts either number of arguments gets `pre` alone. Give delays in ms
+or use [`steps`](@ref) for every delay.
+
+All four constructors evaluate pair functions once per connection, including repeats, in
+the order of `zip(conn.src, conn.post)` with `Int` indices. Pair weights come first, then
+pair delays. Pair weights use the promoted type of the results. Source functions run before
+both, including an initial call on the first source to determine the storage type.
 
 !!! note "`allow_self` defaults to `true` here"
     [`fixed_indegree`](@ref), [`distance_prob`](@ref), and [`distance_fixed_count`](@ref) default to `false`
@@ -336,17 +412,17 @@ absolute (`1:npre` / `1:npost`). Returns a [`SparseCSR`](@ref).
 """
 function fixed_prob(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, p::Real;
-        weight, delay, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
+        weight::W, delay::D, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
         index_type::Type = Int,
-    )
+    ) where {W, D}
     pT = Float64(p)
     # unchecked, p > 1 gives `log1p(-p)` a negative argument and the sampler fails with a DomainError
     # from inside the gap draw rather than saying which argument was wrong
     0 ≤ pT ≤ 1 || throw(ArgumentError("fixed_prob: connection probability p must be in [0, 1] (got $p)"))
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npre, npost; index_type)
-    of_source = SourceValues(weight, delay, sources)
+    of_source = SourceValues(:fixed_prob, weight, delay, sources)
     edges = _edge_list(of_source)
-    pT > 0 || return _csr(identity, arch, edges; npre, npost, index_type, of_source.given)
+    pT > 0 || return _csr(identity, arch, edges; npre, npost, index_type, values = of_source)
     ntargets = length(targets)
     sizehint!(edges, ceil(Int, 1.1 * pT * length(sources) * ntargets))
     # Geometric-gap sampling: instead of testing every (pre, post) pair (O(npre·npost)), draw
@@ -373,7 +449,7 @@ function fixed_prob(
             push!(edges, (Int(pre), post, w, d))
         end
     end
-    return _csr(identity, arch, edges; npre, npost, index_type, of_source.given)
+    return _csr(identity, arch, edges; npre, npost, index_type, values = of_source)
 end
 export fixed_prob
 
@@ -392,9 +468,9 @@ The draws of a target depend only on `seed` and the index of the target. `weight
 """
 function fixed_indegree(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, k::Real;
-        weight, delay, seed::Integer, allow_self::Bool = false, replace::Bool = false,
+        weight::W, delay::D, seed::Integer, allow_self::Bool = false, replace::Bool = false,
         sources = 1:npre, targets = 1:npost, index_type::Type = Int,
-    )
+    ) where {W, D}
     isinteger(k) && k ≥ 0 || throw(ArgumentError("fixed_indegree: the number of inputs k must be a whole number, 0 or more (got $k)"))
     k = Int(k)                                                 # a product such as `0.1 * 8000` is a float
     allunique(sources) && allunique(targets) ||
@@ -411,7 +487,7 @@ function fixed_indegree(
             )
         )
     end
-    of_source = SourceValues(weight, delay, sources)
+    of_source = SourceValues(:fixed_indegree, weight, delay, sources)
     edges = _edge_list(of_source)
     sizehint!(edges, k * length(targets))
     drawable = map(of_source, sources)                         # a function of the source is called once for each
@@ -431,6 +507,6 @@ function fixed_indegree(
             push!(edges, (Int(sources[s]), Int(post), drawable[s]...))
         end
     end
-    return _csr(identity, arch, edges; npre, npost, index_type, of_source.given)
+    return _csr(identity, arch, edges; npre, npost, index_type, values = of_source)
 end
 export fixed_indegree

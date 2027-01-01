@@ -207,6 +207,93 @@ end
     @test distance_fixed_count(Dewdrop.CPU(), pos; kernel = near, sources = any_sources, targets = 3:3, count = 1, weight = 1.0, delay = 1.0, seed = 1).src == [2]
 end
 
+@testitem "weights and delays are drawn once per connection in CSR order" tags = [:fast] begin
+    using Random
+    pos = line_positions(12)
+    common = (; sources = [7, 2, 5], targets = 6:11, seed = 1, index_type = Int32)
+    rules = (
+        (w, d) -> fixed_prob(CPU(), 12, 12, 0.7; weight = w, delay = d, common...),
+        (w, d) -> fixed_indegree(CPU(), 12, 12, 5; replace = true, weight = w, delay = d, common...),
+        (w, d) -> distance_prob(CPU(), pos; kernel = box_kernel(4.0), weight = w, delay = d, common...),
+        (w, d) -> distance_fixed_count(CPU(), pos; kernel = box_kernel(4.0), count = 6, weight = w, delay = d, common...),
+    )
+    for connect in rules
+        rng = Xoshiro(4)
+        calls = Tuple{Int, Int}[]
+        w(i::Int, j::Int) = i - j + rand(rng, Float32)
+        d(i, j) = (push!(calls, (i, j)); steps(i + j + rand(rng, 1:10)))
+        c = connect(w, d)
+        base = connect(1, 1)
+        @test calls == collect(zip(base.src, base.post)) == collect(zip(c.src, c.post))
+        @test eltype(c.weight) === Float32 && eltype(c.delay) === Int32
+        expected = Xoshiro(4)
+        @test c.weight == [i - j + rand(expected, Float32) for (i, j) in calls]
+        @test c.delay == [i + j + rand(expected, 1:10) for (i, j) in calls]
+        @test rand(rng) == rand(expected)
+        a = connect(i -> 2i, (i, j) -> i / j)
+        b = connect((i, j) -> i / j, i -> steps(i))
+        @test a.delay == b.weight == c.src ./ c.post
+        @test a.weight == 2 .* c.src && b.delay == c.src
+    end
+    never(i, j) = error("no connection")
+    kw = (; weight = never, delay = never, seed = 1)
+    @test isempty(fixed_prob(CPU(), 2, 3, 0.0; kw...).post)
+    @test isempty(fixed_indegree(CPU(), 0, 3, 0; kw...).post)
+    @test isempty(distance_prob(CPU(), pos; kernel = box_kernel(0.0), kw...).post)
+    @test isempty(distance_fixed_count(CPU(), pos; kernel = box_kernel(1.0), count = 0, kw...).post)
+end
+
+@testitem "the signature of a weight or delay decides which indices it gets" tags = [:fast] begin
+    struct Scale
+        factor::Float32
+    end
+    (s::Scale)(i) = i * s.factor
+    (s::Scale)(i, j) = error("the source method comes first")
+    struct Lag end
+    (::Lag)(i, j) = abs(i - j)
+    wire(w, d) = fixed_prob(CPU(), 2, 3, 1.0; weight = w, delay = d, seed = 1)
+    c = wire(Scale(2.0f0), steps ∘ ((i, j) -> i + j))
+    @test c.weight == 2 .* c.src && c.delay == c.src .+ c.post
+    v = wire((args...) -> length(args), Lag())
+    @test v.delay == abs.(c.src .- c.post) && all(==(1), v.weight)
+    mixed(i, j) = j == 1 ? 2 : 0.25f0
+    m = wire(mixed, mixed)
+    @test m.weight == m.delay == [2, 0.25, 0.25, 2, 0.25, 0.25]
+    @test eltype(m.weight) === Float32 && eltype(m.delay) === Float64
+    @test_throws r"fixed_prob.*weight.*f\(pre, post\)" wire((i, j, k) -> 1, 1.0)
+    @test_throws r"fixed_prob.*weight.*f\(pre\)" wire([1, 2], 1.0)
+    @test_throws r"fixed_prob.*delay.*f\(pre, post\)" wire(1.0, () -> 1)
+    @test_throws r"fixed_prob.*weight.*number" wire((i, j) -> nothing, 1.0)
+    @test_throws r"fixed_prob.*delay.*steps" wire(1.0, (i, j) -> nothing)
+    for (a, b) in ((steps(2), 1), (1, steps(2)))
+        @test_throws "delays mix milliseconds and `steps(n)`" wire(1, (i, j) -> j == 1 ? a : b)
+    end
+    for bad in (-1, Inf, NaN)
+        @test_throws "a delay must be a finite time" wire(1, (i, j) -> j == 1 ? 1 : bad)
+    end
+end
+
+@testitem "allocations for 40,000 connections with mixed weight types" tags = [:fast] begin
+    make(n) = fixed_prob(CPU(), n, n, 1.0; weight = (i, j) -> j == 1 ? 1 : 0.5f0, delay = (i, j) -> i / j, seed = 1)
+    make(10)
+    @test (@allocations make(200)) < 200
+end
+
+@testitem "pair functions get population and virtual source indices" tags = [:fast] begin
+    lif = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 5.0)
+    nb = network(lif, 2, 3; tspan = (0.0, 2.0))
+    kw = (; p = 1.0, weight = (i, j) -> 10i + j, delay = (i, j) -> steps(i + j), seed = 1)
+    project!(nb, :E => :I, DeltaSynapse(); kw...)
+    drive!(nb, :I, DeltaSynapse(); rate = 1.0, n_ext = 2, kw...)
+    projection, drive = build(nb).projections
+    for c in (projection.conn, drive.synapse.extconn)
+        @test c.weight == [13, 14, 15, 23, 24, 25]
+        @test c.delay == [4, 5, 6, 5, 6, 7]
+    end
+    placed = by_distance(identity, line_positions(5))
+    @test_throws r"drive!.*by_distance.*no positions" drive!(nb, :I, DeltaSynapse(); rate = 1.0, n_ext = 2, p = 1.0, delay = placed)
+end
+
 @testitem "a fixed number of inputs per neuron" tags = [:fast] setup = [Connectivity] begin
     connect(k; npre = 40, npost = 30, weight = 1.0, delay = 1.5, seed = 1, kw...) =
         fixed_indegree(Dewdrop.CPU(), npre, npost, k; weight, delay, seed, kw...)
