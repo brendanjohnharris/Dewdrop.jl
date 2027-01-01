@@ -88,7 +88,7 @@ nest/.venv/bin/python    nest/run.py               # → nest/out/...    (needs 
 genn/.venv/bin/python    genn/run.py               # → genn/out/...    (needs pygenn + CUDA)
 nestgpu/.venv/bin/python nestgpu/run.py            # → nestgpu/out/... (writes simulator=nest, device=gpu)
 bash snn/run.jl                                    # → snn/out/...     (needs its own instantiated project)
-bash compare_simulators.jl                         # verify + plot → out/comparison.pdf
+bash compare_simulators.jl                         # verify + plot → out/{comparison,backends}.pdf
 ```
 
 GPU runs of the Python simulators need a CUDA toolkit. Set `CUDA_PATH` and add its `bin`
@@ -146,7 +146,7 @@ change in resident memory across the build and warmup. Prepare its separate proj
 3. In another language implement the algorithm in `spec.toml` and check the reference case.
    Write both CSVs in the format above. To run another language from `run_all.sh`, add
    its launch command and discovery rule there. The plotter discovers any directory with
-   `out/performance.csv`.
+   `out/performance.csv`. Give the simulator a name and a color in `SIMS` of `compare_simulators.jl`.
 4. Run `./run_all.sh mysim dewdrop` to compare. Use `python test_connectome.py` with
    NumPy to check the Python generator and the package test `simulator_comparison` for Julia.
 

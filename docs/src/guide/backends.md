@@ -53,6 +53,12 @@ On one thread, a step of 4,000 `Float32` neurons without synapses took 0.6 ns pe
 `Turbo`, and 2.6 and 0.9 ns per `AdEx` neuron. Only `Fused` divides the neurons among threads: with four of them and
 64,000 `AdEx` neurons, it took 0.8 ns and `Turbo` 1.0 ns. The [benchmarks](../benchmarks.md) include synapses.
 
+![Simulation time of Serial, Turbo, and Fused against the number of neurons.](../assets/backends.png)
+
+The figure shows 500 ms of the recurrent `AdEx` network of the
+[simulator comparison](../benchmarks.md#Comparison-with-other-simulators), on 16 cores. The line of `Fused` bends where
+it starts to use threads.
+
 ## Reproducibility
 
 - On the CPU, `Serial` and `Fused` give **the same bits** in `Float32` and `Float64` at any thread count.
