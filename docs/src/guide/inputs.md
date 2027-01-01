@@ -214,9 +214,9 @@ background = SynapticInput(ampa, PoissonDrive(rate = 2.4, weight = 0.5), 1:N)   
 DewdropNetwork(m, N; input = 0.0, tspan = tspan, projection = background)
 ```
 
-Every neuron draws its own events, and so does every member of a batch. Rates are in events per ms, and weights are
-plain numbers in the unit of the synapse's weights (a `PoissonDrive` reads a weight with a unit as a voltage). Arrays and
-functions are indexed by the neuron in the whole network, so an array has a row for every neuron, targeted or not.
+Every neuron draws its own events, and so does every member of a batch. Rates are in events per ms, and weights in
+the unit of the synapse's weights, here nS. Arrays and functions are indexed by the neuron in the whole network, so an
+array has a row for every neuron, targeted or not.
 
 Two inputs whose stimuli have the same type and seed draw from one stream. At equal rates they deliver the same events,
 for example one release that opens two kinds of receptor; at different rates, a neuron receives no more events in a step

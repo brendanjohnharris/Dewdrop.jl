@@ -80,7 +80,7 @@ Experimental, but broad. Implemented and tested:
   with a group, even when groups use different models.
   Use `Differentiable(; smooth = true)` for fractional spikes and checks by finite differences.
 - **Outputs**: opt-in windowed monitors (`Trace`/`Spikes`/`Aggregate`/`Probe`), named
-  subpopulations (`sol[:E]`), `Unitful` inputs, labelled
+  subpopulations (`sol[:E]`), `Unitful` inputs and results, labelled
   `TimeseriesBase` outputs, and host-side statistical observables.
 
 Currently validated against the analytic LIF f-I curve and the Brunel (2000) and Vogels-Abbott regimes, and

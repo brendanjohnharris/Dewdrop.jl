@@ -95,6 +95,7 @@ function population!(
     )
     name === :all && error("population name :all is reserved (it always denotes the whole network)")
     name in nb.names && error("population :$name already defined")
+    positions = to_length(positions)            # may throw, so before anything is stored
     push!(nb.names, name)
     push!(nb.models, model)
     push!(nb.sizes, Int(N))
@@ -269,9 +270,9 @@ export drive!
 # The stimulus of the input that follows `k` others: one left at seed 0 gets its own, as a drive of virtual sources does.
 _own_seed(stimulus, k) = stimulus
 _own_seed(d::PoissonDrive, k) =
-    d.seed == domain_seed(0, DOMAIN_DRIVE) ? PoissonDrive(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_DRIVE)) : d
+    d.seed == domain_seed(0, DOMAIN_DRIVE) ? PoissonDrive(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_DRIVE), d.given) : d
 _own_seed(d::InhomogeneousPoisson, k) = d.seed == domain_seed(0, DOMAIN_INHOMPOISSON) ?
-    InhomogeneousPoisson(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_INHOMPOISSON)) : d
+    InhomogeneousPoisson(d.rate, d.weight, domain_seed(_drive_seed(k), DOMAIN_INHOMPOISSON), d.given) : d
 
 # The default `seed` of a drive that follows `k` others. Mixed by Philox: `_rng_key` folds the source index in
 # with `⊻`, so simply related seeds would give some sources of one drive the spikes of another's.

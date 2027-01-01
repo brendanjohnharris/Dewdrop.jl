@@ -13,34 +13,107 @@ module UnitfulExt
 # the canonical system in floating point even for integer-valued quantities.
 
 using Dewdrop
-using Unitful: Unitful, Quantity, ustrip, unit, dimension, @u_str
+using Dewdrop: WeightKind, any_weight, voltage_weight, current_weight, conductance_weight
+using StructArrays: StructArray, StructArrays
+using Unitful: Unitful, Quantity, NoUnits, DimensionError, Dimensions, ustrip, unit, dimension, @u_str
 
-@inline Dewdrop.to_time(x::Quantity) = float(ustrip(u"ms", x))
-@inline Dewdrop.to_voltage(x::Quantity) = float(ustrip(u"mV", x))
-@inline Dewdrop.to_current(x::Quantity) = float(ustrip(u"pA", x))
-@inline Dewdrop.to_conductance(x::Quantity) = float(ustrip(u"nS", x))
-@inline Dewdrop.to_resistance(x::Quantity) = float(ustrip(u"GΩ", x))
-@inline Dewdrop.to_capacitance(x::Quantity) = float(ustrip(u"pF", x))
-@inline Dewdrop.to_rate(x::Quantity) = float(ustrip(u"kHz", x))
+for (to_unit, u) in (
+        :to_time => u"ms", :to_voltage => u"mV", :to_current => u"pA", :to_conductance => u"nS", :to_resistance => u"GΩ",
+        :to_capacitance => u"pF", :to_rate => u"kHz", :to_hertz => u"Hz", :to_noise => u"mV/ms^(1//2)", :to_length => u"μm",
+        :to_number => NoUnits, :to_steepness => u"mV^-1",
+    )
+    @eval @inline Dewdrop.$to_unit(x::Quantity) = float(ustrip($u, x))
+end
+# An array without a quantity is returned as it is. One may also mix quantities and plain numbers.
+_has_unit(x) = false
+_has_unit(::Quantity) = true
+_has_unit(x::Tuple) = any(_has_unit, x)
+_has_unit(x::AbstractArray{T}) where {T} = !(T <: Union{Real, Tuple{Vararg{Real}}}) && any(_has_unit, x)
+for to_unit in (
+        :to_time, :to_voltage, :to_current, :to_conductance, :to_resistance, :to_capacitance, :to_rate, :to_hertz, :to_noise,
+        :to_length, :to_number, :to_weight, :to_canonical,
+    )
+    @eval Dewdrop.$to_unit(x::AbstractArray) = _has_unit(x) ? map(Dewdrop.$to_unit, x) : x
+end
+Dewdrop._unit(::Val{:ms}) = u"ms"
+Dewdrop._unit(::Val{:μm}) = u"μm"
 @inline Dewdrop._delayval(d::Quantity) = Dewdrop._delayval(Dewdrop.to_time(d))   # a synaptic delay
+@inline Dewdrop._edgedelay(d::Quantity) = Dewdrop._edgedelay(Dewdrop.to_time(d))
 
 Dewdrop.convertfloat(::Type{T}, x::Quantity) where {T <: AbstractFloat} = Dewdrop.convertfloat(T, ustrip(x)) * unit(x)
 
-# Per-neuron input may be a unitful array.
-@inline Dewdrop.to_current(x::AbstractArray{<:Quantity}) = float.(ustrip.(u"pA", x))
-
 # A synaptic weight's role (voltage jump / current / conductance) is fixed by its own dimension.
-function Dewdrop.to_weight(x::Quantity)
+function Dewdrop._weight_kind(x::Quantity)
     d = dimension(x)
-    d === dimension(u"mV") && return float(ustrip(u"mV", x))   # delta-synapse voltage jump
-    d === dimension(u"pA") && return float(ustrip(u"pA", x))   # CUBA current
-    d === dimension(u"nS") && return float(ustrip(u"nS", x))   # COBA conductance
+    d === dimension(u"mV") && return voltage_weight            # delta-synapse voltage jump
+    d === dimension(u"pA") && return current_weight            # CUBA current
+    d === dimension(u"nS") && return conductance_weight        # COBA conductance
     throw(
         ArgumentError(
             "synaptic weight has dimension $d; expected a voltage (delta), " *
                 "current (CUBA), or conductance (COBA)"
         )
     )
+end
+Dewdrop._weight_kind(x::AbstractArray) =
+    _has_unit(x) ? mapreduce(Dewdrop._weight_kind, Dewdrop._join_kinds, x; init = any_weight) : any_weight
+Dewdrop.to_weight(x::Quantity) = Dewdrop._to_kind(Dewdrop._weight_kind(x), x)
+
+# The system is coherent, so mV, ms, pA (and μm for lengths) give the unit of every other dimension.
+@generated function _canonical_unit(::Dimensions{D}) where {D}
+    power(name) = sum(d.power for d in D if Unitful.name(d) === name; init = 0 // 1)
+    L, M, T, I = map(power, (:Length, :Mass, :Time, :Current))
+    all(d -> Unitful.name(d) in (:Length, :Mass, :Time, :Current), D) ||
+        return :(throw(ArgumentError("Dewdrop has no unit for a quantity of dimension $($(Dimensions{D}()))")))
+    return u"mV"^M * u"ms"^(T + 3M) * u"pA"^(I + M) * u"μm"^(L - 2M)       # a volt is kg m² s⁻³ A⁻¹
+end
+Dewdrop.to_canonical(x::Quantity) = float(ustrip(_canonical_unit(dimension(x)), x))
+
+# A parameter whose default has a unit takes values of that dimension. `default()` is only asked for when a value has a unit.
+function Dewdrop._like(default::Function)
+    like(x) = x
+    function like(x::Quantity)
+        d = default()
+        d isa Quantity && dimension(x) !== dimension(d) && throw(DimensionError(d, x))
+        return Dewdrop.to_canonical(x)
+    end
+    like(x::AbstractArray) = _has_unit(x) ? map(like, x) : x
+    return like
+end
+
+# * Results with units
+const _UNITS = (; mV = u"mV", ms = u"ms", pA = u"pA", nS = u"nS")
+_attach(x, ::Nothing) = x
+_attach(x, u) = x .* u
+
+function _with_units(r::Dewdrop.RecordResult)
+    u = r.unit === nothing ? nothing : _UNITS[r.unit]
+    u = r.kind === :rate ? u"ms"^-1 : u === nothing ? u : r.kind === :welch ? u^2 * u"ms" : u       # Welch: power per frequency
+    return Dewdrop.RecordResult(_attach(r.data, u), r.idx, r.every, r.kind, r.bin, r.var, r.spike_reducer, r.unit)
+end
+function _state_with_units(pop::Dewdrop.Population, units)
+    cols = StructArrays.components(pop.state)
+    attached = map(keys(cols), values(cols)) do name, x
+        u = get(units, name, nothing)
+        return _attach(x, u === nothing ? u : _UNITS[u])
+    end
+    return Dewdrop.Population(StructArray(NamedTuple{keys(cols)}(attached)))
+end
+function Dewdrop.with_units(sol::Union{DewdropSolution, BatchedSolution})
+    sol.dt isa Quantity && return sol
+    new = (;
+        state = _state_with_units(sol.state, sol.units), dt = sol.dt * u"ms", tspan = sol.tspan .* u"ms",
+        record = map(_with_units, sol.record),
+    )
+    return _rebuilt(sol, merge(Dewdrop._fields(sol), new))
+end
+_rebuilt(::DewdropSolution, fields) = DewdropSolution(fields...)
+_rebuilt(::BatchedSolution, fields) = BatchedSolution(fields...)
+Dewdrop.with_units(sub::SubSolution) = with_units(sub.parent)[sub.name]
+Dewdrop.with_units(sols::AbstractVector) = map(with_units, sols)      # the runs of a batch, one by one
+function Dewdrop.with_units(bs::BatchSolution)
+    bs.duration isa Quantity && return bs
+    return BatchSolution(bs.spike_counts, bs.duration * u"ms", bs.mode, with_units(bs.raw))
 end
 
 end # module UnitfulExt

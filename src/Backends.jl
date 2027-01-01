@@ -55,7 +55,7 @@ struct Turbo <: SimBackend end
 
 Train a network on the CPU with real spikes. The spike takes its value from the model's threshold and
 its derivative from the logistic curve `1 / (1 + exp(-β * (V - Vθ)))`. Here `Vθ` is
-[`threshold_voltage`](@ref) and `β > 0` sets the steepness. The reset and adaptation jump use the spike
+[`threshold_voltage`](@ref) and `β > 0` (1/mV) sets the steepness. The reset and adaptation jump use the spike
 derivative. The refractory timer counts whole steps and has no derivative.
 
 Use ForwardDiff or Enzyme to differentiate a loss through the run. Spikes and counts have the state
@@ -76,7 +76,10 @@ struct Differentiable{T <: Real, Smooth} <: SimBackend
 end
 @noinline _steepness_error() = throw(ArgumentError("the steepness β of Differentiable must be positive and finite"))
 Differentiable(β::T) where {T <: Real} = Differentiable{T, false}(β)
-Differentiable(; β::Real = 10, smooth::Bool = false) = Differentiable{typeof(float(β)), smooth}(float(β))
+function Differentiable(; β::Number = 10, smooth::Bool = false)
+    β = float(to_steepness(β))
+    return Differentiable{typeof(β), smooth}(β)
+end
 
 # `Auto` is not exported: Makie exports a layout `Auto` too, and `using Dewdrop, CairoMakie` is the
 # package's own documented plotting setup, which would make the bare name ambiguous. It is the default

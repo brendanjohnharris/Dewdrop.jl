@@ -21,7 +21,7 @@ abstract type AbstractConnectivity end
 Compressed-sparse-row connectivity grouped by presynaptic neuron. `edges` is a
 collection of `(pre, post, weight, delay)` tuples. As everywhere in Dewdrop, a `delay` is a
 number of milliseconds, whole or not, or [`steps(n)`](@ref steps) for a number of time steps; all
-edges use the same unit. Out-edges of
+edges use the same unit. With `Unitful` loaded, a `weight` and a `delay` may have units. Out-edges of
 presynaptic neuron `i` occupy `rowptr[i]:rowptr[i+1]-1` of the parallel `post` / `weight` /
 `delay` arrays, in the order given. Arrays are allocated through `arch`.
 """
@@ -42,9 +42,13 @@ struct SparseCSR{
     maxdeg::Int  # the largest out-degree (longest row); sizes the compacted 2-level scatter launch
     npre::Int
     npost::Int
+    given::WeightKind   # what the unit of the weights said they are (src/Units.jl); `Projection` checks it
 end
+SparseCSR(rowptr, post, weight, delay, src, maxdeg, npre, npost) =
+    SparseCSR(rowptr, post, weight, delay, src, maxdeg, npre, npost, any_weight)
 Adapt.@adapt_structure SparseCSR
 export SparseCSR
+_given(conn::SparseCSR) = conn.given
 
 # Delay units. A synaptic delay is a physical time (ms) by default (the same units as `dt` and
 # every other quantity), resolved to integer steps at the solve `dt`, so its meaning is dt-independent.
@@ -88,9 +92,9 @@ SparseCSR(arch::AbstractArchitecture, edges; kw...) = _csr(_edgedelay, arch, edg
 # Dewdrop made or took from another connectome hold such values already, and pass `identity`.
 function _csr(
         stored::F, arch::AbstractArchitecture, edges; npre::Integer, npost::Integer,
-        index_type::Type{IT} = Int,
+        index_type::Type{IT} = Int, given::WeightKind = any_weight,
     ) where {F, IT <: Integer}
-    Tw = isempty(edges) ? Float32 : typeof(edges[1][3])
+    Tw = isempty(edges) ? Float32 : typeof(to_weight(edges[1][3]))
     nE = length(edges)
 
     # Validate the edge list here, once: every scatter reads `post[e]` under `@inbounds`, so an
@@ -100,6 +104,7 @@ function _csr(
     for e in edges
         pre, p, d = e[1], e[2], stored(e[4])
         _check_delay_unit(d, insteps)
+        given = _join_kinds(given, _weight_kind(e[3]))
         (1 ≤ pre ≤ npre) || throw(ArgumentError("SparseCSR: edge source $pre is outside 1:$npre"))
         (1 ≤ p ≤ npost) || throw(ArgumentError("SparseCSR: edge target $p is outside 1:$npost"))
         counts[pre] += 1
@@ -126,7 +131,7 @@ function _csr(
         pre, p, w, d = e
         idx = fillpos[pre]
         post[idx] = p
-        weight[idx] = w
+        weight[idx] = to_weight(w)
         delay[idx] = stored(d)
         src[idx] = pre
         fillpos[pre] += 1
@@ -138,7 +143,7 @@ function _csr(
         on_architecture(arch, weight),
         on_architecture(arch, delay),
         on_architecture(arch, src),
-        maxdeg, Int(npre), Int(npost),
+        maxdeg, Int(npre), Int(npost), given,
     )
 end
 
@@ -154,20 +159,21 @@ _empty_csr(arch, npre, npost = npre; index_type = Int) =
 
 # Called with a source, it gives the weight and the delay of the source as a connectome stores them, from numbers or
 # functions. The first source sets the two types, and whether the delays are in ms or in steps.
-struct SourceValues{W, D, FW, FD}
-    weight::FW
-    delay::FD
+mutable struct SourceValues{W, D, FW, FD}
+    const weight::FW
+    const delay::FD
+    given::WeightKind                                          # the kind of the weights so far
 end
 _of_source(x, pre) = x isa Function ? x(pre) : x
 function SourceValues(weight, delay, sources)
-    pre = first(sources)
-    W, D = typeof(to_weight(_of_source(weight, pre))), typeof(_delayval(_of_source(delay, pre)))
-    return SourceValues{W, D, typeof(weight), typeof(delay)}(weight, delay)
+    w, d = _of_source(weight, first(sources)), _delayval(_of_source(delay, first(sources)))
+    return SourceValues{typeof(to_weight(w)), typeof(d), typeof(weight), typeof(delay)}(weight, delay, _weight_kind(w))
 end
 function (values::SourceValues{W, D})(pre) where {W, D}
-    w, d = W(to_weight(_of_source(values.weight, pre))), _delayval(_of_source(values.delay, pre))
+    w, d = _of_source(values.weight, pre), _delayval(_of_source(values.delay, pre))
+    values.given = _join_kinds(values.given, _weight_kind(w))
     _check_delay_unit(d, D <: Integer)
-    return w, d::D
+    return W(to_weight(w)), d::D
 end
 _edge_list(::SourceValues{W, D}) where {W, D} = Tuple{Int, Int, W, D}[]
 
@@ -202,7 +208,7 @@ function _resolve_delays(conn::SparseCSR, dt)
     eltype(conn.delay) <: Integer && return conn     # explicit steps → identity (already resolved)
     IT = eltype(conn.src)                            # Float ms delays → Int steps (at the solve dt)
     stepd = IT.(_ms_to_steps.(conn.delay, dt))
-    return SparseCSR(conn.rowptr, conn.post, conn.weight, stepd, conn.src, conn.maxdeg, conn.npre, conn.npost)
+    return SparseCSR(conn.rowptr, conn.post, conn.weight, stepd, conn.src, conn.maxdeg, conn.npre, conn.npost, conn.given)
 end
 
 """
@@ -241,11 +247,18 @@ they run on a host copy of the post indices (a no-op for a CPU connectome, a sin
 for a GPU one), and the result is written back in one bulk `copyto!`, so it works on a GPU connectome too.
 """
 function correlate_weights!(
-        conn::SparseCSR, J::Real; targets = 1:npost(conn),
+        conn::SparseCSR, J::Number; targets = 1:npost(conn),
         jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true
     )
     dist in (:gaussian, :lognormal) ||
         throw(ArgumentError("correlate_weights!: dist must be :gaussian or :lognormal (got :$dist)"))
+    _weight_kind(J) in (any_weight, conn.given) || throw(
+        ArgumentError(
+            "correlate_weights!: J is in $(_unit_name(_weight_kind(J))), but the connectome was made with weights in " *
+                "$(_unit_name(conn.given)). Give both the same unit, or neither."
+        )
+    )
+    J = to_weight(J)
     lo = isempty(targets) ? 1 : first(targets)   # empty `targets`: any edge then trips the range check below
     n = length(targets)
     post = Array(conn.post)          # host copy (no scalar device indexing); bulk on GPU, no-op-ish on CPU
@@ -301,7 +314,7 @@ destination range, so the in-degree normalisation is taken over the actual post 
 `count_empty` selects the zero-in-degree convention (default `true` = BrainPy's `√max(k,1)`; see
 [`correlate_weights!`](@ref)).
 """
-correlate_weights(J::Real; jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true) =
+correlate_weights(J::Number; jitter::Real = 0.05, dist::Symbol = :gaussian, seed::Integer, count_empty::Bool = true) =
     (conn, ctx) -> correlate_weights!(conn, J; targets = ctx.targets, jitter = jitter, dist = dist, seed = seed, count_empty = count_empty)
 export correlate_weights
 
@@ -333,7 +346,7 @@ function fixed_prob(
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npre, npost; index_type)
     of_source = SourceValues(weight, delay, sources)
     edges = _edge_list(of_source)
-    pT > 0 || return _csr(identity, arch, edges; npre, npost, index_type)
+    pT > 0 || return _csr(identity, arch, edges; npre, npost, index_type, of_source.given)
     ntargets = length(targets)
     sizehint!(edges, ceil(Int, 1.1 * pT * length(sources) * ntargets))
     # Geometric-gap sampling: instead of testing every (pre, post) pair (O(npre·npost)), draw
@@ -360,7 +373,7 @@ function fixed_prob(
             push!(edges, (Int(pre), post, w, d))
         end
     end
-    return _csr(identity, arch, edges; npre, npost, index_type)
+    return _csr(identity, arch, edges; npre, npost, index_type, of_source.given)
 end
 export fixed_prob
 
@@ -418,6 +431,6 @@ function fixed_indegree(
             push!(edges, (Int(sources[s]), Int(post), drawable[s]...))
         end
     end
-    return _csr(identity, arch, edges; npre, npost, index_type)
+    return _csr(identity, arch, edges; npre, npost, index_type, of_source.given)
 end
 export fixed_indegree

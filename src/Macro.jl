@@ -34,6 +34,10 @@ propagator applies), so `@resistance` and `@timeconstant` are expressions of the
 `1 / g` and `C / g`. Generated models run on [`Serial`](@ref) and [`Fused`](@ref). [`Turbo`](@ref) needs a
 SIMD kernel for the model.
 
+The hook expressions compute with plain numbers in Dewdrop's [units](@ref Units). With `Unitful` loaded, a default such
+as `τ = 20.0u"ms"` and the values given to the constructor may have units; a parameter whose default has a unit refuses
+values of another dimension.
+
 For [`Differentiable`](@ref), the macro defines [`threshold_voltage`](@ref) if `@threshold` compares `V` with
 an expression without `V`, such as `V ≥ Vθ` or `Vθ < V`. For another predicate, define the method yourself.
 
@@ -89,7 +93,20 @@ macro neuron(name, block)
     isempty(clash) ||
         error("@neuron $name: parameter name(s) $(join(clash, ", ")) shadow the reserved `V` (membrane) and `I` (total input current)")
 
+    # Interpolate the module itself rather than the name `Dewdrop`: the whole quote is escaped into the
+    # caller's scope, where `using Dewdrop: @neuron` leaves no binding for that name.
+    D = @__MODULE__
     fields = [:($p::T) for p in params]
+    # The default of a parameter tells its dimension, also if it builds on other defaults, as in `Vθ = EL + 20.0u"mV"`.
+    known = Expr[]
+    units = Expr[]
+    for kw in filter(kw -> kw isa Expr, kwargs)
+        p, default = kw.args
+        issubset(filter(q -> _mentions(default, (q,)), params), first.(getfield.(known, :args))) || continue
+        in_order = Expr(:let, Expr(:block, known...), Expr(:block, default))
+        push!(units, Expr(:kw, p, :($D._like(() -> $in_order))))
+        push!(known, :($p = $default))
+    end
     statetuple = Expr(:tuple, QuoteNode.(states)...)
     sa, st, sr, sf = _subparams(asym, params), _subparams(thr, params),
         _subparams(rst, params), _subparams(refr, params)
@@ -99,9 +116,6 @@ macro neuron(name, block)
             error("@neuron $name: $hook must be an expression of the parameters alone (got `$ex`), since the propagator holds it constant over a step")
     end
 
-    # Interpolate the module itself rather than the name `Dewdrop`: the whole quote is escaped into the
-    # caller's scope, where `using Dewdrop: @neuron` leaves no binding for that name.
-    D = @__MODULE__
     return esc(
         quote
             struct $name{T} <: $D.AbstractNeuronModel
@@ -109,7 +123,10 @@ macro neuron(name, block)
             end
             # floats: all-integer defaults would otherwise give a `{Int}` model, hence integer
             # state columns, hence an InexactError on the first membrane store.
-            $name(; $(kwargs...)) = $name($D._promote_float($(params...))...)
+            $name(; $(kwargs...)) = $name($D._promote_float($D._plain($name, (; $(params...)))...)...)
+            let units = (; $(units...))
+                $D._parameter_units(::Type{<:$name}) = units
+            end
             $D.statevars(::Type{<:$name}) = $statetuple
             $D.float_type(::$name{T}) where {T} = T
             @inline $D.asymptote(m::$name, I) = $sa

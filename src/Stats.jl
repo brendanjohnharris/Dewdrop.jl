@@ -14,8 +14,8 @@ using FFTW: fft, ifft
 
 # numpy `fftfreq(n, d)`: [0, 1, …, ⌈n/2⌉-1, -⌊n/2⌋, …, -1] / (n·d). Not `AbstractFFTs.fftfreq`, whose
 # second argument is a sampling rate rather than a spacing.
-function _fftfreq(n::Integer, d::Real = 1.0)
-    f = Vector{Float64}(undef, n)
+function _fftfreq(n::Integer, d = 1.0)
+    f = Vector{typeof(1.0 / (n * d))}(undef, n)          # with a unit if `d` has one
     half = (n - 1) ÷ 2 + 1                       # number of non-negative frequencies
     @inbounds for k in 0:(half - 1)
         f[k + 1] = k / (n * d)
@@ -42,7 +42,7 @@ function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds 
 end
 # `bin` is in units of time. A bin holds at least one sample, so a finer one than the record allows is refused.
 function _bin_samples(S, interval, bin)
-    k = round(Int, bin / interval)
+    k = round(Int, to_time(bin) / to_time(interval))
     k ≥ 1 || throw(ArgumentError("`bin = $bin` is shorter than the time between recorded samples ($interval)"))
     return coarsegrain(S, k; dims = 2)
 end
@@ -169,14 +169,14 @@ counts and bin centres.
 """
 function grand_distribution(X, nbins::Integer)
     nbins ≥ 1 || throw(ArgumentError("nbins must be ≥ 1"))
-    lo = float(minimum(X))
+    lo = float(minimum(X))                       # may have a unit, as do the centers
     hi = float(maximum(X))
     bw = (hi - lo) / nbins
     edges = range(lo, hi; length = nbins + 1)
     centers = [(edges[i] + edges[i + 1]) / 2 for i in 1:nbins]
     counts = zeros(Int, nbins)
     for x in X
-        idx = bw == 0 ? 1 : clamp(floor(Int, (x - lo) / bw) + 1, 1, nbins)
+        idx = iszero(bw) ? 1 : clamp(floor(Int, (x - lo) / bw) + 1, 1, nbins)
         counts[idx] += 1
     end
     return counts, centers   # `centers` is already a Vector from the comprehension
@@ -195,7 +195,7 @@ function cv_isi(times::AbstractVector)
     length(times) < 2 && return NaN
     isis = diff(sort(times))
     μ = _mean(isis)
-    μ == 0 && return NaN
+    iszero(μ) && return NaN
     return sqrt(_popvar(isis)) / μ
 end
 function cv_isi(sol::DewdropSolution; of = :all, name = nothing)
@@ -207,7 +207,7 @@ function cv_isi(sol::DewdropSolution; of = :all, name = nothing)
     order = unique(id)
     groups = Dict(n => Float64[] for n in order)
     for k in eachindex(id)
-        push!(groups[id[k]], t[k])
+        push!(groups[id[k]], to_time(t[k]))
     end
     cvs = Float64[]
     for n in order
@@ -232,19 +232,21 @@ so a stride (`every`) lowers the highest frequency but moves no peak. Use `name`
 power rather than a density per unit frequency. This follows the reference `stats.py` (see
 `test/simulator_comparisons/stats_validation`), against which this function is cross-validated.
 """
-function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt::Real = 1.0)
+function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt = 1.0)
+    to_time(dt)                                          # refuses another dimension
+    one_S = oneunit(eltype(S))                           # a record with units gives their square
     nN, Tn = size(S)
     seg = Tn ÷ Int(n_segments)
     seg ≥ 1 || throw(ArgumentError("n_segments = $n_segments too large for $Tn time steps"))
     psd = zeros(Float64, seg)
     @inbounds for i in 1:nN, s in 1:n_segments
-        F = fft(Float64.(@view S[i, ((s - 1) * seg + 1):(s * seg)]))
+        F = fft(Float64.((@view S[i, ((s - 1) * seg + 1):(s * seg)]) ./ one_S))
         for k in 1:seg
             psd[k] += abs2(F[k]) / seg
         end
     end
     psd ./= (Int(n_segments) * nN)
-    return psd, _fftfreq(seg, dt)
+    return psd .* one_S^2, _fftfreq(seg, dt)
 end
 function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
     S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate, :trace))
@@ -265,8 +267,8 @@ its own column; it is not the entropy of the joint 2D distribution. This follows
 `stats.py` (see `test/simulator_comparisons/stats_validation`), against which this function is
 cross-validated.
 """
-function efficiency(S::AbstractMatrix, bin_indices::AbstractMatrix{<:AbstractVector{<:Integer}}, tau; dt::Real = 1.0)
-    tbinned = coarsegrain(S, round(Int, tau / dt); dims = 2)        # neuron × n_tbins
+function efficiency(S::AbstractMatrix, bin_indices::AbstractMatrix{<:AbstractVector{<:Integer}}, tau; dt = 1.0)
+    tbinned = coarsegrain(S, round(Int, to_time(tau) / to_time(dt)); dims = 2)        # neuron × n_tbins
     nbx, nby = size(bin_indices)
     ntb = size(tbinned, 2)
     xbinned = zeros(Float64, nbx, nby, ntb)
@@ -307,7 +309,8 @@ radially averaged into shells of width `dr`, then averaged over the variance-non
 the radial profile `g_r` (with `g_r[1] ≈ 1`) and the shell left-edges. Requires a full rectangular, evenly-spaced grid.
 Use unbinned `Spikes()` or name an unbinned `Probe` with one row per site in grid order.
 """
-function radial_autocorrelation(S::AbstractMatrix, positions; dr::Real = 0.05)
+function radial_autocorrelation(S::AbstractMatrix, positions; dr = 0.05)
+    positions, dr = to_length(positions), to_length(dr)
     xs = sort(unique(first.(positions)))
     ys = sort(unique(last.(positions)))
     X, Y = length(xs), length(ys)
@@ -360,7 +363,7 @@ function radial_autocorrelation(S::AbstractMatrix, positions; dr::Real = 0.05)
     g_r = [_mean(getindex.(profiles, k)) for k in 1:length(r_bins)]
     return g_r, r_bins
 end
-function radial_autocorrelation(sol::DewdropSolution; dr::Real = 0.05, of = :all, name = nothing)
+function radial_autocorrelation(sol::DewdropSolution; dr = 0.05, of = :all, name = nothing)
     sol.positions === nothing && error("the solution carries no positions: build with `positions = …`")
     S = _spike_raster(sol; of = of, name = name)
     pos = of === :all ? sol.positions : sol.positions[_subrange(sol.subpops, of)]

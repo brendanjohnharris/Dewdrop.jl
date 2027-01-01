@@ -20,10 +20,19 @@ struct Projection{SM <: AbstractSynapseModel, C <: AbstractConnectivity, PL}
     synapse::SM
     conn::C
     plasticity::PL       # an AbstractPlasticityRule (STDP) or `nothing` (static synapse); see Plasticity.jl
+    function Projection(synapse::SM, conn::C, plasticity::PL) where {SM <: AbstractSynapseModel, C <: AbstractConnectivity, PL}
+        source = is_source_synapse(synapse)
+        taker = source && hasproperty(synapse, :synapse) ? synapse.synapse : synapse
+        for giver in (conn, plasticity, source ? synapse : nothing)
+            _check_kind(_given(giver), _takes(taker), giver, taker)
+        end
+        return new{SM, C, PL}(synapse, conn, plasticity)
+    end
 end
 Projection(synapse::AbstractSynapseModel, conn::AbstractConnectivity; plasticity = nothing) =
     Projection(synapse, conn, plasticity)
 export Projection
+
 
 # A projection acts within the population, so its connectome is N × N; a drive's own one ends on the N neurons.
 function _check_projection(p::Projection, N)
@@ -86,18 +95,22 @@ External Poisson drive: each step every neuron receives `n ~ Poisson(rate·dt)` 
 external spikes, each an instantaneous voltage kick of `weight`. `rate` is the total external
 rate per neuron (per unit time); `init` refuses a mean of 700 or more spikes per step, `rate·dt`.
 Drawn reproducibly from the counter-based RNG keyed by `(seed, step, neuron)`, so the drive is
-identical across runs, threads and devices.
+identical across runs, threads and devices. Through a synapse ([`SynapticInput`](@ref)), `weight` is in the unit
+of the weights of that synapse instead.
 """
 struct PoissonDrive{T}
     rate::T
     weight::T
     seed::UInt64
+    given::WeightKind
 end
+PoissonDrive(rate, weight, seed) = PoissonDrive(rate, weight, seed, any_weight)
 function PoissonDrive(; rate, weight, seed = 0)
-    r, w = _promote_float(to_rate(rate), to_voltage(weight))   # weight is a voltage kick
-    return PoissonDrive(r, w, domain_seed(seed, DOMAIN_DRIVE))
+    r, w = _promote_float(to_rate(rate), to_weight(weight))
+    return PoissonDrive(r, w, domain_seed(seed, DOMAIN_DRIVE), _weight_kind(weight))
 end
 export PoissonDrive
+_given(d::PoissonDrive) = d.given
 
 # PoissonDrive as a `:kick` stimulus (src/Stimuli.jl): the scalar-rate voltage jump, unified with the seam.
 stim_point(::Type{<:PoissonDrive}) = Val(:kick)
@@ -157,9 +170,13 @@ function _network(
         ArgumentError("the schedule $(phases(schedule)) has no phase `:record`, which counts the spikes and fills the monitors; add it")
     )
     T = float_type(model)
+    positions = to_length(positions)
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
+    for s in (_opt_stim(drive)..., _opt_stim(noise)..., stim...)
+        _check_kind(_given(s), voltage_weight, s, "the voltage of the neurons")
+    end
     return DewdropNetwork(model, Int(N), in_, (T(to_time(tspan[1])), T(to_time(tspan[2]))), arch, schedule, projs, drive, noise, _normalize_subpops(subpops, Int(N)), positions, projlabels, stim)
 end
 export DewdropNetwork
@@ -271,6 +288,7 @@ Base.@constprop :aggressive function _init(
     # number of members (see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
     # Resolved before the batched dispatch so both the scalar and batched paths receive a concrete mode.
     scatter = _resolve_scatter(scatter, prob.arch, prob.projections, Int(something(batch, 1)))
+    v0 = to_voltage(v0)
     # `batch = B` routes to the ensemble (tensor) batched path (src/Batch.jl); `batch = nothing`
     # (the default) takes the scalar path below. Each path reads a different subset of the keywords, so
     # say which ones do not apply rather than accepting them and quietly doing nothing with them.
@@ -675,14 +693,42 @@ struct DewdropSolution{ST, C, T, R, SP, PO}
     record::R         # NamedTuple{names}(::RecordResult...) keyed by monitor name
     subpops::SP       # named-subpopulation registry (name → range into 1:N); see `sol[:E]`
     positions::PO     # per-neuron positions (host metadata for spatial measures), or `nothing`
+    units::Dict{Symbol, Union{Nothing, Symbol}}     # the unit of each column of `state`, such as `:V => :mV`
 end
 function DewdropSolution(integ::DewdropIntegrator)
     return DewdropSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), map(_result, integ.monitors), integ.subpops, integ.positions,
+        _covered_tspan(integ), map(m -> _result(m, integ), integ.monitors), integ.subpops, integ.positions, _state_units(integ),
     )
 end
 export DewdropSolution
+
+# What a variable of a run measures, as a symbol such as `:mV`, or `nothing`.
+_state_unit(m::AbstractNeuronModel, var) = get((; V = :mV, refrac = :ms), var, nothing)
+_state_unit(m::Union{AdaptLIF, AdEx}, var) = var === :w ? :pA : get((; V = :mV, refrac = :ms), var, nothing)
+_state_unit(m::FNSNeuron, var) = var === :w ? :nS : get((; V = :mV, refrac = :ms), var, nothing)
+_state_unit(h::Heterogeneous, var) = _state_unit(h.base, var)
+_state_unit(m, var, neurons) = _state_unit(m, var)
+# The `w` of an `AdEx` and that of an `FNSNeuron` group differ, so a unit holds for neurons of groups that agree.
+function _state_unit(mm::MultiModel, var, neurons = Colon())
+    recorded(r) = neurons isa Colon || any(in(r), neurons)
+    units = Union{Nothing, Symbol}[_state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r)]
+    return !isempty(units) && allequal(units) ? first(units) : nothing
+end
+_source_unit(src, integ, neurons) = nothing                             # spikes, and what a `Probe` returns
+_source_unit(::StateSrc{V}, integ, neurons) where {V} = _state_unit(integ.model, V, neurons)
+_source_unit(::AccumSrc{V}, integ, neurons) where {V} = V === :gtot ? :nS : :pA
+function _source_unit(::SynSrc{P}, integ, neurons) where {P}
+    kind = _takes(_transmission(integ.syns[P]).model)
+    return kind === any_weight ? nothing : Symbol(_unit_name(kind))
+end
+function _result(m, integ)
+    r = _result(m)
+    neurons = m.idx isa Colon ? m.idx : adapt(Array, m.idx)
+    return RecordResult(r.data, r.idx, r.every, r.kind, r.bin, r.var, r.spike_reducer, _source_unit(m.src, integ, neurons))
+end
+_state_units(integ) =
+    Dict{Symbol, Union{Nothing, Symbol}}(k => _state_unit(integ.model, k) for k in propertynames(integ.state.state))
 
 """
     duration(sol)

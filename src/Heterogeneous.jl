@@ -27,6 +27,7 @@ end
 Heterogeneous(base::AbstractNeuronModel; kw...) = Heterogeneous(base, NamedTuple(kw))
 function Heterogeneous(base::AbstractNeuronModel, nt::NamedTuple)
     isempty(nt) && error("Heterogeneous: pass at least one per-neuron parameter array")
+    nt = _plain(typeof(base), nt)
     for (k, a) in pairs(nt)
         hasfield(typeof(base), k) || error("Heterogeneous: `$k` is not a field of $(typeof(base))")
         a isa AbstractVector || error("Heterogeneous: override `$k` must be a per-neuron vector")
@@ -52,6 +53,7 @@ _upload_model(arch::CPU, h::Heterogeneous) = Heterogeneous(h.base, on_architectu
 Base.Broadcast.broadcastable(h::Heterogeneous) = Ref(h)
 
 statevars(::Type{<:Heterogeneous{M}}) where {M} = statevars(M)
+_parameter_units(::Type{<:Heterogeneous{M}}) where {M} = _parameter_units(M)
 float_type(h::Heterogeneous) = float_type(h.base)
 @inline _is_hetero(::Heterogeneous) = true                    # init selects the fused step
 @inline _resting(h::Heterogeneous) = _resting(h.base)         # default initial V uses the base's EL

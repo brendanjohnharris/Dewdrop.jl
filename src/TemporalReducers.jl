@@ -398,7 +398,7 @@ struct Welch
     every::Int
 end
 Welch(var::Symbol; of = :all, f_min, transient::Integer = 0, every::Integer = 1) =
-    Welch(var, of, Float64(f_min), Int(transient), Int(every))
+    Welch(var, of, Float64(to_rate(f_min)), Int(transient), Int(every))
 
 const _NO_STRIDE = "Omit `every`: the result has no time axis, so a stride saves no memory."
 
@@ -438,7 +438,7 @@ struct Fano
 end
 function Fano(; of = :all, taus, transient::Integer = 0, every::Integer = 1)
     _check_reduction(Int(every), 1, true, "Fano", _NO_STRIDE)
-    return Fano(of, Float64[_decimal(τ) for τ in taus], Int(transient), Int(every))
+    return Fano(of, Float64[_decimal(τ) for τ in to_time(taus)], Int(transient), Int(every))
 end
 
 export MADev, Welch, SpikeRate, Fano
@@ -485,4 +485,5 @@ end
 end
 _finalize!(::TemporalMonitor) = nothing   # no window to flush
 _step_limit(::TemporalMonitor{<:StreamingFano}, nsteps) = nsteps   # window edges are tabulated for the run
-_result(m::TemporalMonitor) = RecordResult(result(m.reducer, m.k), adapt(Array, m.idx), m.every, m.kind)
+_result(m::TemporalMonitor) =
+    RecordResult(result(m.reducer, m.k), adapt(Array, m.idx), m.every, m.kind)

@@ -1,7 +1,7 @@
 @testitem "Makie recipes" begin
     using CairoMakie
 
-    using TimeseriesMakie
+    using TimeseriesMakie, Unitful
 
     # The TimeseriesMakie extension: base neural recipes (spikeraster/psth/ratemap) live in TimeseriesMakie
     # and are specialised here for Dewdrop solutions; traceplot/phaseplane reuse traces/trajectory;
@@ -135,6 +135,28 @@
         @test positionplot!(ax3, run(solid))[1][] == Point3f.(solid)
         @test _saved(fig, "mutating_positions.png")
         @test_throws ErrorException positionplot!(ax, solve(DewdropNetwork(m, 3; input = 0.0, tspan = (0.0, 1.0)), FixedStep(1.0)))
+    end
+
+    @testset "a solution with units plots the same data" begin
+        m = AdEx(; C = 281.0, gL = 30.0, EL = -70.6, VT = -50.4, ΔT = 2.0, Vr = -70.6, Vpeak = 20.0, a = 4.0, b = 80.5, τw = 144.0)
+        nb = network(m, 6, 2; tspan = (0.0, 100.0))
+        drive!(nb, PoissonDrive(; rate = 2.0, weight = 2.0, seed = 1))
+        sol = solve(build(nb; input = 800.0), FixedStep(dt); record = (V = Trace(:V), w = Trace(:w), spikes = Spikes()))
+        both = (sol, with_units(sol))
+        for T in (TimeseriesMakie.SpikeRaster, TimeseriesMakie.PSTH, TimeseriesMakie.RateMap), part in (identity, s -> s[:E])
+            a, b = map(s -> Makie.convert_arguments(T, part(s)), both)
+            @test a == b && !isempty(first(a))
+        end
+        drawn(f) = map(s -> map(to_value, f(Axis(Figure()[1, 1]), s).args[]), both)
+        for f in (traceplot!, (ax, s) -> traceplot!(ax, s, :w; of = :I), phaseplane!)
+            a, b = drawn(f)
+            @test a == b
+        end
+        fig = Figure()
+        spikeraster!(Axis(fig[1, 1]), last(both))
+        psth!(Axis(fig[1, 2]), last(both); binwidth = 5.0)
+        traceplot!(Axis(fig[2, 1]), last(both))
+        @test _saved(fig, "sol_with_units.png")
     end
 
     @testset "positions + connectivity" begin

@@ -7,17 +7,18 @@ module TimeseriesMakieExt
 # always loads Makie, so this activates whenever TimeseriesMakie is present.
 
 import Dewdrop
-import Dewdrop: DewdropSolution, SubSolution, DewdropNetwork, Projection, SparseCSR
+import Dewdrop: DewdropSolution, SubSolution, DewdropNetwork, Projection, SparseCSR, to_time, to_rate, to_canonical
 using Makie
 import TimeseriesMakie: SpikeRaster, PSTH, RateMap, traces, traces!, trajectory, trajectory!
 
 # * L3: core recipe adapters
 # A solution feeds the base recipes as plain arrays: `raster` (times, ids), `_spike_raster` (the
-# Neuron × Time mask) and the recorded-column time axis. No TimeseriesBase needed.
+# Neuron × Time mask) and the recorded-column time axis. No TimeseriesBase needed. The plots are in Dewdrop's units
+# also for a solution that has units (`with_units`), which the recipes do not take.
 
 # spikeraster: a solution is a raster. Force concrete eltypes: with no spikes `raster` yields an empty
 # `Vector{Any}`, which Makie's argument conversion cannot reduce over.
-_typed_raster(sol; kw...) = (r = Dewdrop.raster(sol; kw...); (Float64.(r[1]), Int.(r[2])))
+_typed_raster(sol; kw...) = (r = Dewdrop.raster(sol; kw...); (Float64.(to_time(r[1])), Int.(r[2])))
 Makie.convert_arguments(::Type{<:SpikeRaster}, sol::DewdropSolution) = _typed_raster(sol)
 Makie.convert_arguments(::Type{<:SpikeRaster}, ss::SubSolution) = _typed_raster(ss.parent; of = ss.name)
 Makie.plottype(::DewdropSolution) = SpikeRaster       # bare `plot(sol)` → raster
@@ -35,7 +36,7 @@ Makie.convert_arguments(::Type{<:RateMap}, ss::SubSolution) =
 function _rec_times(sol)
     res = Dewdrop._find_spikes(sol.record, nothing)
     res === nothing && error("no spikes recorded; pass `record = (spikes = Spikes(),)` to `solve`")
-    return Dewdrop._coltimes(res, sol.dt, sol.tspan[1])
+    return to_time(Dewdrop._coltimes(res, sol.dt, sol.tspan[1]))
 end
 
 # * traces (reuse TimeseriesMakie `traces`)
@@ -53,8 +54,8 @@ function _trace_args(sol, name, of)
     res = sol.record[name]
     res.kind === :aggregate && error("`traceplot` needs a per-unit `Trace` monitor; `$name` is an aggregate")
     rows, neurons = _sub_rows(sol, res, of)
-    data = rows === Colon() ? res.data : res.data[rows, :]        # (unit, time)
-    x = Dewdrop._coltimes(res, sol.dt, sol.tspan[1])
+    data = to_canonical(rows === Colon() ? res.data : res.data[rows, :])        # (unit, time)
+    x = to_time(Dewdrop._coltimes(res, sol.dt, sol.tspan[1]))
     return (collect(x), collect(float.(neurons)), permutedims(data))   # Z: (time, unit)
 end
 
@@ -83,7 +84,7 @@ function _trace_row(sol, name, neuron)
     res = sol.record[name]
     row = res.idx isa Colon ? Int(neuron) : findfirst(==(neuron), res.idx)
     row === nothing && error("neuron $neuron not recorded in monitor `$name`")
-    return collect(res.data[row, :])
+    return collect(to_canonical(res.data[row, :]))
 end
 
 # * positions
@@ -103,7 +104,7 @@ function _pos_points(sol)
     return length(first(pos)) == 3 ? [Point3f(p...) for p in pos] : [Point2f(p...) for p in pos]
 end
 function _pos_color(sol, color)
-    color === :rate && return Dewdrop.firing_rate(sol)
+    color === :rate && return to_rate(Dewdrop.firing_rate(sol))
     color === :type && return _subpop_index(sol)
     return color                                    # a per-neuron vector or a fixed color
 end

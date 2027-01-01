@@ -11,7 +11,8 @@
 
 An additive white-noise source on the membrane potential: each step every neuron's `V` gains an
 independent Gaussian increment realising the Ornstein-Uhlenbeck diffusion of intensity `σ` (the
-subthreshold stationary variance is `σ²τ/2`). Drawn reproducibly from the counter-based RNG keyed
+subthreshold stationary variance is `σ²τ/2`). `σ` is in mV/√ms; with `Unitful`, write
+`2.0u"mV/ms^(1//2)"`. Drawn reproducibly from the counter-based RNG keyed
 by `(seed, step, neuron)`: identical across runs, threads and devices. The seed is domain-separated,
 so sharing one with a [`PoissonDrive`](@ref) still leaves the two streams independent.
 """
@@ -19,7 +20,7 @@ struct WhiteNoise{T}
     σ::T
     seed::UInt64
 end
-WhiteNoise(σ::Real; seed = 0) = WhiteNoise(float(σ), domain_seed(seed, DOMAIN_NOISE))
+WhiteNoise(σ::Number; seed = 0) = WhiteNoise(float(to_noise(σ)), domain_seed(seed, DOMAIN_NOISE))
 export WhiteNoise
 
 # The membrane time constant the model relaxes with: the OU rate that sets the noise scaling.

@@ -419,8 +419,10 @@ struct RecordResult{D}
     bin::Int             # 1 = one step per column; >1 = each column reduces `bin` steps
     var::Symbol          # the recorded variable (:V, :g, :gtot, …), so a result can be looked up by it
     spike_reducer::Union{Nothing, Symbol}   # only for aggregates of SpikeSrc, even if a state variable is named :spikes
+    unit::Union{Nothing, Symbol}            # of the recorded variable, such as :mV, for `with_units`; `nothing` if it is not known
 end
-RecordResult(data, idx, every, kind, bin = 1, var = kind) = RecordResult(data, idx, every, kind, bin, var, nothing)
+RecordResult(data, idx, every, kind, bin = 1, var = kind, spike_reducer = nothing) =
+    RecordResult(data, idx, every, kind, bin, var, spike_reducer, nothing)
 
 # The recorded variable, read off the source descriptor's type parameter.
 @inline _srcvar(::StateSrc{V}) where {V} = V

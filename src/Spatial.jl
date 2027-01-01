@@ -12,7 +12,7 @@
 
 `n` neurons evenly spaced on a line.
 """
-line_positions(n::Integer; spacing = 1.0) = [(spacing * (i - 1),) for i in 1:n]
+line_positions(n::Integer; spacing = 1.0) = (s = to_length(spacing); [(s * (i - 1),) for i in 1:n])
 
 """
     grid_positions(nx, ny; spacing=1.0, centered=false)
@@ -23,6 +23,7 @@ line_positions(n::Integer; spacing = 1.0) = [(spacing * (i - 1),) for i in 1:n]
 the convention for a periodic box (e.g. a spatial E/I sheet).
 """
 function grid_positions(nx::Integer, ny::Integer; spacing = 1.0, centered::Bool = false)
+    spacing = to_length(spacing)
     centered || return [(spacing * (i - 1), spacing * (j - 1)) for j in 1:ny for i in 1:nx]
     return [(spacing * (i - 0.5), spacing * (j - 0.5)) for j in 1:ny for i in 1:nx]
 end
@@ -33,8 +34,10 @@ end
 `n` neurons evenly placed on a circle (a ring topology; the wraparound is built into the
 geometry, so no `period` is needed).
 """
-ring_positions(n::Integer; radius = 1.0) =
-    [(radius * cos(2π * (i - 1) / n), radius * sin(2π * (i - 1) / n)) for i in 1:n]
+function ring_positions(n::Integer; radius = 1.0)
+    radius = to_length(radius)
+    return [(radius * cos(2π * (i - 1) / n), radius * sin(2π * (i - 1) / n)) for i in 1:n]
+end
 
 export line_positions, grid_positions, ring_positions
 
@@ -51,27 +54,35 @@ export line_positions, grid_positions, ring_positions
     return sqrt(s)
 end
 
+# Lengths may have units, which are stripped to μm wherever a length comes in. Plain lengths only have to agree among
+# themselves. A kernel that types its distance as a quantity, as in `f(d::Unitful.Length)`, gets it in μm with its unit,
+# and any other kernel gets the plain number.
+function _takes_length(kernel)
+    unit = _unit(Val(:μm))
+    unit === nothing || applicable(kernel, 1.0) || !applicable(kernel, 1.0 * unit) || return d -> kernel(d * unit)
+    return kernel
+end
 # Connection kernels: distance → probability in [0, 1]
 """
     gaussian_kernel(σ; pmax=1.0)
 
 A Gaussian connection kernel `d -> pmax·exp(-d²/2σ²)`.
 """
-gaussian_kernel(σ; pmax = 1.0) = d -> pmax * exp(-d^2 / (2 * σ^2))
+gaussian_kernel(σ; pmax = 1.0) = (σ = to_length(σ); d -> pmax * exp(-to_length(d)^2 / (2 * σ^2)))
 
 """
     exponential_kernel(λ; pmax=1.0)
 
 An exponential connection kernel `d -> pmax·exp(-d/λ)`.
 """
-exponential_kernel(λ; pmax = 1.0) = d -> pmax * exp(-d / λ)
+exponential_kernel(λ; pmax = 1.0) = (λ = to_length(λ); d -> pmax * exp(-to_length(d) / λ))
 
 """
     box_kernel(r; p=1.0)
 
 A top-hat kernel: probability `p` within radius `r`, else 0 (local/neighbourhood connectivity).
 """
-box_kernel(r; p = 1.0) = d -> d ≤ r ? p : zero(p)
+box_kernel(r; p = 1.0) = (r = to_length(r); d -> to_length(d) ≤ r ? p : zero(p))
 
 export gaussian_kernel, exponential_kernel, box_kernel
 
@@ -93,6 +104,8 @@ function distance_prob(
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
+    positions, period = to_length(positions), to_length(period)
+    kernel = _takes_length(kernel)
     npost = length(positions)
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npost; index_type)
     dseed = domain_seed(seed, DOMAIN_DISTPROB)                         # independent of positions / other builders
@@ -107,7 +120,7 @@ function distance_prob(
             push!(edges, (Int(pre), Int(post), w, d))
         end
     end
-    return _csr(identity, arch, edges; npre = npost, npost, index_type)
+    return _csr(identity, arch, edges; npre = npost, npost, index_type, of_source.given)
 end
 export distance_prob
 
@@ -121,7 +134,7 @@ spatial network (e.g. a randomly placed inhibitory population). `sort=true` lexi
 points.
 """
 function random_positions(N::Integer, domain::Tuple; seed::Integer, sort::Bool = false)
-    D = length(domain)
+    D, domain = length(domain), to_length(domain)
     pseed = domain_seed(seed, DOMAIN_POSITIONS)   # independent of the connectivity builders' streams
     pts = [ntuple(d -> Float64(domain[d]) * draw_uniform(Float64, pseed, i, d), D) for i in 1:Int(N)]
     sort && sort!(pts)
@@ -192,6 +205,8 @@ function distance_fixed_count(
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
     )
+    positions, period = to_length(positions), to_length(period)
+    kernel = _takes_length(kernel)
     cnt = Int(count)
     cnt ≥ 0 || throw(ArgumentError("count must be ≥ 0 (got $cnt)"))
     # a non-zero `count` without sources or targets is caught by the exact-count check below, which says more
@@ -220,6 +235,6 @@ function distance_fixed_count(
     edges = append!(_edge_list(of_source), ((pre, post, of_source(pre)...) for (pre, post) in zip(h.pre, h.post)))
     sort!(edges; by = e -> (e[1], e[2]))                      # CSR order (by source, then target)
     npost = length(positions)
-    return _csr(identity, arch, edges; npre = npost, npost, index_type)
+    return _csr(identity, arch, edges; npre = npost, npost, index_type, of_source.given)
 end
 export distance_fixed_count

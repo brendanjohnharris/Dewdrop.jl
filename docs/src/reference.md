@@ -204,6 +204,7 @@ DewdropSolution
 SubSolution
 firing_rate
 raster
+with_units
 duration
 ```
 
