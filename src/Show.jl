@@ -376,23 +376,23 @@ Base.show(io::IO, net::DewdropNetwork) =
     print(io, "DewdropNetwork(N=", net.n, ", ", _npops(net.subpops), " pops, ", length(net.projections), " projs)")
 
 # === NetworkBuilder: the exact, unbuilt named hierarchy ===
-# projection sub-tree (builder/spec, `:full`): the synapse's parameters + the fixed-count edge budget. The
-# distance kernel and weight `adjust` are anonymous closures (no clean render), so they stay in the head/kw.
+# Show the edge count with the synapse parameters, without printing the kernel.
 function _proj_param_children(s::_ProjSpec)
-    rows, count = _param_children(s.synapse), get(_wiring(s), :count, nothing)
-    count === nothing || push!(rows, (string("count = ", _fmt(count)), Any[]))
+    rows = _param_children(s.synapse)
+    s isa _ConnSpec && s.rule isa DistanceFixedCount && push!(rows, (string("count = ", _fmt(s.rule.count)), Any[]))
     return rows
 end
+_rule_label(r::FixedProbability) = "p=$(_fmt(r.p))"
+_rule_label(r::FixedIndegree) = "indegree=$(_fmt(r.k))"
+_rule_label(r) = string(nameof(typeof(r)))
 function _builder_proj_head(s::_ProjSpec)
     head = string(_source_name(s), " → ", s.dst, "  ", nameof(typeof(s.synapse)))
-    kw = _wiring(s)
-    parts = String[]
-    (haskey(kw, :p) && kw.p isa Number) && push!(parts, "p=$(_fmt(kw.p))")
-    (haskey(kw, :indegree) && kw.indegree isa Number) && push!(parts, "indegree=$(_fmt(kw.indegree))")
+    s isa _InputSpec && return head
+    kw = s.kw
+    parts = [_rule_label(s.rule)]
     (haskey(kw, :weight) && kw.weight isa Number) && push!(parts, "w=$(_fmt(kw.weight))")
     (haskey(kw, :delay) && kw.delay isa Number) && push!(parts, "delay=$(_fmt(kw.delay))")
-    isempty(parts) || (head *= "  " * join(parts, " "))
-    return head
+    return head * "  " * join(parts, " ")
 end
 # shared builder/spec tree render (NetworkBuilder + the structured FrozenBuilder spec carry the same fields).
 function _show_builder(io::IO, arch, tspan, names, models, sizes, projspecs, drive; head::String, tag::String, stimuli = ())

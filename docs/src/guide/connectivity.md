@@ -168,8 +168,9 @@ conn = distance_prob(CPU(), pos; kernel = box_kernel(1.0), period = (5.0,),
                      weight = by_distance(strength), delay = by_distance(lag), seed = 1)
 ```
 
-Give [`by_distance`](@ref) the positions and any period when using [`fixed_prob`](@ref)
-or [`fixed_indegree`](@ref), since those constructors have no positions.
+In [`project!`](@ref), `by_distance(f)` uses the positions of the populations with every rule. Give it the
+positions when calling [`fixed_prob`](@ref) or [`fixed_indegree`](@ref) yourself, since those
+constructors have none. With these two, give `by_distance` the period as well.
 
 ```julia
 conn = fixed_indegree(CPU(), 100, 100, 10; weight = 0.2,
