@@ -45,7 +45,7 @@ _can_share(p) = p.plasticity === nothing && _adds_up(p.synapse) && p.conn isa Sp
 # What `init` uses: nothing for a single projection, whose type the compiler then knows, and in training, since Enzyme
 # cannot follow types that depend on which synapses are equal.
 _find_sharing(::Union{Tuple{}, Tuple{Any}}, backend, N, overrides) = nothing
-_find_sharing(ps::Tuple, ::Differentiable, N, overrides) = nothing
+_find_sharing(::Tuple{Any, Any, Vararg}, ::Differentiable, N, overrides) = nothing
 _find_sharing(ps::Tuple, backend, N, overrides) = _sharing(ps, N; apart = _overridden(overrides))
 # `syn_overrides` gives the synapse of a projection values for each member, so it needs a state of its own.
 _overridden(::Nothing) = ()
