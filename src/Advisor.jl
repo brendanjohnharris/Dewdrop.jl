@@ -70,17 +70,16 @@ function _advise_static(prob::DewdropNetwork)
         _emit(
             :float32,
             "running Float64 on the GPU. Float32 state (e.g. `LIF(; τ = 20.0f0, …)` with " *
-                "`FixedStep(0.1f0)` and Float32 weights) runs ~1.7-2.4× faster combined with Int32 " *
-                "indices, and matches Float64 dynamics to within ~5%."
+                "`FixedStep(0.1f0)` and Float32 weights) runs ~1.1-1.4× faster, takes less memory, and matches " *
+                "Float64 dynamics to within ~5%."
         )
     end
     for conn in _conns(prob)
         if eltype(conn.post) === Int && 0 < nedges(conn) < typemax(Int32)
             _emit(
                 :int32,
-                "connectivity uses 64-bit indices (nedges = $(nedges(conn))). Pass " *
-                    "`index_type = Int32` to `fixed_prob`/`SparseCSR` to halve the scatter's index " *
-                    "bandwidth (~1.5-2×, bit-identical)."
+                "connectivity uses 64-bit indices (nedges = $(nedges(conn))). Leave out `index_type`, or pass " *
+                    "`Int32`, to halve the scatter's index bandwidth (~1.2-3.6×, bit-identical)."
             )
             break
         end

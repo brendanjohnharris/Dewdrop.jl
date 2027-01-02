@@ -138,7 +138,7 @@ end
 _registry(nb::NetworkBuilder) = _registry(nb.names, nb.sizes)
 
 """
-    project!(nb, src => dst, synapse, rule; weight, delay, seed, index_type=Int, plasticity=nothing, adjust=nothing) -> nb
+    project!(nb, src => dst, synapse, rule; weight, delay, seed, index_type=nothing, plasticity=nothing, adjust=nothing) -> nb
     project!(nb, src => dst, synapse, conn; plasticity=nothing, adjust=nothing) -> nb
     project!(nb, src, synapse, …; …) -> nb
 
@@ -180,7 +180,7 @@ function project!(
         isempty(missing) || throw(
             ArgumentError("$(_project_call(pair)) is missing $(_kw_names(missing)). Pass `weight`, `delay` and `seed` with a rule.")
         )
-        args = (; weight, delay, seed, index_type = something(index_type, Int))
+        args = (; weight, delay, seed, index_type)
     end
     push!(nb.projspecs, _ConnSpec(pair.first, pair.second, synapse, rule, args, adjust, plasticity))
     return nb
@@ -273,7 +273,7 @@ end
 
 """
     drive!(nb, target, synapse, connections; rate, n_ext, weight=1.0, delay=1.0,
-           seed=nothing, fire_seed=nothing, plasticity=nothing, adjust=nothing, index_type=Int) -> nb
+           seed=nothing, fire_seed=nothing, plasticity=nothing, adjust=nothing, index_type=nothing) -> nb
     drive!(nb, target, synapse, connections; spikes, …) -> nb
     drive!(nb, target, synapse; p, …) -> nb
 
@@ -326,7 +326,7 @@ function drive!(
         firing = spikes
     end
     seed = seed % UInt64 ⊻ 0x243f6a8885a308d3     # wiring stream, independent of the per-step firing stream
-    args = (; weight = something(weight, 1.0), delay = something(delay, 1.0), seed, index_type = something(index_type, Int))
+    args = (; weight = something(weight, 1.0), delay = something(delay, 1.0), seed, index_type)
     push!(nb.projspecs, _SourceSpec(target, synapse, connections, args, adjust, plasticity, Int(n_ext), firing))
     return nb
 end
