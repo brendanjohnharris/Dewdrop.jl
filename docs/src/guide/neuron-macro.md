@@ -185,7 +185,7 @@ to support per-neuron values and parameter sweeps. See [changing fields of a cus
 
 With more variables, define [`step_state`](@ref). Its argument `s` is a named tuple of the
 variables in [`statevars`](@ref) order, excluding `:refrac`. Return the same names in the
-same order. Dewdrop handles the timer. Define [`spike_state`](@ref) to change any variable
+same order; other names stop the run with an error. Dewdrop handles the timer. Define [`spike_state`](@ref) to change any variable
 at a spike. By default Dewdrop resets only `V`.
 
 [Izhikevich's 2003 simulation](https://www.izhikevich.org/publications/net.m) tests the

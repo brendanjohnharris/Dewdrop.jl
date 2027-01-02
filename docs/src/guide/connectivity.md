@@ -264,7 +264,8 @@ The same holds for the delays in a list of edges given to [`SparseCSR`](@ref).
 With `Unitful` loaded, a delay may also be a quantity, such as `1500u"μs"` (see [units](units.md)).
 
 [`steps`](@ref) requires `n ≥ 1`: the fixed-step engine delivers no earlier than the next step, so it
-cannot represent a within-step delay. Internally the connectome holds the delay as given (Float ms or
+cannot represent a within-step delay. A delay in steps that is less than 1 when the run starts, for instance since
+`adjust` set it to 0, stops with an error. Internally the connectome holds the delay as given (Float ms or
 Int steps, but not a mixture) and the scatter always reads resolved integer steps; the delivery uses a ring
 buffer, so arbitrarily distinct per-synapse delays cost the same O(1) delivery as a single global one.
 
