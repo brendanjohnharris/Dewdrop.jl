@@ -190,7 +190,8 @@ Give the unit of a state variable for [`with_units`](@ref). Return `:mV`, `:ms`,
 function state_unit end
 public state_unit
 
-@inline _cell_names(m) = filter(!=(:refrac), statevars(typeof(m)))
+@inline _cell_names(m) = _cell_names(Val(statevars(typeof(m))))
+@generated _cell_names(::Val{vars}) where {vars} = QuoteNode(Tuple(filter(!=(:refrac), collect(vars))))
 
 function _check_names(model, vars)
     (:V in vars && :refrac in vars && allunique(vars)) ||
@@ -229,15 +230,14 @@ function _check_state(model)
 end
 
 # Select the columns that belong to this group. The timer is updated by the engine.
-@inline function _cells(st, m)
-    names = _cell_names(m)
-    return StructArray(NamedTuple{names}(map(k -> getproperty(st, k), names)))
-end
+@inline _cells(st, m) = _cells(st, Val(_cell_names(m)))
+@generated _cells(st, ::Val{names}) where {names} =
+    Expr(:block, Expr(:meta, :inline), :(StructArray(NamedTuple{$names}(($((:(getproperty(st, $(QuoteNode(k)))) for k in names)...),)))))
 
 @inline _advance_unit(rule, m, s::NamedTuple{(:V,)}, gtot, itot, dt) =
     (; V = membrane_step(m, s.V, gtot, itot, dt))
 @inline _advance_unit(rule, m, s, gtot, itot, dt) = step_state(m, s, gtot, itot, dt)
-@inline _spike(m, s, fired) = fired ? map(x -> convert(float_type(m), x), spike_state(m, s)) : s
+@inline _spike(m, s, fired) = fired ? _map_values(x -> convert(float_type(m), x), spike_state(m, s)) : s
 @inline _hold(m, s, r, noise) = merge(s, (; V = ifelse(r > zero(r), oftype(r, reset_value(m)), s.V + noise)))
 
 # The separate :integrate and :reset phases of Serial and custom schedules.

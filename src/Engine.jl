@@ -492,7 +492,7 @@ _needs_arrivals(s) = _is_jump(s) || _shared_arrivals(s)
 @inline _deliver_to!(s, acc, integ) = deliver_due!(acc, _transmission(s).buf, integ.n)
 
 @inline function _jumps!(integ, V)
-    any(_is_jump, integ.syns) || return false
+    _any_tuple(_is_jump, integ.syns) || return false
     jumps = integ.arrivals
     @. jumps = -zero(V)    # like false in the fused sum, preserves a first -0.0
     _foreach_tuple!(_deliver_jump!, integ.syns, integ)

@@ -39,7 +39,7 @@ end
 end
 
 # Interpolate each variable between its values before and after a spike.
-@inline _fractional(m, cell, reset, s) = map((x, y) -> x - s * (x - y), cell, reset)
+@inline _fractional(m, cell, reset, s) = _map_values((x, y) -> x - s * (x - y), cell, reset)
 # Keep the increment itself, since (w + b) - w can lose bits of b.
 @inline _fractional(m::Union{AdaptLIF, AdEx, FNSNeuron}, cell, reset, s) =
     (; V = cell.V - s * (cell.V - reset.V), w = cell.w + s * spike_increment(m))
@@ -52,10 +52,10 @@ end
 end
 
 # Only a neuron that could spike has a jump, which may be undefined at the voltage of a refractory one.
-@inline _jumped(m, cell, free) = free ? map(oftype, cell, spike_state(m, cell)) : cell
+@inline _jumped(m, cell, free) = free ? _map_values(oftype, cell, spike_state(m, cell)) : cell
 
 # Fractional spikes for finite differences: value and derivative agree, so keep the precision of wider inputs.
-@inline _rounded(::FractionalSpikes, m, cell, next) = map((x, y) -> convert(promote_type(typeof(x), typeof(y)), y), cell, next)
+@inline _rounded(::FractionalSpikes, m, cell, next) = _map_values((x, y) -> convert(promote_type(typeof(x), typeof(y)), y), cell, next)
 @inline function _reset(rule::FractionalSpikes, m, cell, r, dt)
     r = _soft_tick(r, dt)
     free = r ≤ zero(r)
@@ -71,7 +71,7 @@ end
     y = _logistic(rule.β * (v - threshold_voltage(m)))
     s = free ? _with_gradient(oftype(v, fired), oftype(v, y)) : zero(v)
     reset = _jumped(m, cell, free)
-    next = map(_with_gradient, ifelse(fired, reset, cell), _fractional(m, cell, reset, s))
+    next = _map_values(_with_gradient, ifelse(fired, reset, cell), _fractional(m, cell, reset, s))
     return next, r1, s
 end
 @inline _threshold_input(m, v) = v

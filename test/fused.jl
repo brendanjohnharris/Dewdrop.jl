@@ -106,3 +106,60 @@ end
 
     @test_throws ArgumentError Dewdrop.init(prob, FixedStep(0.1); step = :bogus)
 end
+
+# Julia loses the types of a tuple with more than about 30 elements in `Base.tail`, `map`, `filter` and `any`. A step then
+# allocates for each neuron, hundreds of times slower.
+@testsnippet ManyParts begin
+    const K = 34
+    lif = LIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    network_of(model = lif; n = 40, kw...) = DewdropNetwork(model, n; input = 20.0, tspan = (0.0, 5.0), kw...)
+    function bytes(net; kw...)
+        integ = init(net, FixedStep(0.1); kw...)
+        step!(integ); step!(integ)
+        return @allocated step!(integ)
+    end
+end
+
+@testitem "a step with many projections does not allocate" setup = [ManyParts] begin
+    kinds = (CurrentSynapse(; τ = 2.0), DeltaSynapse(), ConductanceSynapse(; τ = 2.0, Erev = 0.0))
+    wiring(j) = fixed_prob(CPU(), 40, 40, 0.1; weight = 0.1, delay = 1.0, seed = j)
+    net = network_of(; projections = Tuple(Projection(kinds[mod1(j, 3)], wiring(j)) for j in 1:K))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+        @test bytes(net; kw...) == 0
+    end
+end
+
+@testitem "a step with many monitors, stimuli, and groups does not allocate" setup = [ManyParts] begin
+    record = NamedTuple(Symbol(:r, j) => (Trace(:V; of = j:j), Spikes(; of = j:j), Aggregate(Spikes(), sum))[mod1(j, 3)] for j in 1:K)
+    stimulus(j) = (FunctionalCurrent(t -> 0.1), FunctionalKick(t -> 0.1), FunctionalConductance(t -> 0.1; Erev = 0.0), WhiteNoise(0.1; seed = j))[mod1(j, 4)]
+    stimuli = ntuple(stimulus, K)
+    adapting = AdaptLIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0, a = 0.0, b = 1.0, τw = 50.0)
+    groups = MultiModel(ntuple(j -> isodd(j) ? lif : adapting, K), ntuple(_ -> 2, K))
+    for backend in (Serial(), Fused())
+        @test bytes(network_of(); backend, record) == 0
+        @test bytes(network_of(; stimuli); backend) == 0
+    end
+    @test bytes(network_of(groups; n = 2K)) == 0
+end
+
+@testitem "a step of a model with many variables does not allocate" setup = [ManyParts] begin
+    vars = [Symbol(:x, j) for j in 1:K]
+    @eval @neuron Wide begin
+        @parameters b = 1.0
+        @state V refrac $(vars...)
+        $([:(@step $x = $x + b * dt) for x in vars]...)
+        @asymptote I
+        @resistance 1
+        @timeconstant 10
+        @threshold V ≥ 15
+        $([:(@jump $x = $x / 2) for x in vars]...)
+        @reset 0
+        @refractory 2
+    end
+    net = network_of(Wide(); tspan = (0.0, 20.0))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+        @test bytes(net; kw...) == 0
+    end
+    sol = solve(net, FixedStep(0.1))
+    @test sum(sol.spike_count) > 0 && allequal(getproperty(sol.state.state, x) for x in vars)
+end

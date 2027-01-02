@@ -72,10 +72,20 @@ function allocate(arch::AbstractArchitecture, ::Type{T}, dims::Integer...) where
 end
 
 # Compile-time walk over a tuple, applying `f!` to each element. Every per-step phase hook is this
-# same unrolled recursion over the projection or monitor tuple; `::F where {F}` keeps the function
+# same unrolled walk over the projection or monitor tuple; `::F where {F}` keeps the function
 # argument specialised, so each call site still unrolls to straight-line code with no dispatch left.
-@inline _foreach_tuple!(f!::F, ::Tuple{}, args...) where {F} = nothing
-@inline function _foreach_tuple!(f!::F, t::Tuple, args...) where {F}
-    f!(first(t), args...)
-    return _foreach_tuple!(f!, Base.tail(t), args...)
+# Generated, since `Base.tail`, `map` and `filter` lose the types of a tuple with more than about 30 elements.
+@generated function _foreach_tuple!(f!::F, t::Union{Tuple, NamedTuple}, args...) where {F}
+    return Expr(:block, Expr(:meta, :inline), (:(f!(getfield(t, $i), args...)) for i in 1:fieldcount(t))..., nothing)
+end
+@generated _any_tuple(f::F, t::Tuple) where {F} = Expr(:block, Expr(:meta, :inline), Expr(:||, (:(f(t[$i])) for i in 1:fieldcount(t))..., false))
+@generated _rest(t::Tuple) = Expr(:block, Expr(:meta, :inline), Expr(:tuple, (:(t[$i]) for i in 2:fieldcount(t))...))
+# `map` over tuples of one length, or over the fields of named tuples by name.
+@generated function _map_values(f::F, t, rest...) where {F}
+    each = map(1:fieldcount(t)) do i
+        at = t <: NamedTuple ? QuoteNode(fieldname(t, i)) : i
+        :(f(getfield(t, $at), $((:(getfield(rest[$j], $at)) for j in 1:length(rest))...)))
+    end
+    values = Expr(:tuple, each...)
+    return Expr(:block, Expr(:meta, :inline), t <: NamedTuple ? :(NamedTuple{$(fieldnames(t))}($values)) : values)
 end

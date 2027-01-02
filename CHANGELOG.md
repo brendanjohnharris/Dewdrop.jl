@@ -77,6 +77,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- A network with more than 32 projections, stimuli, or monitors, or a model with 30 or more further variables, no longer
+  allocates in each step. With 40 projections a step took hundreds of times longer than with 32, and on a GPU it stopped
+  with an error (#103).
 - `DewdropNetwork` refuses a model with additional state variables and no step for them. These variables
   could stay at their initial values throughout the run. List `V` and `refrac` once each, use distinct names
   and leave `itot` and `gtot` for the total inputs recorded by `Trace`. `@neuron` checks at expansion (#28).
