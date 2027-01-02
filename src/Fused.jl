@@ -204,9 +204,9 @@ _cell_ns(h::Heterogeneous) = _cell_ns(h.base)
 
 _plain(::Union{Number, AbstractNeuronModel}) = true
 _plain(a::AbstractArray) = a isa Union{StridedArray, AbstractRange} && isbitstype(eltype(a))
-_plain(h::Heterogeneous) = all(_plain, values(h.params))
+_plain(h::Heterogeneous) = !_any_tuple(!_plain, values(h.params))
 _varies(::AbstractNeuronModel) = false
-_varies(h::Heterogeneous) = any(k -> k in (:τ, :R, :tref, :C, :gL, :τw, :τK), keys(h.params))
+_varies(h::Heterogeneous) = _any_tuple(k -> k in (:τ, :R, :tref, :C, :gL, :τw, :τK), keys(h.params))
 _shunts(s) = _syn_couple(typeof(s.model)) === Val(:conductance)
 
 # Device stream ordering keeps the scatter visible to the next step without a host sync.
