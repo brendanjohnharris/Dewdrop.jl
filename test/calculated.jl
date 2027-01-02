@@ -270,3 +270,31 @@ end
     D.for_each_post(f, c::MutableRow, i) = f(c.post, 1.0, 1)
     @test_throws "isbits" D._prepare(Device(), MutableRow(1), 0.1)
 end
+
+@testitem "calculated neighbors within a cutoff agree with stored ones" setup = [CalculatedRows, RowDevice] begin
+    # few candidates for a source take a thread for each spike, and many take a workgroup
+    function near(wrap, arch, kernel; side = 24)
+        nb = network(; arch, tspan = (0, 20))
+        population!(nb, :E, lif(), side^2; positions = grid_positions(side, side))
+        population!(nb, :I, lif(), 100; positions = random_positions(100, (side, side); seed = 2))
+        rule = DistanceKernel(kernel; period = (side, side))
+        project!(nb, :E => :all, syn(), wrap(rule); weight = by_distance(d -> 2.0f0 / (1 + Float32(d))), delay = by_distance(d -> 0.1 + 0.1d), seed = 4)
+        return start(build(nb; input = collect(Float32, range(15, 40; length = side^2 + 100))))
+    end
+    for (kernel, few) in ((box_kernel(1.0), true), (Cutoff(gaussian_kernel(3.0), 6.0), false), (box_kernel(1.0e6; p = 0.3), false)), arch in (CPU(), Device())
+        a, b = near(identity, arch, kernel), near(Calculated, arch, kernel)
+        draw = only(b.syns).conn.conn.draw
+        @test draw.near isa D._Cells && D._few(draw) == few
+        @test D.nedges(only(a.syns).conn) == D.nedges(only(b.syns).conn) > 1000
+        for _ in 1:60
+            step!(a)
+            step!(b)
+        end
+        @test sum(Array(a.spike_count)) > 200 && Array(a.spike_count) == Array(b.spike_count)
+        @test Array(a.state.state.V) == Array(b.state.state.V)
+        @test Array(only(a.syns).buf.slots) == Array(only(b.syns).buf.slots)
+        row = only(b.syns).conn.conn
+        visit(c) = @allocated D.for_each_post((post, weight, delay) -> nothing, c, 7)
+        arch isa CPU && visit(row) ≥ 0 && @test visit(row) == 0
+    end
+end

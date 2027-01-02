@@ -63,7 +63,7 @@ function _drawn(rule::FixedProbability, n, weight, delay, seed)
     return _drawn(n, draw, _placed(weight, n.positions), _placed(delay, n.positions), nothing, nothing)
 end
 function _drawn(rule::DistanceKernel, n, weight, delay, seed)
-    draw = _distance_pairs(seed, n.targets, rule.allow_self, rule.kernel, n.positions, rule.period)
+    draw = _distance_pairs(domain_seed(seed, DOMAIN_DISTPROB), n.targets, rule.allow_self, rule.kernel, n.positions, rule.period)
     if draw.period !== nothing && !isempty(draw.positions)
         length(draw.period) == length(first(draw.positions)) || throw(DimensionMismatch("Give DistanceKernel one box length per coordinate."))
     end
@@ -354,8 +354,8 @@ end
 const _LANES = 128
 @inline _stages(::_Gaps) = trailing_zeros(_LANES)
 @inline _stages(::_Pairs) = 0
-@inline _candidate(draw::_Gaps, start, lane, pre, table) = _stride(draw, start + lane, pre, table)
-@inline _candidate(::_Pairs, start, lane, pre, table) = lane
+@inline _advance(draw::_Gaps, start, lane, pre, table) = _stride(draw, start + lane, pre, table)
+@inline _advance(::_Pairs, start, lane, pre, table) = lane
 
 # One workgroup per spike. Gaps in a window depend only on their draw numbers.
 # Their inclusive prefix sum places all successes, even those omitted as self.
@@ -370,9 +370,9 @@ const _LANES = 128
     @uniform stop = 0
     @uniform stages = _stages(c.draw)
     pre = _source(list, I[1], Base.tail(I))
-    stop = pre in c.sources ? length(c.draw.targets) : 0
+    stop = pre in c.sources ? _ncandidates(c.draw, pre) : 0
     while carry < stop
-        @inbounds sums[lane, 1] = _candidate(c.draw, start, lane, pre, table)
+        @inbounds sums[lane, 1] = _advance(c.draw, start, lane, pre, table)
         @synchronize
         for stage in 0:(stages - 1)
             @inbounds begin
@@ -387,7 +387,7 @@ const _LANES = 128
             pos = carry + sums[lane, 1 + (stages & 1)]
             if pos <= stop
                 arrival = _Arrival(buf, now, Base.tail(I), _atomic_add!)
-                _visit_target(_Connection(arrival, c, pre), c.draw, pre, c.draw.targets[pos])
+                _visit_target(_Connection(arrival, c, pre), c.draw, pre, _candidate(c.draw, pre, pos))
             end
         end
         @synchronize
@@ -397,7 +397,11 @@ const _LANES = 128
     end
 end
 
+# A workgroup pays only for a source with many targets to test.
+_few(draw) = false
+_few(draw::_Pairs) = draw.near !== nothing && draw.near.most ≤ _LANES
 function _launch_rows!(c::_Drawn, buf, list, now, table)
+    _few(c.draw) && return invoke(_launch_rows!, Tuple{Any, Any, Any, Any, Any}, c, buf, list, now, table)
     members = Base.tail(size(list.active))
     dims = (_LANES * list.most, members...)
     group = (_LANES, map(_ -> 1, members)...)
