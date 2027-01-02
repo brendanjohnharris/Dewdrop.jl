@@ -246,6 +246,37 @@
                 end
             end
 
+            @testset "a network with more parts than Julia's short tuples hold" begin
+                cell = LIF(; τ = 10.0f0, EL = 0.0f0, Vθ = 15.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
+                function many(arch)
+                    wiring(j) = fixed_prob(arch, 200, 200, 0.05; weight = 0.3f0, delay = 1.0f0, seed = j)
+                    projections = Tuple(Projection(isodd(j) ? CurrentSynapse(; τ = 2.0f0) : DeltaSynapse(), wiring(j)) for j in 1:40)
+                    net = DewdropNetwork(cell, 200; input = collect(Float32, range(14, 20; length = 200)), tspan = (0.0f0, 50.0f0), arch, projections)
+                    record = NamedTuple(Symbol(:r, j) => Spikes(; of = j:j) for j in 1:40)
+                    return solve(net, FixedStep(0.1f0); record, progress = false)
+                end
+                on_gpu, on_cpu = many(Dewdrop.GPU()), many(Dewdrop.CPU())
+                @test Array(on_gpu.spike_count) == on_cpu.spike_count && sum(on_cpu.spike_count) > 200
+                @test sum(on_gpu.record.r40.data) == on_cpu.spike_count[40]
+                vars = [Symbol(:x, j) for j in 1:40]
+                @eval @neuron ManyVariables begin
+                    @parameters b = 1.0f0
+                    @state V refrac $(vars...)
+                    $([:(@step $x = $x + b * dt) for x in vars]...)
+                    @asymptote I
+                    @resistance 1
+                    @timeconstant 10
+                    @threshold V ≥ 15
+                    $([:(@jump $x = $x / 2) for x in vars]...)
+                    @reset 0
+                    @refractory 2
+                end
+                wide(arch) = solve(DewdropNetwork(Base.invokelatest(ManyVariables), 50; input = 20.0f0, tspan = (0.0f0, 50.0f0), arch), FixedStep(0.1f0); progress = false)
+                g, c = Base.invokelatest(wide, Dewdrop.GPU()), Base.invokelatest(wide, Dewdrop.CPU())
+                @test Array(g.spike_count) == c.spike_count && sum(c.spike_count) > 0
+                @test Array(g.state.state.x40) ≈ c.state.state.x40
+            end
+
             @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
                 function ei(::Type{T}, N, IT; Tend = 150.0) where {T}
                     mm = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))

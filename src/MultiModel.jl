@@ -83,7 +83,7 @@ end
 @inline _union_columns(arch, ::Type{T}, dims::Dims, ::Tuple{}) where {T} = NamedTuple()
 @inline function _union_columns(arch, ::Type{T}, dims::Dims, models::Tuple) where {T}
     this = _group_columns(arch, T, dims, Val(statevars(typeof(first(models)))))
-    return merge(this, _union_columns(arch, T, dims, Base.tail(models)))
+    return merge(this, _union_columns(arch, T, dims, _rest(models)))
 end
 @inline function _group_columns(arch, ::Type{T}, dims::Dims, ::Val{names}) where {T, names}
     cols = ntuple(_ -> fill!(allocate(arch, T, dims...), zero(T)), Val(length(names)))

@@ -40,19 +40,19 @@ stim_point(::Type{S}) where {S <: AbstractStimulus} = throw(ArgumentError("$(nam
     return _narrow(typeof(x.dt), to_conductance(g)), _narrow(typeof(x.dt), to_current(i))
 end
 
-# * point-filtered tuple unrolls (compile-time, Base.tail)
+# * point-filtered tuple unrolls (compile-time)
 # Each point sums only its own kind. An absent kick or noise preserves the type and sign of `v`
 # because `v + false === v`.
 
 # Kicks read the starting voltage and add to it after the synaptic jumps.
 @inline _stim_kick(::Tuple{}, x) = false
-@inline _stim_kick(rest::Tuple, x) = _kick1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
+@inline _stim_kick(rest::Tuple, x) = _kick1(stim_point(typeof(first(rest))), first(rest), _rest(rest), x)
 @inline _kick1(::Val, s, r, x) = _stim_kick(r, x)
 @inline _kick1(::Val{:kick}, s, r, x) = _kick(s, x) + _stim_kick(r, x)
 
 # :noise → added to v_adv under the refractory gate
 @inline _stim_noise(::Tuple{}, x) = false
-@inline _stim_noise(rest::Tuple, x) = _noise1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
+@inline _stim_noise(rest::Tuple, x) = _noise1(stim_point(typeof(first(rest))), first(rest), _rest(rest), x)
 @inline _noise1(::Val, s, r, x) = _stim_noise(r, x)
 @inline _noise1(::Val{:noise}, s, r, x) = _noise(s, x) + _stim_noise(r, x)
 
@@ -60,11 +60,11 @@ end
 # add; with no :current stimulus the base is `z`, the gtot-typed zero.
 @inline _stim_itot(stimuli::Tuple, x) = _stim_itot(stimuli, zero(x.v), x)
 @inline _stim_itot(::Tuple{}, z, x) = z
-@inline _stim_itot(rest::Tuple, z, x) = _cur0(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), z, x)
+@inline _stim_itot(rest::Tuple, z, x) = _cur0(stim_point(typeof(first(rest))), first(rest), _rest(rest), z, x)
 @inline _cur0(::Val, s, r, z, x) = _stim_itot(r, z, x)
 @inline _cur0(::Val{:current}, s, r, z, x) = _curΣ(_current(s, x), r, x)
 @inline _curΣ(acc, ::Tuple{}, x) = acc
-@inline _curΣ(acc, r::Tuple, x) = _cur1(stim_point(typeof(first(r))), acc, first(r), Base.tail(r), x)
+@inline _curΣ(acc, r::Tuple, x) = _cur1(stim_point(typeof(first(r))), acc, first(r), _rest(r), x)
 @inline _cur1(::Val, acc, s, r, x) = _curΣ(acc, r, x)
 @inline _cur1(::Val{:current}, acc, s, r, x) = _curΣ(acc + _current(s, x), r, x)
 
@@ -75,7 +75,7 @@ end
 # :conductance → (Δg, Δi), COBA-shaped, appended after synapse accumulation (prescribed g(t) only; Poisson
 # conductance is a synapse/projection). Summed with the `(false, false)` strong-zero identity.
 @inline _stim_gtot(::Tuple{}, x) = (false, false)
-@inline _stim_gtot(rest::Tuple, x) = _cond1(stim_point(typeof(first(rest))), first(rest), Base.tail(rest), x)
+@inline _stim_gtot(rest::Tuple, x) = _cond1(stim_point(typeof(first(rest))), first(rest), _rest(rest), x)
 @inline _cond1(::Val, s, r, x) = _stim_gtot(r, x)
 @inline function _cond1(::Val{:conductance}, s, r, x)
     (g, i) = _conductance(s, x)
@@ -106,7 +106,7 @@ Base.broadcastable(step::_StimStep) = (step,)   # a `Ref` of an argument allocat
     x = stim_ctx(_resolve(step.model, i), v, (i,), 1, step.n, step.t, step.dt, 0)
     return f(step.stimuli, x)
 end
-@inline _has_stim(step, point) = any(s -> stim_point(typeof(s)) === point, step.stimuli)
+@inline _has_stim(step, point) = _any_tuple(s -> stim_point(typeof(s)) === point, step.stimuli)
 
 # Read the pair once. Only a device needs an array of pairs.
 @inline function _stim_gtot!(gtot, itot, step, V)

@@ -6,10 +6,9 @@ using KernelAbstractions: @kernel, @index
 
 # Each synapse sees the voltage at the start of the step. Apply the jumps only
 # after all projections have contributed their currents and conductances.
-@inline _syn_contribute(::Tuple{}, x, vj, gtot, itot) = (vj, gtot, itot)
-@inline function _syn_contribute(syns::Tuple, x, vj, gtot, itot)
-    vj, gtot, itot = _syn_one(first(syns), x, vj, gtot, itot)
-    return _syn_contribute(Base.tail(syns), x, vj, gtot, itot)
+@generated function _syn_contribute(syns::Tuple, x, vj, gtot, itot)
+    each = (:((vj, gtot, itot) = _syn_one(syns[$i], x, vj, gtot, itot)) for i in 1:fieldcount(syns))
+    return Expr(:block, Expr(:meta, :inline), each..., :((vj, gtot, itot)))
 end
 
 # Both operands are nonnegative. Unsigned remainder lets LLVM move the division
@@ -53,7 +52,7 @@ struct ThresholdSpikes end
 
 # The step of a custom model can return other number types than the columns hold, as with a literal. Test the threshold on
 # what they will hold. Built-in models do so only in `Float16`, beside a wider stimulus, and keep that precision.
-@inline _rounded(rule, m, cell, next) = map(oftype, cell, next)
+@inline _rounded(rule, m, cell, next) = _map_values(oftype, cell, next)
 @inline _rounded(::ThresholdSpikes, ::Union{LIF, AdaptLIF, AdEx, FNSNeuron}, cell, next) = next
 
 @inline function _hard_reset(m, r, dt, test_v, tref)
@@ -111,7 +110,7 @@ end
 @inline _streams(::DewdropIntegrator) = nothing
 @inline _threaded(integ::DewdropIntegrator, ::ThresholdSpikes) = integ.threaded
 @inline _cell_groups(m, rows) = ((m, rows),)
-@inline _cell_groups(mm::MultiModel, rows) = map(tuple, mm.models, mm.ranges)
+@inline _cell_groups(mm::MultiModel, rows) = _map_values(tuple, mm.models, mm.ranges)
 
 @inline function _launch_groups!(integ, rule)
     groups = _cell_groups(integ.model, axes(integ.spiked, 1))
@@ -189,7 +188,7 @@ function _threads_pay(m, syns, stimuli, N, nt)
     _vectorizes(m, syns, stimuli) || return true
     pays(ns) = N * ns ≥ 1000 * (10 + nt)
     ns = _cell_ns(m) + 0.2 * length(syns)
-    return pays(ns) || (pays(ns + 2) && (_varies(m) || any(_shunts, syns)))    # 2 ns if each cell finds its own coefficients
+    return pays(ns) || (pays(ns + 2) && (_varies(m) || _any_tuple(_shunts, syns)))    # 2 ns if each cell finds its own coefficients
 end
 _vectorizes(m, syns, stimuli) =
     float_type(m) <: Union{Float32, Float64} && syns isa Tuple{Vararg{Union{SynState, BatchedSyn}}} &&
@@ -205,9 +204,9 @@ _cell_ns(h::Heterogeneous) = _cell_ns(h.base)
 
 _plain(::Union{Number, AbstractNeuronModel}) = true
 _plain(a::AbstractArray) = a isa Union{StridedArray, AbstractRange} && isbitstype(eltype(a))
-_plain(h::Heterogeneous) = all(_plain, values(h.params))
+_plain(h::Heterogeneous) = !_any_tuple(!_plain, values(h.params))
 _varies(::AbstractNeuronModel) = false
-_varies(h::Heterogeneous) = any(k -> k in (:τ, :R, :tref, :C, :gL, :τw, :τK), keys(h.params))
+_varies(h::Heterogeneous) = _any_tuple(k -> k in (:τ, :R, :tref, :C, :gL, :τw, :τK), keys(h.params))
 _shunts(s) = _syn_couple(typeof(s.model)) === Val(:conductance)
 
 # Device stream ordering keeps the scatter visible to the next step without a host sync.

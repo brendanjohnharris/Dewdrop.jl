@@ -106,3 +106,110 @@ end
 
     @test_throws ArgumentError Dewdrop.init(prob, FixedStep(0.1); step = :bogus)
 end
+
+# Julia loses the types of a tuple with more than about 30 elements in `Base.tail`, `map`, `filter` and `any`. A step then
+# allocates for each neuron, hundreds of times slower.
+@testsnippet ManyParts begin
+    const K = 34
+    lif = LIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    network_of(model = lif; n = 40, kw...) = DewdropNetwork(model, n; input = 20.0, tspan = (0.0, 5.0), kw...)
+    function bytes(net; kw...)
+        integ = init(net, FixedStep(0.1); kw...)
+        step!(integ); step!(integ)
+        return @allocated step!(integ)
+    end
+end
+
+@testitem "a step with many projections does not allocate" setup = [ManyParts] begin
+    kinds = (CurrentSynapse(; τ = 2.0), DeltaSynapse(), ConductanceSynapse(; τ = 2.0, Erev = 0.0))
+    wiring(j) = fixed_prob(CPU(), 40, 40, 0.1; weight = 0.1, delay = 1.0, seed = j)
+    net = network_of(; projections = Tuple(Projection(kinds[mod1(j, 3)], wiring(j)) for j in 1:K))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
+        @test bytes(net; kw...) == 0
+    end
+end
+
+@testitem "a step with many monitors, stimuli, and groups does not allocate" setup = [ManyParts] begin
+    record = NamedTuple(Symbol(:r, j) => (Trace(:V; of = j:j), Spikes(; of = j:j), Aggregate(Spikes(), sum))[mod1(j, 3)] for j in 1:K)
+    stimulus(j) = (FunctionalCurrent(t -> 0.1), FunctionalKick(t -> 0.1), FunctionalConductance(t -> 0.1; Erev = 0.0), WhiteNoise(0.1; seed = j))[mod1(j, 4)]
+    stimuli = ntuple(stimulus, K)
+    adapting = AdaptLIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0, a = 0.0, b = 1.0, τw = 50.0)
+    groups = MultiModel(ntuple(j -> isodd(j) ? lif : adapting, K), ntuple(_ -> 2, K))
+    for backend in (Serial(), Fused())
+        @test bytes(network_of(); backend, record) == 0
+        @test bytes(network_of(; stimuli); backend) == 0
+    end
+    @test bytes(network_of(groups; n = 2K)) == 0
+end
+
+@testitem "a step of a model with many variables does not allocate" setup = [ManyParts] begin
+    vars = [Symbol(:x, j) for j in 1:K]
+    @eval @neuron Wide begin
+        @parameters b = 1.0
+        @state V refrac $(vars...)
+        $([:(@step $x = $x + $j * b * dt) for (j, x) in pairs(vars)]...)
+        @asymptote I
+        @resistance 1
+        @timeconstant 10
+        @threshold V ≥ 15
+        $([:(@jump $x = $x / 2) for x in vars]...)
+        @reset 0
+        @refractory 2
+    end
+    net = network_of(Wide(); tspan = (0.0, 20.0))
+    for kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+        @test bytes(net; kw...) == 0
+    end
+    sol = solve(net, FixedStep(0.1))
+    # V reaches 15 of 20 after τ log(4) = 13.9 ms, and each variable, which grows at its own rate, halves there
+    @test all(==(1), sol.spike_count)
+    @test all(j -> getproperty(sol.state.state, vars[j])[1] ≈ j * (20 - 13.9 / 2), 1:K)
+end
+
+@testitem "a model that returns other variables is refused" tags = [:fast] begin
+    import Dewdrop as D
+    struct Driven <: D.AbstractNeuronModel
+        key::Symbol                                    # so the compiler cannot know the names
+    end
+    D.statevars(::Type{Driven}) = (:V, :refrac, :u)
+    D.float_type(::Driven) = Float64
+    D.threshold(::Driven, V) = V ≥ 1
+    D.threshold_voltage(::Driven) = 1.0
+    D.reset_value(::Driven) = 0.0
+    D.refractory(::Driven) = 0.0
+    D.step_state(m::Driven, s, g, i, dt) = merge(s, NamedTuple{(m.key,)}((s.u + dt,)))
+    run(key; kw...) = solve(DewdropNetwork(Driven(key), 1; input = 20.0, tspan = (0.0, 0.2)), FixedStep(0.1); kw...).state.state.u
+    for kw in ((; backend = Fused()), (; backend = Differentiable()), (; batch = 2))
+        @test all(≈(0.2), run(:u; kw...))
+        @test_throws r"variables \(:V, :u\), in this order.*:w" run(:w; kw...)
+    end
+end
+
+@testitem "a step with many parameters per neuron or member does not allocate" setup = [ManyParts] begin
+    parameters = [Symbol(:p, j) for j in 1:K]
+    @eval @neuron ManyParameters begin
+        @parameters $(parameters...)
+        @state V refrac
+        @asymptote I + p1 + $(last(parameters))
+        @resistance 1
+        @timeconstant 1
+        @threshold V ≥ 50
+        @reset 0
+        @refractory 2
+    end
+    m = ManyParameters(ones(K)...)
+    varied = NamedTuple{Tuple(parameters)}(ntuple(j -> fill(Float64(j), 8), K))
+    @test bytes(network_of(Heterogeneous(m, varied); n = 8)) == 0
+    @test bytes(network_of(m; n = 1); batch = 8, model_overrides = varied) == 0
+    @test convertfloat(Float32, varied) isa NamedTuple{Tuple(parameters), NTuple{K, Vector{Float32}}}
+end
+
+@testitem "the types of a run with many parts stay known" setup = [ManyParts] begin
+    wiring = fixed_prob(CPU(), 8, 8, 0.3; weight = 0.25, delay = steps(1), seed = 1)
+    net = network_of(; n = 8, projections = ntuple(_ -> Projection(DeltaSynapse(), wiring), K))
+    @test @inferred(init(net, FixedStep(0.1); backend = Differentiable())) isa Dewdrop.DewdropIntegrator
+    record = NamedTuple(Symbol(:r, j) => Trace(:V) for j in 1:K)
+    for kw in ((;), (; batch = 2))
+        @test isconcretetype(Base.promote_op(solve!, typeof(init(network_of(), FixedStep(0.1); record, kw...))))
+    end
+end

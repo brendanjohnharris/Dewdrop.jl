@@ -200,9 +200,8 @@ end
     return nothing
 end
 
-# Walk the values tuple. Taking tails of a NamedTuple can allocate.
-@inline _record_all!(ms::NamedTuple, integ) = _foreach_tuple!(record!, values(ms), integ)
-@inline _finalize_all!(ms::NamedTuple) = _foreach_tuple!(_finalize!, values(ms))
+@inline _record_all!(ms::NamedTuple, integ) = _foreach_tuple!(record!, ms, integ)
+@inline _finalize_all!(ms::NamedTuple) = _foreach_tuple!(_finalize!, ms)
 @inline _finalize!(m::WindowMonitor) = flush!(m.buf)
 
 # Specs (user-facing) → materialised at `init` into runtime monitors
