@@ -71,21 +71,22 @@ We measure distance `d` in units of ``\sigma`` and axonal conduction speed `c` i
 ``\sigma``/ms. The delay (ms) is the sum of a fixed delay ``\tau_d`` and the travel
 time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 5`, and ``\tau_d = 10`` ms.
 
-Place the neurons with [`line_positions`](@ref) and connect them on the [`CPU`](@ref) with
-[`distance_prob`](@ref). The [`box_kernel`](@ref) connects every pair within ``10\sigma``, and
+Place the neurons with [`line_positions`](@ref) and connect them with [`project!`](@ref).
+The [`DistanceKernel`](@ref) of a [`box_kernel`](@ref) connects every pair within ``10\sigma``, and
 [`by_distance`](@ref) computes the weight and the delay of each connection from the distance.
 
 ```@example pulse
-function connections(N, ρ; G, τd, c = Inf)
-    kernel = box_kernel(10 + 0.5 / ρ)    # Cut off halfway between two neurons
-    weight = by_distance(d -> G * exp(-d) / (2ρ))
-    delay = by_distance(d -> τd + d / c)
-    return distance_prob(CPU(), line_positions(N; spacing = 1 / ρ); kernel, weight, delay, seed = 1)
+ρ = 50
+function line(N; G, τd, c = Inf, T = 1100.0)
+    nb = network(; tspan = (0.0, T))
+    population!(nb, :E, m, N; positions = line_positions(N; spacing = 1 / ρ))
+    rule = DistanceKernel(box_kernel(10 + 0.5 / ρ))    # Cut off halfway between two neurons
+    project!(nb, :E => :E, syn, rule; weight = by_distance(d -> G * exp(-d) / (2ρ)),
+             delay = by_distance(d -> τd + d / c), seed = 1)
+    return build(nb)
 end
 
-N, ρ = 5000, 50
-conn10 = connections(N, ρ; G, τd = 10, c = 5)
-length(conn10.weight)
+net10 = line(5000; G, τd = 10, c = 5)
 ```
 
 Each neuron has up to 500 targets on each side, with fewer near the ends of the line.
@@ -97,26 +98,22 @@ Golomb and Ermentrout inject current over at least one footprint length at the l
 of the line. We start the first 100 neurons (two footprint lengths) above threshold by
 passing their initial voltages `v0` to [`solve`](@ref).
 
-A [`Projection`](@ref) pairs the synapse with the connections in the [`DewdropNetwork`](@ref).
-We run for `T = 1100` ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
+We run for 1,100 ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
 recording, [`raster`](@ref) gives a time (ms) and a neuron index for each spike. We store
 each time at the corresponding index, leaving `NaN` for neurons that never fire.
 
 ```@example pulse
-function pulse(conn; dt = 0.1, T = 1100.0)
-    N = conn.npre
-    v0 = zeros(N)
+function pulse(net; dt = 0.1)
+    v0 = zeros(net.n)
     v0[1:2ρ] .= 2VT
-    proj = Projection(syn, conn)
-    prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, T), projection = proj)
-    sol = solve(prob, FixedStep(dt); v0, record = (spikes = Spikes(),))
+    sol = solve(net, FixedStep(dt); v0, record = (spikes = Spikes(),))
     t, ids = raster(sol)
-    times = fill(NaN, N)
+    times = fill(NaN, net.n)
     times[ids] .= t
     return times
 end
 
-t10 = pulse(conn10)
+t10 = pulse(net10)
 count(isfinite, t10)
 ```
 
@@ -131,8 +128,8 @@ fifth neuron over the last ten footprint lengths. We shift the time windows to a
 for the different starting stimulus.
 
 ```@example pulse
-conn12 = connections(N, ρ; G, τd = 12, c = 5)
-t12 = pulse(conn12)
+net12 = line(5000; G, τd = 12, c = 5)
+t12 = pulse(net12)
 neurons = 4500:5:5000
 
 fig = TwoPanel()
@@ -153,7 +150,7 @@ To check that the pauses persist at a finer time step, repeat (b) at 0.05 ms. Me
 longest interval (ms) between spikes of adjacent neurons, including those omitted from the plot.
 
 ```@example pulse
-t12fine = pulse(conn12; dt = 0.05)
+t12fine = pulse(net12; dt = 0.05)
 longest_gap(t) = maximum(diff(t[4500:5000]))
 round.(longest_gap.((t10, t12, t12fine)); digits = 2)
 ```
@@ -203,14 +200,13 @@ travel time over ``8\sigma`` between neurons 400 and 800.
 ```jldoctest
 let N = 1000, ρ = 50
     m = LIF(; τ = 30.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 2000.0)
-    conn = distance_prob(CPU(), line_positions(N; spacing = 1 / ρ);
-                         kernel = box_kernel(10 + 0.5 / ρ), seed = 1, delay = 0.0,
-                         weight = by_distance(d -> 60 * exp(-d) / (2ρ)))
-    proj = Projection(CurrentSynapse(; τ = 2.0), conn)
-    prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, 50.0), projection = proj)
+    nb = network(; tspan = (0.0, 50.0))
+    population!(nb, :E, m, N; positions = line_positions(N; spacing = 1 / ρ))
+    project!(nb, :E => :E, CurrentSynapse(; τ = 2.0), DistanceKernel(box_kernel(10 + 0.5 / ρ));
+             weight = by_distance(d -> 60 * exp(-d) / (2ρ)), delay = 0.0, seed = 1)
     v0 = [fill(2.0, 2ρ); zeros(N - 2ρ)]
     record = (spikes = Spikes(of = [400, 800]),)
-    sol = solve(prob, FixedStep(0.01); v0, record)
+    sol = solve(build(nb), FixedStep(0.01); v0, record)
     t, _ = raster(sol)
     isapprox(8 / (t[2] - t[1]), (7 + sqrt(34)) / 30; rtol = 0.01)
 end
@@ -231,18 +227,14 @@ ratio(v, τd) = τ0 * v * exp(-τd * v) / (2 * (1 + τ0 * v) * (1 + τ2 * v))
 nothing # hide
 ```
 
-For the simulation points, use 1,000 neurons and the same 0.01 ms step as in the check.
-Build the connections once per delay with ``G = 1`` pA, then rescale the weights for
-each ratio `q` of threshold to coupling strength.
+For the simulation points, use 1,000 neurons and the same 0.01 ms step as in the check,
+and build a network for each ratio `q` of threshold to coupling strength.
 
 ```@example pulse
 function speeds(ratios, τd)
-    conn = connections(1000, ρ; G = 1.0, τd)
-    footprint = copy(conn.weight)
-    map(ratios) do q
-        conn.weight .= peak_current(VT / q) .* footprint
-        t = pulse(conn; dt = 0.01, T = 200.0)
-        speed(t, 350:850)
+    return map(ratios) do q
+        net = line(1000; G = peak_current(VT / q), τd, T = 200.0)
+        speed(pulse(net; dt = 0.01), 350:850)
     end
 end
 
