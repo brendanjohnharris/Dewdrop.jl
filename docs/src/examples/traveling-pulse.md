@@ -60,7 +60,7 @@ The coupling ``g_{\mathrm{syn}}/V_T = 10`` in Fig. 1 gives ``G = 150`` pA.
 
 Connection strength falls by a factor of ``e`` over one synaptic footprint length
 ``\sigma`` (Eq. 5). We place ``\rho = 50`` neurons per footprint, spaced
-``\Delta x = \sigma/\rho`` apart. Neuron `i` is at position ``x_i = i\,\Delta x``.
+``\Delta x = \sigma/\rho`` apart. Neuron `i` is at position ``x_i = (i-1)\,\Delta x``.
 Replacing the integral in Eq. 3 by a sum gives the weight (pA) from neuron `i` to neuron `j`,
 
 ```math
@@ -69,23 +69,30 @@ G\,\Delta x\,\frac{e^{-|x_i-x_j|/\sigma}}{2\sigma}.
 
 We measure distance `d` in units of ``\sigma`` and axonal conduction speed `c` in
 ``\sigma``/ms. The delay (ms) is the sum of a fixed delay ``\tau_d`` and the travel
-time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 5`, and ``\tau_d = 10`` ms.
+time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 0.2` (5 ms per footprint length), and
+``\tau_d = 10`` ms. The caption of Fig. 1 gives `c` as 5 per ms, but the pulses in the figure travel
+as with 5 ms per footprint length.
 
-Place the neurons with [`line_positions`](@ref) and connect them on the [`CPU`](@ref) with
-[`distance_prob`](@ref). The [`box_kernel`](@ref) connects every pair within ``10\sigma``, and
-[`by_distance`](@ref) computes the weight and the delay of each connection from the distance.
+Start with an empty [`network`](@ref), and add the neurons with [`population!`](@ref) under the name `:E`,
+at the positions of [`line_positions`](@ref). Then [`project!`](@ref) connects `:E` to itself. The
+[`DistanceKernel`](@ref) of a [`box_kernel`](@ref) connects every pair within ``10\sigma``, and no neuron to
+itself. [`by_distance`](@ref) computes the weight and the delay of each connection from the distance.
+Finally, [`build`](@ref) makes the network that we can run.
 
 ```@example pulse
-function connections(N, ρ; G, τd, c = Inf)
-    kernel = box_kernel(10 + 0.5 / ρ)    # Cut off halfway between two neurons
-    weight = by_distance(d -> G * exp(-d) / (2ρ))
-    delay = by_distance(d -> τd + d / c)
-    return distance_prob(CPU(), line_positions(N; spacing = 1 / ρ); kernel, weight, delay, seed = 1)
+const ρ = 50    # neurons per footprint length
+function line(N; G, τd, c = Inf, T = 1600.0)
+    nb = network(; tspan = (0.0, T))
+    population!(nb, :E, m, N; positions = line_positions(N; spacing = 1 / ρ))
+    rule = DistanceKernel(box_kernel(10 + 0.5 / ρ))    # Cut off halfway between two neurons
+    project!(nb, :E => :E, syn, rule; weight = by_distance(d -> G * exp(-d) / (2ρ)),
+             delay = by_distance(d -> τd + d / c), seed = 1)
+    return build(nb)
 end
 
-N, ρ = 5000, 50
-conn10 = connections(N, ρ; G, τd = 10, c = 5)
-length(conn10.weight)
+@assert isconst(@__MODULE__, :ρ)    # a global that is not constant slows every weight # hide
+@assert [p[1] for p in line_positions(3; spacing = 1 / ρ)] ≈ (0:2) ./ ρ    # the x of the text # hide
+net10 = line(5000; G, τd = 10, c = 0.2)
 ```
 
 Each neuron has up to 500 targets on each side, with fewer near the ends of the line.
@@ -97,26 +104,23 @@ Golomb and Ermentrout inject current over at least one footprint length at the l
 of the line. We start the first 100 neurons (two footprint lengths) above threshold by
 passing their initial voltages `v0` to [`solve`](@ref).
 
-A [`Projection`](@ref) pairs the synapse with the connections in the [`DewdropNetwork`](@ref).
-We run for `T = 1100` ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
+We run for 1,600 ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
 recording, [`raster`](@ref) gives a time (ms) and a neuron index for each spike. We store
 each time at the corresponding index, leaving `NaN` for neurons that never fire.
 
 ```@example pulse
-function pulse(conn; dt = 0.1, T = 1100.0)
-    N = conn.npre
-    v0 = zeros(N)
+function pulse(net; dt = 0.1)
+    v0 = zeros(net.n)
     v0[1:2ρ] .= 2VT
-    proj = Projection(syn, conn)
-    prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, T), projection = proj)
-    sol = solve(prob, FixedStep(dt); v0, record = (spikes = Spikes(),))
+    sol = solve(net, FixedStep(dt); v0, record = (spikes = Spikes(),))
     t, ids = raster(sol)
-    times = fill(NaN, N)
+    times = fill(NaN, net.n)
     times[ids] .= t
     return times
 end
 
-t10 = pulse(conn10)
+t10 = pulse(net10)
+@assert all(isfinite, t10) && allequal(t10[1:2ρ]) # hide
 count(isfinite, t10)
 ```
 
@@ -127,19 +131,18 @@ neurons fire, so the pulse reaches the right end of the line.
 
 For this coupling, the paper gives a critical delay of 11.15 ms. Increase ``\tau_d``
 from 10 ms (a) to 12 ms (b), keeping the time step at 0.1 ms. As in Fig. 1, plot every
-fifth neuron over the last ten footprint lengths. We shift the time windows to account
-for the different starting stimulus.
+fifth neuron over the last ten footprint lengths.
 
 ```@example pulse
-conn12 = connections(N, ρ; G, τd = 12, c = 5)
-t12 = pulse(conn12)
-neurons = 4500:5:5000
+net12 = line(5000; G, τd = 12, c = 0.2)
+t12 = pulse(net12)
+neurons = 4501:5:5000
 
 fig = TwoPanel()
-for (i, τd, t, start) in ((1, 10, t10, 755), (2, 12, t12, 915))
+for (i, τd, t, start) in ((1, 10, t10, 1180), (2, 12, t12, 1340))
     ax = Axis(fig[1, i]; title = "Fixed delay $τd ms", xlabel = "Time (ms)",
-              ylabel = "Position x/σ", limits = (start, start + 120, 90, 100))
-    scatter!(ax, t[neurons], neurons ./ ρ; markersize = 4)
+              ylabel = "Position x/σ", limits = (start, start + 170, 90, 100))
+    scatter!(ax, t[neurons], (neurons .- 1) ./ ρ; markersize = 4)
 end
 addlabels!(fig)
 fig
@@ -153,13 +156,14 @@ To check that the pauses persist at a finer time step, repeat (b) at 0.05 ms. Me
 longest interval (ms) between spikes of adjacent neurons, including those omitted from the plot.
 
 ```@example pulse
-t12fine = pulse(conn12; dt = 0.05)
+t12fine = pulse(net12; dt = 0.05)
 longest_gap(t) = maximum(diff(t[4500:5000]))
+@assert round.(longest_gap.((t10, t12, t12fine)); digits = 2) == (0.3, 4.9, 5.8) # hide
 round.(longest_gap.((t10, t12, t12fine)); digits = 2)
 ```
 
-The longest gap grows from 0.2 to 4.8 ms as we increase the delay. At the finer step,
-the longest gap in the lurching pulse spans 113 steps (5.65 ms).
+The longest gap grows from 0.3 to 4.9 ms as we increase the delay. At the finer step,
+the longest gap in the lurching pulse spans 116 steps (5.80 ms).
 
 ## 5. Pulse velocity
 
@@ -186,11 +190,12 @@ function speed(t, neurons)
     var(x) / cov(x, t[neurons])
 end
 
+@assert round.((speed(t10, 2500:4500), speed(t12, 2500:4500)); digits = 3) == (0.074, 0.066) # hide
 round.((speed(t10, 2500:4500), speed(t12, 2500:4500)); digits = 3)
 ```
 
-The continuous pulse travels at ``0.115\sigma``/ms and the lurching pulse averages
-``0.096\sigma``/ms. Dewdrop holds the synaptic current constant within a step, increasing
+The continuous pulse travels at ``0.074\sigma``/ms and the lurching pulse averages
+``0.066\sigma``/ms. Dewdrop holds the synaptic current constant within a step, increasing
 the total charge by 2.5% at `dt = 0.1` ms. We reduce the step to 0.01 ms for the remaining
 runs, bringing the excess to 0.25%.
 
@@ -203,14 +208,13 @@ travel time over ``8\sigma`` between neurons 400 and 800.
 ```jldoctest
 let N = 1000, ρ = 50
     m = LIF(; τ = 30.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 2000.0)
-    conn = distance_prob(CPU(), line_positions(N; spacing = 1 / ρ);
-                         kernel = box_kernel(10 + 0.5 / ρ), seed = 1, delay = 0.0,
-                         weight = by_distance(d -> 60 * exp(-d) / (2ρ)))
-    proj = Projection(CurrentSynapse(; τ = 2.0), conn)
-    prob = DewdropNetwork(m, N; input = 0.0, tspan = (0.0, 50.0), projection = proj)
+    nb = network(; tspan = (0.0, 50.0))
+    population!(nb, :E, m, N; positions = line_positions(N; spacing = 1 / ρ))
+    project!(nb, :E => :E, CurrentSynapse(; τ = 2.0), DistanceKernel(box_kernel(10 + 0.5 / ρ));
+             weight = by_distance(d -> 60 * exp(-d) / (2ρ)), delay = 0.0, seed = 1)
     v0 = [fill(2.0, 2ρ); zeros(N - 2ρ)]
     record = (spikes = Spikes(of = [400, 800]),)
-    sol = solve(prob, FixedStep(0.01); v0, record)
+    sol = solve(build(nb), FixedStep(0.01); v0, record)
     t, _ = raster(sol)
     isapprox(8 / (t[2] - t[1]), (7 + sqrt(34)) / 30; rtol = 0.01)
 end
@@ -231,18 +235,14 @@ ratio(v, τd) = τ0 * v * exp(-τd * v) / (2 * (1 + τ0 * v) * (1 + τ2 * v))
 nothing # hide
 ```
 
-For the simulation points, use 1,000 neurons and the same 0.01 ms step as in the check.
-Build the connections once per delay with ``G = 1`` pA, then rescale the weights for
-each ratio `q` of threshold to coupling strength.
+For the simulation points, use 1,000 neurons and the same 0.01 ms step as in the check,
+and build a network for each ratio `q` of threshold to coupling strength.
 
 ```@example pulse
 function speeds(ratios, τd)
-    conn = connections(1000, ρ; G = 1.0, τd)
-    footprint = copy(conn.weight)
-    map(ratios) do q
-        conn.weight .= peak_current(VT / q) .* footprint
-        t = pulse(conn; dt = 0.01, T = 200.0)
-        speed(t, 350:850)
+    return map(ratios) do q
+        net = line(1000; G = peak_current(VT / q), τd, T = 200.0)
+        speed(pulse(net; dt = 0.01), 350:850)
     end
 end
 
@@ -278,7 +278,7 @@ makes the pulse travel faster. The slow branch is unstable at every coupling.
 
 ## Next steps
 
-- Halve `c` in step 2 and repeat step 3. Use `speed` to check how much longer the pulse
+- Double `c` in step 2 and repeat step 3. Use `speed` to check how much less time the pulse
   takes to travel one footprint length (Eq. 47).
 - [Connectivity and spatial networks](../guide/connectivity.md) describes how Dewdrop rounds
   delays to time steps.

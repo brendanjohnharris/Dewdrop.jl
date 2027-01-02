@@ -93,7 +93,7 @@ makedocs(;
     format,
     remotes = Dict(pkgdir(Dewdrop) => (GitHub("brendanjohnharris", "Dewdrop.jl"), "main")),
     doctest = true,
-    warnonly = [:cross_references, :missing_docs, :docs_block, :example_block],
+    warnonly = [:cross_references, :missing_docs, :docs_block],    # an example that fails stops the build
     modules,
     pages,
 )
