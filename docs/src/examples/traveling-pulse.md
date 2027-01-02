@@ -90,6 +90,8 @@ function line(N; G, τd, c = Inf, T = 1600.0)
     return build(nb)
 end
 
+@assert isconst(@__MODULE__, :ρ)    # a global that is not constant slows every weight # hide
+@assert [p[1] for p in line_positions(3; spacing = 1 / ρ)] ≈ (0:2) ./ ρ    # the x of the text # hide
 net10 = line(5000; G, τd = 10, c = 0.2)
 ```
 
@@ -118,6 +120,7 @@ function pulse(net; dt = 0.1)
 end
 
 t10 = pulse(net10)
+@assert all(isfinite, t10) && allequal(t10[1:2ρ]) # hide
 count(isfinite, t10)
 ```
 
@@ -155,6 +158,7 @@ longest interval (ms) between spikes of adjacent neurons, including those omitte
 ```@example pulse
 t12fine = pulse(net12; dt = 0.05)
 longest_gap(t) = maximum(diff(t[4500:5000]))
+@assert round.(longest_gap.((t10, t12, t12fine)); digits = 2) == (0.3, 4.9, 5.8) # hide
 round.(longest_gap.((t10, t12, t12fine)); digits = 2)
 ```
 
@@ -186,6 +190,7 @@ function speed(t, neurons)
     var(x) / cov(x, t[neurons])
 end
 
+@assert round.((speed(t10, 2500:4500), speed(t12, 2500:4500)); digits = 3) == (0.074, 0.066) # hide
 round.((speed(t10, 2500:4500), speed(t12, 2500:4500)); digits = 3)
 ```
 
