@@ -38,6 +38,6 @@ end
     # Each public name is on a page. The docs build only warns about one that is not.
     pages = [joinpath(dir, f) for (dir, _, files) in walkdir(dirname(guides)) for f in files if endswith(f, ".md")]
     blocks = [m[1] for page in pages for m in eachmatch(r"```@docs[^\n]*\n(.*?)```"s, read(page, String))]
-    shown = [Symbol(replace(first(split(line, '(')), "Dewdrop." => "")) for block in blocks for line in split(block, '\n')]
+    shown = [Symbol(replace(first(split(strip(line), '(')), "Dewdrop." => "")) for block in blocks for line in split(block, '\n')]
     @test setdiff(Base.names(Dewdrop), shown) == []
 end
