@@ -97,11 +97,15 @@ _subpop_index(ss::SubSolution) = _subpop_index(ss.parent)[ss.range]
 Dewdrop.connectivity(x; kwargs...) = heatmap(_weight_matrix(x); kwargs...)
 Dewdrop.connectivity!(ax, x; kwargs...) = heatmap!(ax, _weight_matrix(x); kwargs...)
 
-_weight_matrix(proj::Projection) = _dense_csr(proj.conn)
+_weight_matrix(::Dewdrop.AbstractConnectivity) = Dewdrop._requires_stored("A weight matrix")
+function _weight_matrix(proj::Projection)
+    Dewdrop._wiring(proj) isa SparseCSR || Dewdrop._requires_stored("A weight matrix")
+    return _dense_csr(proj.conn)
+end
 _weight_matrix(csr::SparseCSR) = _dense_csr(csr)
 function _weight_matrix(net::DewdropNetwork)
     isempty(net.projections) && throw(ArgumentError("network has no projections to show"))
-    Ms = [_dense_csr(p.conn) for p in net.projections]   # each binned onto the same grid
+    Ms = [_weight_matrix(p) for p in net.projections]   # each binned onto the same grid
     shp = size(first(Ms))
     # Returning `first(Ms)` here would draw one projection while looking like the whole network: a plot
     # that silently omits connections is worse than no plot.

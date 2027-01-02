@@ -22,6 +22,8 @@ struct Projection{SM <: AbstractSynapseModel, C <: AbstractConnectivity, PL}
     plasticity::PL       # an AbstractPlasticityRule (STDP) or `nothing` (static synapse); see Plasticity.jl
     function Projection(synapse::SM, conn::C, plasticity::PL) where {SM <: AbstractSynapseModel, C <: AbstractConnectivity, PL}
         source = is_source_synapse(synapse)
+        source && !(conn isa SparseCSR) && throw(ArgumentError("A drive needs an empty outer connectome. Give its rows to the source."))
+        plasticity === nothing || _wiring(synapse, conn) isa SparseCSR || _requires_stored(nameof(PL))
         taker = source && hasproperty(synapse, :synapse) ? synapse.synapse : synapse
         for giver in (conn, plasticity, source ? synapse : nothing)
             _check_kind(_given(giver), _takes(taker), giver, taker)
@@ -35,6 +37,10 @@ export Projection
 
 
 # A projection acts within the population, so its connectome is N × N; a drive's own one ends on the N neurons.
+# A virtual source supplies its own connections.
+_wiring(s, conn) = conn
+_wiring(p::Projection) = _wiring(p.synapse, p.conn)
+
 function _check_projection(p::Projection, N)
     s = p.synapse
     _check_wiring(s, "connectome", p.conn, N, N)
@@ -42,7 +48,8 @@ function _check_projection(p::Projection, N)
     hasproperty(s, :synapse) && is_source_synapse(s.synapse) && throw(
         ArgumentError("a $(nameof(typeof(s))) cannot wrap a $(nameof(typeof(s.synapse))): give each source a projection of its own")
     )
-    hasproperty(s, :extconn) && _check_wiring(s, "`extconn`", s.extconn, npre(s.extconn), N)
+    ext = _wiring(s, nothing)
+    ext === nothing || _check_wiring(s, "`extconn`", ext, npre(ext), N)
     nedges(p.conn) == 0 || throw(      # its delays are not those the ring was sized for
         ArgumentError(
             "the connectome of a $(nameof(typeof(s))) projection has $(nedges(p.conn)) edges, but must be empty: the " *
@@ -237,7 +244,7 @@ mutable struct DewdropIntegrator{M, ST, SM, A, S, T, B, C, SY, GT, AR, MO, CO, B
     const arrivals::AR           # scratch of a phase: weights for several accumulators, or voltage jumps; or `nothing`
     const monitors::MO           # NamedTuple of monitors (possibly empty); see Monitors.jl
     const sync_every::Int        # periodic device-sync cadence for long runs (0 = never); see Fused.jl
-    const compaction::CO         # CompactionScratch (scatter = :compacted) or `nothing`; see Compaction.jl
+    const compaction::CO         # active sources for compacted scatter or calculated connections, or `nothing`
     const backend::BK            # resolved execution backend (Serial/Fused/Turbo); routes the step, see Fused.jl
     const threaded::Bool         # false when the batch already occupies the CPU threads
     const subpops::SP            # named-subpopulation registry (host-side metadata; travels onto the solution)
@@ -349,12 +356,12 @@ Base.@constprop :aggressive function _init(
     end
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
-    foreach(p -> _check_projection(p, N), prob.projections)
-    _sharing === missing && (_sharing = _find_sharing(prob.projections, bk, N, nothing))
+    projections = _prepare_projections(prob, dt)
+    _sharing === missing && (_sharing = _find_sharing(projections, bk, N, nothing))
     syns = if _sharing === nothing
-        _map_values(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
+        _map_values(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), projections)
     else
-        _make_synstates(prob.projections, _sharing, record, dt) do j, p, conn, options
+        _make_synstates(projections, _sharing, record, dt) do j, p, conn, options
             _make_synstate(arch, p.synapse, conn, p.plasticity, T, N, dt; options...)
         end
     end
@@ -364,7 +371,7 @@ Base.@constprop :aggressive function _init(
     nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
     monitors = _make_monitors(record, prob, alg, size(spiked), nsteps, syns)
     foreach(m -> _check_record(bk, m), monitors)
-    compaction = _make_compaction(scatter, arch, N, bk)
+    compaction = _row_scratch(prob, spiked, _make_compaction(scatter, arch, N, bk))
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
     _check_clocks(stimuli, prob.projections, tspan[1], alg.dt, nsteps)
@@ -431,10 +438,11 @@ spiking networks. Pass `scatter = :edge` or `:compacted` to override it for a de
 function _resolve_scatter(scatter::Symbol, arch::AbstractArchitecture, projections, members::Integer = 1)
     scatter === :auto || return scatter
     (arch isa GPU && !isempty(projections) && all(p -> p.plasticity === nothing, projections)) || return :edge
-    src_bytes = sum(p -> nedges(p.conn) * sizeof(eltype(p.conn.src)), projections; init = 0)
+    stored = _conns(projections)
+    src_bytes = sum(c -> nedges(c) * sizeof(eltype(c.src)), stored; init = 0)
     src_bytes > _l2_cache_bytes(arch) ÷ 2 && return :compacted
     members > 1 || return :edge
-    counted = [nedges(p.conn) for p in projections if 0 < p.conn.maxdeg * npre(p.conn) ≤ 10 * nedges(p.conn)]
+    counted = [nedges(c) for c in stored if 0 < c.maxdeg * npre(c) ≤ 10 * nedges(c)]
     return members * sum(counted; init = 0) > 10^7 + 10^6 * length(counted) ? :compacted : :edge
 end
 
@@ -478,9 +486,11 @@ end
 # One generic synapse-state builder: allocate the accumulators named by `_syn_accumulators`, size the delay
 # ring, and derive the coefficients. (`PoissonSource` and plastic projections keep their own more-specific
 # `_make_synstate` methods, which wrap this.)
+_max_delay(c::SparseCSR) = maximum(c.delay; init = 0)
+_ring_scale(c::SparseCSR, N) = fixedpoint_scale(c.post, c.weight, N)
 function _make_synstate(
         arch, m::AbstractSynapseModel, conn, ::Type{T}, N, dt;
-        scale = fixedpoint_scale(conn.post, conn.weight, N), longest = maximum(conn.delay; init = 0)
+        scale = _ring_scale(conn, N), longest = _max_delay(conn)
     ) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, N), zero(T)), length(names)))

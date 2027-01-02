@@ -22,11 +22,12 @@
 struct CompactionScratch{AV, NV}
     active::AV    # (npre,) device Int32: compacted spiking-neuron indices (only 1:na are valid)
     na::NV        # (1,) device Int: number of spiking neurons this step
+    na_host::Vector{Int}
 end
-Adapt.@adapt_structure CompactionScratch
+Adapt.adapt_structure(to, c::CompactionScratch) = CompactionScratch(adapt(to, c.active), adapt(to, c.na), c.na_host)
 
 function CompactionScratch(arch, npre::Integer)
-    return CompactionScratch(fill!(allocate(arch, Int32, Int(npre)), Int32(0)), fill!(allocate(arch, Int, 1), 0))
+    return CompactionScratch(fill!(allocate(arch, Int32, Int(npre)), Int32(0)), fill!(allocate(arch, Int, 1), 0), zeros(Int, 1))
 end
 
 # Atomic-append the spiking neurons into `active`; `na[1]` holds the running (and final) count.
@@ -57,9 +58,13 @@ end
     end
 end
 
-# Read the active count to the host without scalar indexing (a 1-element bulk DtoH, then host index
-# (`na[1]` directly would scalar-index, forbidden under CUDA / JLArrays allowscalar(false)).
-@inline _read_na(na) = @inbounds Array(na)[1]
+# One bulk read into reused host storage, shared by every projection.
+function _compact!(c::CompactionScratch, spiked)
+    fill!(c.na, 0)
+    isempty(spiked) || _compactify_kernel!(get_backend(spiked))(c.active, c.na, spiked; ndrange = length(spiked))
+    na = only(copyto!(c.na_host, c.na))
+    return (; c.active, na, most = na)
+end
 
 # Scatter only the active synapses into the ring (the compacted analogue of `scatter!`).
 function compacted_scatter!(buf::DelayBuffer, conn::SparseCSR, active, na::Integer, now::Integer; sync::Bool = false)
@@ -89,10 +94,7 @@ end
 # (the per-step device→host sync), then the 2-level compacted scatter for every projection.
 @inline _propagate_step!(::Nothing, integ) = _propagate_all_nosync!(integ.syns, integ)
 function _propagate_step!(c::CompactionScratch, integ)
-    backend = get_backend(integ.spiked)
-    fill!(c.na, 0)
-    _compactify_kernel!(backend)(c.active, c.na, integ.spiked; ndrange = length(integ.spiked))
-    na = _read_na(c.na)
-    _compacted_propagate_all!(integ.syns, c.active, na, integ)
+    list = _compact!(c, integ.spiked)
+    _compacted_propagate_all!(integ.syns, list.active, list.na, integ)
     return nothing
 end

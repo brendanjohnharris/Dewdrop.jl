@@ -574,3 +574,66 @@ end
         @test unit(eltype(with_units(gpu).record.V.data)) === u"mV" && eltype(Array(with_units(gpu).state.state.V)) <: Quantity{T}
     end
 end
+
+@testitem "calculated rows on CUDA reproduce Julia logs, stored counts and spikes" setup = [CalculatedRows] begin
+    using CUDA
+    using Dewdrop: _KA
+    using ._KA: @kernel, @index, get_backend
+
+    @kernel function draw_logs!(out, table, key, offset)
+        i = @index(Global)
+        u = D.draw_uniform(Float64, key, offset + i, 1)
+        @inbounds out[i] = D._draw_log(u, table)
+    end
+    function check_logs()
+        table = D._log_table(GPU())
+        key = D.domain_seed(17, D.DOMAIN_FIXEDPROB)
+        out = CuArray{Float64}(undef, 1_000_000)
+        host = Vector{Float64}(undef, length(out))
+        logs! = draw_logs!(get_backend(out))
+        for offset in 0:length(out):99_999_999
+            logs!(out, table, key, offset; ndrange = length(out))
+            copyto!(host, out)
+            @test all(i -> host[i] === log(D.draw_uniform(Float64, key, offset + i, 1)), eachindex(host))
+        end
+    end
+
+    function connected(wrap, T)
+        nb = network(; arch = GPU(), tspan = (0, 20))
+        population!(nb, :cells, lif(T), 400; positions = line_positions(400))
+        for (i, rule) in enumerate((FixedProbability(0.5), FixedProbability(0.4), DistanceKernel(box_kernel(40; p = 0.5))))
+            project!(nb, :cells, syn(), wrap(rule); weight = T(1 / 16), delay = steps(3), seed = i)
+        end
+        project!(nb, :cells, syn(), FixedProbability(0.1); weight = T(-0.25), delay = steps(2), seed = 4)
+        square = Square(20)
+        if wrap === identity
+            edges = Tuple{Int, Int, Float32, D.Steps}[]
+            for pre in 1:400
+                D.for_each_post(square, pre) do post, w, d
+                    push!(edges, (pre, post, w, steps(d)))
+                end
+            end
+            square = SparseCSR(CPU(), edges; npre = 400, npost = 400)
+        end
+        project!(nb, :cells, syn(), square)
+        return build(nb; input = collect(T, range(15, 40; length = 400)))
+    end
+
+    if CUDA.functional()
+        CUDA.allowscalar(false)
+        check_logs()
+        for (T, members) in ((Float32, 2), (Float64, nothing))
+            a, b = map(w -> start(connected(w, T); batch = members), (identity, Calculated))
+            for g in (a, b)
+                @test all(s -> s isa D.SharedSyn && s.buf === first(g.syns).buf, g.syns)
+            end
+            for _ in 1:140
+                step!(a)
+                step!(b)
+                @test Array(a.spiked) == Array(b.spiked)
+                @test Array(first(a.syns).buf.slots) == Array(first(b.syns).buf.slots)
+            end
+            @test !allequal(Array(b.spike_count))
+        end
+    end
+end

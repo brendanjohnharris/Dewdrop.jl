@@ -1,19 +1,23 @@
-# * Connectivity interface
-# Connectivity is an interface: `for_each_post(f, conn, pre)` walks a presynaptic
-# neuron's out-edges, backed by CSR-parallel arrays over *source* neurons, never a
-# dense [post x pre] matrix. Per-synapse weight and delay (in integer time steps)
-# live in CSR-parallel arrays. This keeps event-driven sparse scatter and (later)
-# procedural/JIT-regenerated connectivity expressible, and makes the whole structure
-# Adapt-movable to a device.
-
 """
     AbstractConnectivity
 
-Interface for synaptic connectivity. Implementations expose [`for_each_post`](@ref),
-[`npre`](@ref), [`npost`](@ref) and [`nedges`](@ref). The canonical implementation is
-[`SparseCSR`](@ref).
+Define [`npre`](@ref), [`npost`](@ref), and [`for_each_post`](@ref) for a connectivity of
+your own. Pass it to [`project!`](@ref) or [`Projection`](@ref). The built-in rules
+return a [`SparseCSR`](@ref) unless wrapped in [`Calculated`](@ref).
 """
 abstract type AbstractConnectivity end
+public AbstractConnectivity, npre, npost, for_each_post
+
+# A connectivity without stored edges carries its measured size and ring scale from init.
+struct _Prepared{C, F} <: AbstractConnectivity
+    conn::C
+    fit::F
+end
+Adapt.@adapt_structure _Prepared
+npre(c::_Prepared) = npre(c.conn)
+npost(c::_Prepared) = npost(c.conn)
+nedges(c::_Prepared) = c.fit.edges
+@inline for_each_post(f::F, c::_Prepared, pre) where {F} = for_each_post(f, c.conn, pre)
 
 """
     SparseCSR(arch, edges; npre, npost, index_type=nothing)
@@ -159,7 +163,9 @@ function _csr(stored::F, arch, edges, ::Type{IT}, npre, npost, given, values) wh
     )
 end
 
+"""Number of sources in a connectivity, including those with no targets."""
 npre(c::SparseCSR) = c.npre
+"""Number of possible targets in a connectivity, including those with no inputs."""
 npost(c::SparseCSR) = c.npost
 nedges(c::SparseCSR) = length(c.post)
 
@@ -172,13 +178,12 @@ _empty_csr(arch, npre, npost = npre; index_type = nothing) =
 # Leave a function of both indices until the edges are in CSR order.
 struct _PerPair{F}
     f::F
-    call::Symbol
 end
 function _connection_value(x, call, name, pre, positions, period)
     (x isa Number || (name === :delay && x isa Steps)) && return x
     f = _innermost(x)                         # a composition itself takes any number of arguments
     applicable(f, pre) && return x            # preserve the calls of functions that take either form
-    applicable(f, 1, 1) && return _PerPair(x, call)
+    applicable(f, 1, 1) && return _PerPair(x)
     throw(
         ArgumentError(
             "In $call, give `$name` as a number, `f(pre)`, or `f(pre, post)` with integer indices. " *
@@ -190,6 +195,7 @@ end
 # The first source sets the types of the values known at each source. A pair function leaves
 # `nothing` in the edge list, so its values take space only in the final arrays.
 mutable struct SourceValues{W, D, FW, FD}
+    const call::Symbol
     const weight::FW
     const delay::FD
     given::WeightKind                                          # the kind of the weights so far
@@ -206,7 +212,7 @@ function SourceValues(call, weight, delay, sources, positions = nothing, period 
     weight = _connection_value(weight, call, :weight, pre, positions, period)
     delay = _connection_value(delay, call, :delay, pre, positions, period)
     w, d, given = _source_values(weight, delay, pre)
-    return SourceValues{typeof(w), typeof(d), typeof(weight), typeof(delay)}(weight, delay, given)
+    return SourceValues{typeof(w), typeof(d), typeof(weight), typeof(delay)}(call, weight, delay, given)
 end
 function (values::SourceValues{W, D})(pre) where {W, D}
     w, d, given = _source_values(values.weight, values.delay, pre)
@@ -232,20 +238,23 @@ function _fill_pairs!(f::F, a::Vector{T}, src, post, start = 1) where {F, T}
     return a
 end
 
+@inline _value(x, i, j) = _of_source(x, i)
+@inline _value(x::_PerPair, i, j) = x.f(i, j)
+_pair_value(x, i, j, call, name) = _value(x, i, j)
 function _pair_values(values::SourceValues, src, post, weight, delay)
     if values.weight isa _PerPair
         weight = _fill_pairs!(weight, src, post) do i, j, _
-            w = values.weight.f(i, j)
-            w isa Number || throw(ArgumentError("In $(values.weight.call), `weight($i, $j)` must return a number (got $w)."))
+            w = _pair_value(values.weight, i, j, values.call, :weight)
+            w isa Number || throw(ArgumentError("In $(values.call), `weight($i, $j)` must return a number (got $w)."))
             values.given = _join_kinds(values.given, _weight_kind(w))
             return to_weight(w)
         end
     end
     if values.delay isa _PerPair
         delay = _fill_pairs!(delay, src, post) do i, j, T
-            x = values.delay.f(i, j)
+            x = _pair_value(values.delay, i, j, values.call, :delay)
             applicable(_delayval, x) || throw(
-                ArgumentError("In $(values.delay.call), `delay($i, $j)` must return a time or `steps(n)` (got $x).")
+                ArgumentError("In $(values.call), `delay($i, $j)` must return a time or `steps(n)` (got $x).")
             )
             d = _delayval(x)
             T === Nothing || _check_delay_unit(d, T <: Integer)
@@ -257,13 +266,14 @@ end
 
 # The scatters index by the edge arrays under `@inbounds`, so a connectome of another size than the network's,
 # or an index outside it, would read and write out of bounds. Called once per run, at `init`.
-function _check_wiring(syn, what, conn::SparseCSR, nsrc, ntgt)
+function _check_wiring(syn, what, conn::AbstractConnectivity, nsrc, ntgt)
     (npre(conn) == nsrc && npost(conn) == ntgt) || throw(
         ArgumentError(
             "the $what of a $(nameof(typeof(syn))) projection is $(npre(conn)) × $(npost(conn)) (sources × targets), " *
                 "but this network needs $nsrc × $ntgt"
         )
     )
+    conn isa SparseCSR || return nothing
     _check_indices(conn.src, nsrc, "the source indices of a projection's $what")
     _check_indices(conn.post, ntgt, "the target indices of a projection's $what")
     return nothing
@@ -295,9 +305,10 @@ end
 """
     for_each_post(f, conn, pre)
 
-Call `f(post, weight, delay)` for each out-edge of presynaptic neuron `pre`. Designed
-to run inside a per-presynaptic-neuron kernel/loop body (device-side indexing), so the
-event-driven scatter touches only a spiking neuron's own row.
+Call `f(post, weight, delay)` for each connection from source `pre`. A custom method
+must give the same row on every call. Use indices in the whole network, a finite
+weight in the unit of the synapse, and a positive integer delay in steps. Dewdrop checks
+the rows at [`init`](@ref). On a GPU this method runs on the device.
 """
 @inline function for_each_post(f::F, c::SparseCSR, pre::Integer) where {F}
     @inbounds for e in c.rowptr[pre]:(c.rowptr[pre + 1] - 1)
@@ -399,6 +410,55 @@ correlate_weights(J::Number; jitter::Real = 0.05, dist::Symbol = :gaussian, seed
     (conn, ctx) -> correlate_weights!(conn, J; targets = ctx.targets, jitter = jitter, dist = dist, seed = seed, count_empty = count_empty)
 export correlate_weights
 
+# A success advances by one plus a geometric gap in the local target range. The k-th gap
+# is keyed by (seed, k, pre), so the seed fixes every row regardless of the order of the draws.
+struct _Gaps{R}
+    targets::R
+    allow_self::Bool
+    seed::UInt64
+    invlog::Float64
+end
+function _probability(p)
+    x = Float64(p)
+    0 ≤ x ≤ 1 || throw(ArgumentError("fixed_prob: connection probability p must be in [0, 1] (got $p)"))
+    return iszero(x) ? 0.0 : x   # also -0.0 gives an infinite gap
+end
+_gaps(p, seed, targets, allow_self) = _Gaps(targets, allow_self, domain_seed(seed, DOMAIN_FIXEDPROB), inv(log1p(-p)))
+
+@inline _draw_log(u::Float64, ::Nothing) = log(u)
+@inline function _stride(draw::_Gaps, k, pre, table)
+    u = draw_uniform(Float64, draw.seed, k, pre)
+    skip = u > 0 ? _draw_log(u, table) * draw.invlog : Inf
+    # A smaller probability can give a gap too large even for Int.
+    n = length(draw.targets)
+    return (skip < n ? unsafe_trunc(Int, skip) : n) + 1
+end
+@inline _accept(draw::_Gaps, pre, post) = true
+@inline function _visit_target(f::F, draw, pre, post) where {F}
+    (draw.allow_self || pre != post) && _accept(draw, pre, post) && f(Int(post))
+    return nothing
+end
+@inline function _foreach_target(f::F, draw::_Gaps, pre, table) where {F}
+    k = pos = 0
+    while pos < length(draw.targets)
+        k += 1
+        pos += _stride(draw, k, pre, table)
+        pos > length(draw.targets) && break
+        _visit_target(f, draw, pre, draw.targets[pos])
+    end
+    return nothing
+end
+
+function _draw_edges!(edges, draw, sources, of_source)
+    for pre in sources
+        w, d = of_source(pre)
+        _foreach_target(draw, pre, nothing) do post
+            push!(edges, (Int(pre), post, w, d))
+        end
+    end
+    return edges
+end
+
 """
     fixed_prob(arch, npre, npost, p; weight, delay, seed, allow_self=true, sources=1:npre, targets=1:npost)
 
@@ -426,40 +486,14 @@ function fixed_prob(
         weight::W, delay::D, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
         index_type = nothing,
     ) where {W, D}
-    pT = Float64(p)
-    # unchecked, p > 1 gives `log1p(-p)` a negative argument and the sampler fails with a DomainError
-    # from inside the gap draw rather than saying which argument was wrong
-    0 ≤ pT ≤ 1 || throw(ArgumentError("fixed_prob: connection probability p must be in [0, 1] (got $p)"))
+    pT = _probability(p)
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npre, npost; index_type)
     of_source = SourceValues(:fixed_prob, weight, delay, sources)
     edges = _edge_list(of_source)
     pT > 0 || return _csr(identity, arch, edges; npre, npost, index_type, values = of_source)
     ntargets = length(targets)
     sizehint!(edges, ceil(Int, 1.1 * pT * length(sources) * ntargets))
-    # Geometric-gap sampling: instead of testing every (pre, post) pair (O(npre·npost)), draw
-    # the run of skipped targets before each edge from a geometric distribution, so cost scales
-    # with the number of edges (~p·npre·npost). The k-th gap draw for source `pre` is keyed
-    # (seed, k, pre), so a given seed still yields a fixed, copyable connectome (a different
-    # realisation from per-pair sampling, but the same Bernoulli(p) marginal per target).
-    # Sampling runs over the local target index `1:ntargets`, then maps through `targets` to the
-    # absolute post index; with the default `targets = 1:npost` the map is the identity, so the
-    # realised connectome (and draw sequence) is the same as sampling absolute indices.
-    invlog = inv(log1p(-pT))                              # 1/log(1-p) < 0
-    fseed = domain_seed(seed, DOMAIN_FIXEDPROB)           # independent of positions / other builders
-    for pre in sources
-        w, d = of_source(pre)
-        local_post = 0
-        k = 0
-        while true
-            k += 1
-            u = draw_uniform(Float64, fseed, k, pre)
-            local_post += (u > 0.0 ? floor(Int, log(u) * invlog) : ntargets) + 1   # skip a geometric gap
-            local_post > ntargets && break
-            post = Int(targets[local_post])              # local target index → absolute post index
-            (!allow_self && pre == post) && continue
-            push!(edges, (Int(pre), post, w, d))
-        end
-    end
+    _draw_edges!(edges, _gaps(pT, seed, targets, allow_self), sources, of_source)
     return _csr(identity, arch, edges; npre, npost, index_type, values = of_source)
 end
 export fixed_prob

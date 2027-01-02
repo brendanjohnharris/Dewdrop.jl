@@ -6,6 +6,12 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- `Calculated(FixedProbability(p))` and `Calculated(DistanceKernel(f))` draw the targets of a neuron again each time it
+  spikes, on the CPU or a GPU, and store no connections. The spikes are the same. On an L40S, one million neurons with a
+  billion connections take 0.2 GB instead of 16.2 GB, and a step 98 µs instead of 66 µs. Ten billion connections take
+  0.2 GB and 390 µs (#52).
+- `project!` takes a connectivity of your own: a subtype of `Dewdrop.AbstractConnectivity` with methods of `npre`, `npost`,
+  and `for_each_post` (#52).
 - A record, such as `sol.record.V`, is an array that knows its `times` and `neurons`, so `mean(sol.record.V; dims = 2)`
   works. `.data` is still the plain array. The analysis functions, the plots, `Timeseries`, and `spiketrain` take a
   record, and `efficiency` takes the time step from it (#80).

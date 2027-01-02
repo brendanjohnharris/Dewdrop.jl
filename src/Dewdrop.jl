@@ -46,6 +46,7 @@ include("SynapticInput.jl")     # a stimulus through a synapse: SynapticInput{Sy
 include("NetworkSpec.jl")       # deferred network spec: specify a network without building the connectome
 include("BlockBatch.jl")        # batching: run B members together (block-diagonal general path; batch(...) forms)
 include("SharedSynapses.jl")    # one synaptic state for all projections that share a synapse
+include("Calculated.jl")
 include("Stats.jl")             # statistical observables (host-side spatial-network analysis)
 include("Plotting.jl")          # plotting front-end stubs; methods in the weak-dep TimeseriesMakie ext
 include("Show.jl")              # hierarchical REPL rendering (Base.show); included last, so it renders every type above

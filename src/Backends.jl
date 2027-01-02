@@ -161,6 +161,7 @@ function _check_backend(b::SimBackend, prob)
 end
 
 function _check_backend(b::Differentiable, prob)
+    _has_rows(prob) && _requires_stored("Differentiable()")
     prob.arch isa GPU &&
         throw(ArgumentError("backend = Differentiable() is CPU-only; run the forward pass on the GPU with Fused()"))
     prob.schedule == default_schedule() ||

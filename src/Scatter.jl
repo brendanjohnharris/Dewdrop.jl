@@ -1,13 +1,9 @@
-# * Event-driven sparse scatter: the spike-propagation inner loop, written once as a
-# KernelAbstractions kernel so the same source runs on CPU (`@threads`) and GPU (PTX/AIR).
-# One thread per presynaptic neuron; spiking neurons walk their CSR row and deposit each
-# synapse's weight into the delay ring buffer at (now + per-synapse delay), accumulating with
-# `Atomix.@atomic` (several presynaptic spikes may hit the same target+slot in a step).
-# Order-independent atomic accumulation also keeps the operator deterministic. Only spiking
-# neurons do work, so cost scales with spikes, not with the synapse count (the BrainPy lesson).
+# Stored connections use an edge per device thread or a row per spiking neuron on the CPU.
+# Several spikes may reach one slot at once. Its integer counts add up in any order,
+# so the result does not depend on how many threads deliver the spikes.
+# With a compact list of spikes see Compaction.jl. For calculated rows see Calculated.jl.
 
 using KernelAbstractions: @kernel, @index, @Const, get_backend, synchronize
-import Atomix
 
 # edge-parallel scatter: one thread per synapse, not per presynaptic neuron. Every synapse is an
 # independent thread with uniform work (one conditional atomic), so the device saturates even when
@@ -35,7 +31,7 @@ Scatter the spikes in `spiked` (a per-presynaptic-neuron mask) through connectiv
 into the delay ring buffer `buf` at the current step `now`. Each spiking neuron's synapses
 deposit their weight into the postsynaptic target's slot `(now + delay) mod L`. Runs on
 whatever backend owns `buf.slots` (CPU or device) via `get_backend`; the device path is
-edge-parallel (one thread per synapse), the CPU path a serial per-neuron walk.
+edge-parallel (one thread per synapse), the CPU path a walk over the rows of spiking neurons.
 """
 scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer; sync::Bool = true) =
     _scatter!(buf, conn, spiked, now, true; sync)
@@ -85,33 +81,33 @@ const _SCATTER_MIN_PER_THREAD = 625
 @inline _of_rows(spiked::AbstractVector, rows) = view(spiked, rows)
 @inline _of_rows(spiked, rows) = view(spiked, rows, :)
 
+const _HostRows = Union{SparseCSR{<:Array, <:Array, <:Array, <:Array}, _Prepared}
+@inline _thread_scatter(conn, spiked, rows) = Threads.nthreads() > 1 &&
+    _scatter_work(conn, spiked, rows) ≥ Threads.nthreads() * _SCATTER_MIN_PER_THREAD
+
+@inline function _send_row!(arrival, conn, spiked, pre)
+    @inbounds spiked[pre, arrival.member...] && for_each_post(arrival, conn, pre)
+    return nothing
+end
+@inline function _send_rows!(arrival, conn, spiked, rows)
+    for pre in rows
+        _send_row!(arrival, conn, spiked, pre)
+    end
+    return nothing
+end
+
 function _scatter!(
-        buf::DelayBuffer{<:Array},
-        conn::SparseCSR{<:Array, <:Array, <:Array, <:Array},
-        spiked::AbstractArray, now::Integer, threaded::Bool; sync::Bool, rows = axes(spiked, 1),
+        buf::DelayBuffer{<:Array}, conn::_HostRows, spiked::AbstractArray,
+        now::Integer, threaded::Bool; sync::Bool, rows = axes(spiked, 1),
     )
-    slots, L, scale = buf.slots, buf.L, buf.scale
-    rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
-    n = Int(now)
-    if !threaded || !_adds_in_parallel(buf) || Threads.nthreads() == 1 || _scatter_work(conn, spiked, rows) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
-        # serial: no contention, so no atomics needed.
-        @inbounds for pre in rows
-            spiked[pre] || continue
-            for e in rowptr[pre]:(rowptr[pre + 1] - 1)
-                slots[post[e], mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
-            end
+    if threaded && _adds_in_parallel(buf) && _thread_scatter(conn, spiked, rows)
+        # Different rows can deposit into the same slot.
+        arrival = _Arrival(buf, Int(now), (), _atomic_add!)
+        Threads.@threads for pre in rows
+            _send_row!(arrival, conn, spiked, pre)
         end
     else
-        # partitioned over presynaptic neurons across threads; disjoint rows, but two threads may
-        # hit the same (target, slot), so accumulate atomically. The ring holds fixed-point counts,
-        # and integer addition is associative, so this is bit-identical to the serial branch above
-        # and to the device kernel, whatever order the deposits land in.
-        @inbounds Threads.@threads for pre in rows
-            spiked[pre] || continue
-            for e in rowptr[pre]:(rowptr[pre + 1] - 1)
-                Atomix.@atomic slots[post[e], mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
-            end
-        end
+        _send_rows!(_Arrival(buf, Int(now), (), _add_at!), conn, spiked, rows)
     end
     return nothing
 end

@@ -24,7 +24,7 @@ function _sharing(ps, N; apart = ())
     for (j, p) in enumerate(ps)
         _can_share(p) && !(j in apart) || continue
         nedges(p.conn) == 0 && (sharing.first[j] = 0; continue)
-        scale = fixedpoint_scale(p.conn.post, p.conn.weight, N)
+        scale = _ring_scale(p.conn, N)
         k = findfirst(groups) do g
             _same(ps[first(g.members)].synapse, p.synapse) && length(g.members) < _FP_SAFETY ÷ 2 &&
                 max(g.high[], scale) ≤ _SHARED_RANGE * min(g.low[], scale)
@@ -40,7 +40,8 @@ function _sharing(ps, N; apart = ())
     end
     return sharing
 end
-_can_share(p) = p.plasticity === nothing && _adds_up(p.synapse) && p.conn isa SparseCSR && eltype(p.conn.weight) <: Base.IEEEFloat
+_can_share(p::Projection) = p.plasticity === nothing && _adds_up(p.synapse) && _can_share(p.conn)
+_can_share(c::SparseCSR) = eltype(c.weight) <: Base.IEEEFloat
 
 # What `init` uses: nothing for a single projection, whose type the compiler then knows, and in training, since Enzyme
 # cannot follow types that depend on which synapses are equal.
@@ -67,7 +68,7 @@ function _list_synstates(make, ps::Vector{Any}, sharing, record, dt)
         elseif length(group) == 1
             push!(states, isnan(scale[j]) ? own() : own((; scale = scale[j])))
         else
-            lead = j == first[j] ? own((; scale = scale[j], longest = maximum(k -> Int(maximum(conns[k].delay)), group))) : nothing
+            lead = j == first[j] ? own((; scale = scale[j], longest = maximum(k -> Int(_max_delay(conns[k])), group))) : nothing
             ring = lead === nothing ? states[first[j]].buf : lead.buf
             push!(states, SharedSyn(lead, ring, conn, j in recorded ? own() : nothing, _source_rows(conn)))
         end

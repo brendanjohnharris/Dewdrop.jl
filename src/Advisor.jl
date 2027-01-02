@@ -54,7 +54,8 @@ end
 
 # problem-side facts (no device reads)
 _is_gpu(prob::DewdropNetwork) = prob.arch isa GPU
-_conns(prob::DewdropNetwork) = (p.conn for p in prob.projections)
+_conns(ps::Tuple) = (p.conn for p in ps if p.conn isa SparseCSR)
+_conns(prob::DewdropNetwork) = _conns(prob.projections)
 _total_edges(prob::DewdropNetwork) = sum(nedges, _conns(prob); init = 0)
 
 # solution-side firing fraction per step (one device reduction; gated behind `advise`)

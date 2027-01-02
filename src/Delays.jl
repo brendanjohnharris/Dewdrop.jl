@@ -70,14 +70,21 @@ function fixedpoint_scale(post, weight, N::Integer; safety = _FP_SAFETY, reach =
     for e in eachindex(w)
         tot[p[e]] += reach(abs(Float64(w[e])))
     end
-    peak = maximum(tot)
+    wmin = minimum(x -> (x == 0 ? Inf : abs(Float64(x))), w)
+    return _checked_scale(maximum(tot), wmin, safety)
+end
+
+function _scale_from_peak(peak, safety = _FP_SAFETY)
     peak > 0 || return _FP_DEFAULT_SCALE
     # Capped at 2^62 so the scale stays finite in `Float32` (a vanishingly small `peak` would
     # otherwise ask for a scale past `floatmax(Float32)`); the cap only costs resolution nobody needs.
     scale = min(2.0^62, 2.0^floor(log2(typemax(FPCount) / (safety * peak))))
+    return scale
+end
+function _checked_scale(peak, wmin, safety = _FP_SAFETY)
+    scale = _scale_from_peak(peak, safety)
     # A weight that quantises to zero would be silently dropped. That needs a dynamic range of ~10^18
     # within one projection to happen, but warn rather than lose spikes in silence.
-    wmin = minimum(x -> (x == 0 ? Inf : abs(Float64(x))), w)
     if isfinite(wmin) && wmin * scale < 1
         @warn "fixed-point delay ring: smallest weight quantises to zero; increase the weight scale " *
             "or split the projection" wmin peak scale
@@ -129,6 +136,25 @@ maxdelay(buf::DelayBuffer) = buf.L - 1
 
 @inline _slotof(t::Integer, L::Integer) = mod(t, L) + 1   # 1-based ring slot for step `t`
 
+# Device threads can reach a target together, both when sizing the ring and when filling it.
+import Atomix
+@inline _atomic_add!(a, indices, value) = (@inbounds Atomix.@atomic a[indices...] += value)
+@inline _add_at!(a::Array, indices, value) = (@inbounds a[indices...] += value)
+@inline _add_at!(a, indices, value) = _atomic_add!(a, indices, value)
+
+struct _Arrival{B, M, F}
+    buf::B
+    now::Int
+    member::M
+    add!::F
+end
+@inline function (f::_Arrival)(post, value, delay)
+    b = f.buf
+    indices = (post, f.member..., _slotof(f.now + delay, b.L))
+    f.add!(b.slots, indices, _fp_quantise(eltype(b.slots), value, b.scale))
+    return nothing
+end
+
 """
     deposit!(buf, now, target, value, delay)
 
@@ -136,10 +162,8 @@ Add `value` to postsynaptic neuron `target`, to be delivered `delay` integer ste
 the current step `now` (`delay` must be ≤ `maxdelay(buf)`). The fractional-offset hook for
 sub-`dt` spike timing rides on the same slot indexing; the engine always uses integer delays.
 """
-@inline function deposit!(buf::DelayBuffer, now::Integer, target::Integer, value, delay::Integer)
-    @inbounds buf.slots[target, _slotof(now + delay, buf.L)] += _fp_quantise(eltype(buf.slots), value, buf.scale)
-    return nothing
-end
+@inline deposit!(buf::DelayBuffer, now::Integer, target::Integer, value, delay::Integer) =
+    _Arrival(buf, Int(now), (), _add_at!)(target, value, delay)
 
 """
     collect_due!(buf, now)

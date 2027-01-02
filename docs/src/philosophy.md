@@ -77,8 +77,8 @@ These gaps break principle 2 or 3.
   It refuses both `STDP` and `STD`.
 - **Learning in a shared batch.** The keyword `batch = B` and the modes `:shared` and `:fused` refuse `STDP`; the
   other modes of [`batch`](guide/batching.md) accept it.
-- **Weights by distance.** Weight and delay can be functions of the source neuron, but not of the pair or its
-  distance; a prebuilt [`SparseCSR`](@ref) can hold any values.
+- **Calculated connections.** A spiking source can recover its own targets with [`FixedProbability`](@ref)
+  or [`DistanceKernel`](@ref). Plasticity, training, changing or plotting weights, and batches in the `:block` mode need stored connections.
 
 ### Planned scale: areas
 
@@ -111,6 +111,7 @@ checks. [`Auto`](@ref), the default, selects `Fused` or `Serial`.
 | `Serial` and `Fused`, with any number of threads | Same bits, except for [fused multiply-add on some CPUs](guide/backends.md#Reproducibility) |
 | A batch member and its own solve, with the same inputs and random stream | Same spikes. On the CPU, the same bits for an `Aggregate` with the same unit selection |
 | `Turbo` and `Serial` | Same number of spikes per neuron in the tests; voltages differ in the last digits |
+| [`Calculated`](@ref) and stored connections | Same spikes for the same draws, weights, and delays. Device arithmetic can change a distance test or the result of a user function. |
 | CPU and GPU | Same wiring and random numbers, up to the rounding of `exp`, `log`, and sums over neurons; a long run can diverge, with a similar number of spikes |
 | `Differentiable` and `Serial` (or `Fused` for varied models) | Same spikes and state bits with plain numbers, or the last digits differ if [projections share a synapse](guide/networks.md#Many-projections). With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
 | Two releases | Same spikes, unless the changelog says otherwise |

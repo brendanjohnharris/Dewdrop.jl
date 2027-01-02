@@ -112,7 +112,7 @@ _make_batched_synstate(arch, m, conn, ::Nothing, ::Type{T}, N, B, dt, over; kw..
     _make_batched_synstate(arch, m, conn, T, N, B, dt, over; kw...)
 function _make_batched_synstate(
         arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over; ringrows = N,
-        scale = fixedpoint_scale(conn.post, conn.weight, N), longest = maximum(conn.delay; init = 0)
+        scale = _ring_scale(conn, N), longest = _max_delay(conn)
     ) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, Int(N), Int(B)), zero(T)), length(names)))
@@ -235,30 +235,16 @@ end
 # columns write disjoint slabs `slots[:, b, :]`, so threading over `b` needs no atomics. With the
 # fixed-point ring it is bit-identical to the device kernel as well as to a serial scalar run.
 function batched_scatter!(
-        buf::BatchedRing{<:Array},
-        conn::SparseCSR{<:Array, <:Array, <:Array, <:Array},
-        spiked::AbstractArray, now::Integer; sync::Bool = false, rows = axes(spiked, 1),
+        buf::BatchedRing{<:Array}, conn::_HostRows, spiked::AbstractArray,
+        now::Integer; sync::Bool = false, rows = axes(spiked, 1),
     )
-    slots, L, scale = buf.slots, buf.L, buf.scale
-    rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
-    n = Int(now)
-    B = size(spiked, 2)
-    if Threads.nthreads() == 1 || _scatter_work(conn, spiked, rows) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
-        @inbounds for b in 1:B, pre in rows
-            spiked[pre, b] || continue
-            for e in rowptr[pre]:(rowptr[pre + 1] - 1)
-                slots[post[e], b, mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
-            end
+    send(b) = _send_rows!(_Arrival(buf, Int(now), (b,), _add_at!), conn, spiked, rows)
+    if _thread_scatter(conn, spiked, rows)
+        Threads.@threads for b in axes(spiked, 2)
+            send(b)
         end
     else
-        Threads.@threads for b in 1:B
-            @inbounds for pre in rows
-                spiked[pre, b] || continue
-                for e in rowptr[pre]:(rowptr[pre + 1] - 1)
-                    slots[post[e], b, mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
-                end
-            end
-        end
+        foreach(send, axes(spiked, 2))
     end
     return nothing
 end
@@ -330,14 +316,16 @@ end
 @inline _bcompacted_propagate_all!(s::Tuple, active, na, max_na, integ) =
     _foreach_tuple!(_bcompacted_propagate!, s, active, na, max_na, integ)
 
+function _compact!(c::BatchedCompactionScratch, spiked)
+    fill!(c.na, 0)
+    isempty(spiked) || _batched_compactify_kernel!(get_backend(spiked))(c.active, c.na, spiked; ndrange = size(spiked))
+    copyto!(c.na_host, c.na)
+    return (; c.active, c.na, most = maximum(c.na_host; init = 0))
+end
 function _propagate_step!(c::BatchedCompactionScratch, integ)
     isempty(integ.spiked) && return nothing
-    backend = get_backend(integ.spiked)
-    fill!(c.na, 0)
-    _batched_compactify_kernel!(backend)(c.active, c.na, integ.spiked; ndrange = size(integ.spiked))
-    copyto!(c.na_host, c.na)                      # bulk (B,)-vector DtoH into reused scratch (no scalar index)
-    max_na = maximum(c.na_host; init = 0)         # a batch may have no members
-    _bcompacted_propagate_all!(integ.syns, c.active, c.na, max_na, integ)
+    list = _compact!(c, integ.spiked)
+    _bcompacted_propagate_all!(integ.syns, list.active, list.na, list.most, integ)
     return nothing
 end
 
@@ -483,15 +471,15 @@ Base.@constprop :aggressive function _batched_init(
     # chosen scalar params of projection j vary per member (the generic synaptic sweep, e.g. `delta`).
     _check_syn_overrides(syn_overrides, length(prob.projections), B)
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
-    foreach(p -> _check_projection(p, N), prob.projections)
-    _sharing === missing && (_sharing = _find_sharing(prob.projections, nothing, N, syn_overrides))
+    projections = _prepare_projections(prob, dt)
+    _sharing === missing && (_sharing = _find_sharing(projections, nothing, N, syn_overrides))
     syns = if _sharing === nothing
-        ntuple(Val(length(prob.projections))) do j
-            p = prob.projections[j]
+        ntuple(Val(length(projections))) do j
+            p = projections[j]
             _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
         end
     else
-        _make_synstates(prob.projections, _sharing, record, dt) do j, p, conn, options
+        _make_synstates(projections, _sharing, record, dt) do j, p, conn, options
             _make_batched_synstate(arch, p.synapse, conn, p.plasticity, T, N, B, dt, ov(j); options...)
         end
     end
@@ -509,6 +497,7 @@ Base.@constprop :aggressive function _batched_init(
     compaction = scatter === :compacted ? BatchedCompactionScratch(arch, N, B) :
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
+    compaction = _row_scratch(prob, spiked, compaction)
     _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
     _check_clocks(extras, prob.projections, prob.tspan[1], alg.dt, nsteps)
     _check_noise(prob)
