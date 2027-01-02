@@ -366,7 +366,11 @@ mutable struct BatchedIntegrator{M, ST, SM, A, T, BL, C, IT, GT, SY, MO, STR, CO
     const progress::PG           # the `progress` kwarg spec (:auto/Bool/String/Int); host-side, read by solve!
     const subpops::SP            # named-subpopulation registry (host metadata; travels onto the solution)
 end
-Adapt.@adapt_structure BatchedIntegrator
+# As `Adapt.@adapt_structure`, but projections still share their ring.
+function Adapt.adapt_structure(to, integ::BatchedIntegrator)
+    moved(name) = name === :syns ? _adapt_synstates(to, integ.syns) : adapt(to, getfield(integ, name))
+    return BatchedIntegrator(map(moved, fieldnames(BatchedIntegrator))...)
+end
 
 # Initial V for the batched state. `nothing`→EL, scalar→clamp, (lo,hi)→per-(neuron,batch) uniform
 # drawn on the column's own RNG stream, so `streams` keys the initial condition exactly as it keys the

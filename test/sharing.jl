@@ -215,8 +215,10 @@ end
     GPUArrays.allowscalar(false)
     net = network_of(ntuple(j -> Projection(CurrentSynapse(; τ = 2.0), wiring(j; w = 0.1)), 4))
     record = (; I = Trace(:Isyn; projection = 2))
-    integ = adapt(JLArray, init(net, FixedStep(0.1); record))
-    @test all(s -> s.buf === integ.syns[1].lead.buf, integ.syns)
-    sol, own = solve!(integ), run(net; record)
-    @test Array(sol.spike_count) == own.spike_count && sol.record.I.data ≈ own.record.I.data
+    for batch in ((;), (; batch = 2)), scatter in (:edge, :compacted)
+        integ = adapt(JLArray, init(net, FixedStep(0.1); record, scatter, batch...))
+        @test integ.syns[1].buf.slots isa JLArray && all(s -> s.buf === integ.syns[1].lead.buf, integ.syns)
+        sol, own = solve!(integ), run(net; record, batch...)
+        @test Array(sol.spike_count) == own.spike_count && sol.record.I.data ≈ own.record.I.data
+    end
 end
