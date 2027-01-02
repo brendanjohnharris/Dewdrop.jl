@@ -4,10 +4,10 @@
     PoissonSource(synapse, extconn; rate, seed=0x9e3779b97f4a7c15, plasticity=nothing)
 
 Drive a network of `N` neurons with virtual Poisson sources firing at `rate` Hz each. The
-[`SparseCSR`](@ref) `extconn` has one row per source and `N` columns. Each source sends the
+[`AbstractConnectivity`](@ref) `extconn` has one row per source and `N` columns. Each source sends the
 same spikes to all its targets through `synapse`, with the weights and delays of `extconn`.
 
-Pass the source as a `projection` of a [`DewdropNetwork`](@ref). Set `plasticity` to
+Pass the source as a `projection` of a [`DewdropNetwork`](@ref). For stored connections, set `plasticity` to
 [`STDP`](@ref) or [`STD`](@ref) to apply the rule to the connections of `extconn`.
 For a given `seed`, the source fires on the same steps with or without plasticity.
 
@@ -66,7 +66,7 @@ function Adapt.adapt_structure(to, s::PoissonSourceState)
 end
 
 function _make_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, dt; kw...) where {T}
-    ext = _resolve_delays(syn.extconn, dt)                    # ms → steps at the solve dt
+    ext = _prepare(arch, syn.extconn, dt)
     inner = _make_synstate(arch, syn.synapse, ext, T, N, dt; kw...)
     spiked = fill!(allocate(arch, Bool, npre(ext)), false)
     return PoissonSourceState(inner, ext, conn, inner.buf, spiked, _poisson_p(syn.rate, dt, T), syn.seed)
@@ -75,7 +75,7 @@ end
 # Keying the draw on the source alone makes it shared across the B columns: the same drive realization per
 # member, the right default for a parameter sweep at a fixed connectome.
 function _make_batched_synstate(arch, syn::PoissonSource, conn, ::Type{T}, N, B, dt, over) where {T}
-    ext = _resolve_delays(syn.extconn, dt)
+    ext = _prepare(arch, syn.extconn, dt)
     inner = _make_batched_synstate(arch, syn.synapse, ext, T, N, B, dt, over)   # recurse the sweep into the inner synapse
     next = npre(ext)
     spiked = fill!(allocate(arch, Bool, next, Int(B)), false)
@@ -93,7 +93,7 @@ end
     SpikeSourceArray(synapse, extconn, spikes; plasticity=nothing)
 
 Replay the Boolean matrix `spikes` through `synapse`, with one row per virtual source and
-one column per step. The [`SparseCSR`](@ref) `extconn` has the same rows and one column per
+one column per step. The [`AbstractConnectivity`](@ref) `extconn` has the same rows and one column per
 neuron in the network. Members of a batch share the pattern.
 
 Pass the source as a `projection` of a [`DewdropNetwork`](@ref). As for [`PoissonSource`](@ref),
@@ -110,7 +110,8 @@ export SpikeSourceArray
 
 is_source_synapse(::SpikeSourceArray) = true
 _given(s::Union{PoissonSource, SpikeSourceArray}) = _given(s.extconn)
-_plastic_conn(s::Union{PoissonSource, SpikeSourceArray}, conn) = s.extconn
+_wiring(s::Union{PoissonSource, SpikeSourceArray}, conn) = s.extconn
+_plastic_conn(s::Union{PoissonSource, SpikeSourceArray}, conn) = _wiring(s, conn)
 
 # Keep the rule on the projection, where the backend and batch checks look for it.
 function _upload_projection(p::Projection{<:Union{PoissonSource, SpikeSourceArray}}, arch)
@@ -159,7 +160,7 @@ end
 _step_limit(s::SpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 
 function _make_synstate(arch, syn::SpikeSourceArray, conn, ::Type{T}, N, dt; kw...) where {T}
-    ext = _resolve_delays(syn.extconn, dt)
+    ext = _prepare(arch, syn.extconn, dt)
     inner = _make_synstate(arch, syn.synapse, ext, T, N, dt; kw...)
     spiked = fill!(allocate(arch, Bool, npre(ext)), false)
     return SpikeSourceArrayState(inner, ext, conn, inner.buf, spiked, on_architecture(arch, syn.spikes))
@@ -168,7 +169,7 @@ end
 # Batched (N,B) replay state (struct `BatchedSpikeSourceArrayState` in src/Batch.jl); the pattern is shared
 # across the B columns, mirroring the batched Poisson source's shared draw.
 function _make_batched_synstate(arch, syn::SpikeSourceArray, conn, ::Type{T}, N, B, dt, over) where {T}
-    ext = _resolve_delays(syn.extconn, dt)
+    ext = _prepare(arch, syn.extconn, dt)
     inner = _make_batched_synstate(arch, syn.synapse, ext, T, N, B, dt, over)
     spiked = fill!(allocate(arch, Bool, npre(ext), Int(B)), false)
     return BatchedSpikeSourceArrayState(inner, ext, conn, inner.buf, spiked, on_architecture(arch, syn.spikes))
@@ -183,7 +184,7 @@ const _SourceState = Union{PoissonSourceState, SpikeSourceArrayState, BatchedPoi
 @inline _transmission(s::_SourceState) = s.inner
 
 @inline function _synprestep!(s::_SourceState, integ)
-    _scatter_nosync!(s.buf, s.extconn, _source_spikes!(s, integ.n), integ)     # the next read of `s.buf` is on the same device stream
+    _scatter_source!(s.inner, _source_spikes!(s, integ.n), integ)
     return nothing
 end
 

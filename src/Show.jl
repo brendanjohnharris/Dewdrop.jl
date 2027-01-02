@@ -288,7 +288,10 @@ function Base.show(io::IO, ::MIME"text/plain", p::Projection)
     _print_tree(io, children)
     return nothing
 end
-Base.show(io::IO, p::Projection) = print(io, "Projection(", nameof(typeof(p.synapse)), ", ", _commas(nedges(p.conn)), " edges)")
+_edge_label(c::SparseCSR) = string(_commas(nedges(c)), " edges")
+_edge_label(::AbstractConnectivity) = "calculated"
+Base.show(io::IO, c::_Drawn) = print(io, "Calculated(", npre(c), "→", npost(c), ")")
+Base.show(io::IO, p::Projection) = print(io, "Projection(", nameof(typeof(p.synapse)), ", ", _edge_label(_wiring(p)), ")")
 
 _synkind(::AbstractSynapseModel) = ""    # fallback for custom synapses (no COBA/CUBA/delta tag)
 
@@ -318,20 +321,23 @@ function _recover_name(subpops, idxarr)
     end
     return "[$lo:$hi]"
 end
+_endpoints(c::SparseCSR) = (c.src, c.post)
+_endpoints(c::_Drawn) = (c.sources, c.draw.targets)
+_endpoints(c::_BoundedRows) = (c.sources, c.targets)
+_endpoints(c::AbstractConnectivity) = (1:npre(c), 1:npost(c))
 function _proj_label(net::DewdropNetwork, i::Int)
     if net.projlabels !== nothing
         pr = net.projlabels[i]
         return string(pr.first, " → ", pr.second)
     end
-    p = net.projections[i]
-    return string(_recover_name(net.subpops, p.conn.src), " → ", _recover_name(net.subpops, p.conn.post))
+    src, dst = _endpoints(net.projections[i].conn)
+    return string(_recover_name(net.subpops, src), " → ", _recover_name(net.subpops, dst))
 end
 function _proj_head(net::DewdropNetwork, i::Int)
     p = net.projections[i]
     kind = _synkind(p.synapse)
     tag = isempty(kind) ? "" : " · " * kind
-    edges = nedges(p.synapse isa Union{PoissonSource, SpikeSourceArray} ? p.synapse.extconn : p.conn)
-    return string(_proj_label(net, i), "  ", nameof(typeof(p.synapse)), tag, "  ", _commas(edges), " edges")
+    return string(_proj_label(net, i), "  ", nameof(typeof(p.synapse)), tag, "  ", _edge_label(_wiring(p)))
 end
 # The projection holds the rule, also for a source that was made with one.
 function _proj_children(p)
@@ -390,6 +396,7 @@ function _proj_param_children(s::_ProjSpec)
     return rows
 end
 _rule_label(r::FixedProbability) = "p=$(_fmt(r.p))"
+_rule_label(r::Calculated) = "calculated $(_rule_label(r.rule))"
 _rule_label(r::FixedIndegree) = "indegree=$(_fmt(r.k))"
 _rule_label(r) = string(nameof(typeof(r)))
 function _builder_proj_head(s::_ProjSpec)

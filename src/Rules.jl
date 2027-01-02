@@ -7,9 +7,9 @@ A rule for choosing which pairs of neurons to connect. Define one method of
 abstract type AbstractConnectionRule end
 
 """
-    Dewdrop.connectome(rule, neurons; weight, delay, seed, index_type) -> SparseCSR
+    Dewdrop.connectome(rule, neurons; weight, delay, seed, index_type) -> AbstractConnectivity
 
-Build the connections of `rule` on the CPU. Return a [`SparseCSR`](@ref) of size
+Build the connections of `rule` on the CPU. Return an [`AbstractConnectivity`](@ref) of size
 `neurons.npre × neurons.npost`, with edges from `neurons.sources` to `neurons.targets`.
 `index_type` is `nothing` unless the user gave one. Pass it on to `SparseCSR`.
 For [`project!`](@ref), `neurons.external` is false and both ranges use indices in the
@@ -18,7 +18,7 @@ if none were given.
 
 For [`drive!`](@ref), `neurons.external` is true, `npre` is the number of virtual sources,
 `sources` is `1:npre`, and `positions` is `nothing`. A source and a target with the same
-index are then distinct. The builder applies `adjust` and moves the result to the device.
+index are then distinct. The builder applies `adjust` to stored connections and moves the result to the device.
 """
 function connectome end
 public AbstractConnectionRule, connectome
@@ -79,6 +79,7 @@ DistanceFixedCount(kernel, count; period = nothing, allow_self = nothing) =
     DistanceFixedCount(kernel, count, period, something(allow_self, false))
 export FixedProbability, FixedIndegree, DistanceKernel, DistanceFixedCount
 const _DistanceRule = Union{DistanceKernel, DistanceFixedCount}
+_distance_rule(rule) = rule isa _DistanceRule
 
 # `by_distance(f)` uses the positions of the populations, which these two functions do not know.
 _placed(x, positions) = x

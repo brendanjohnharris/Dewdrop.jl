@@ -149,11 +149,12 @@ Choose the pairs with [`FixedProbability`](@ref), [`FixedIndegree`](@ref), [`Dis
 The builder passes `weight` and `delay` to the rule unchanged. Each takes a number, a function `f(pre)`
 or `f(pre, post)` of indices in the whole network, or [`by_distance(f)`](@ref by_distance), which uses the
 `positions` of the populations. Give weights in the unit of the synapse and delays in ms or [`steps`](@ref).
-The `seed` determines the random connections.
-A prebuilt `conn` is an `N × N` [`SparseCSR`](@ref) over all neurons, with every edge from
+The `seed` determines the random connections. Wrap `FixedProbability` or `DistanceKernel` in
+[`Calculated`](@ref) to draw them at each spike. Functions must then be pure.
+A prebuilt `conn` is an `N × N` [`AbstractConnectivity`](@ref) over all neurons, with every edge from
 `src` to `dst` and the weights and delays already set.
 
-Both forms take a `plasticity` rule and an `adjust(conn)` or `adjust(conn, ranges)` function.
+Stored connections take a `plasticity` rule and an `adjust(conn)` or `adjust(conn, ranges)` function.
 The function can change the connectome in place (a copy for a prebuilt one).
 `ranges.sources` and `ranges.targets` give the indices of the two populations.
 
@@ -227,7 +228,7 @@ function _connection_rule(
     if connectivity !== nothing
         _reject_options(pair, "`connectivity`", "Omit these keywords for a prebuilt connectome."; p, kernel, count, period, allow_self)
         connectivity isa AbstractConnectivity || throw(
-            ArgumentError("$(_project_call(pair)) needs a `SparseCSR` for `connectivity`. Pass a rule as the fourth argument.")
+            ArgumentError("$(_project_call(pair)) needs an `AbstractConnectivity` for `connectivity`. Pass a rule as the fourth argument.")
         )
         return connectivity
     end
@@ -282,10 +283,10 @@ Connect virtual sources to `target` through `synapse`. Give `n_ext` and `rate` i
 step) for [`SpikeSourceArray`](@ref). Replay takes no `rate` or `fire_seed`.
 
 Choose `connections` with [`FixedIndegree`](@ref) for a fixed number of inputs per neuron, [`FixedProbability`](@ref)
-(`p` in the short form), or a custom [`AbstractConnectionRule`](@ref). Virtual sources have no
+(`p` in the short form), [`Calculated`](@ref) around `FixedProbability`, or a custom [`AbstractConnectionRule`](@ref). Virtual sources have no
 positions and are distinct from every target, even one with the same index.
 
-As in [`project!`](@ref), `plasticity` attaches [`STDP`](@ref) or [`STD`](@ref) to the connections,
+For stored connections, `plasticity` attaches [`STDP`](@ref) or [`STD`](@ref) to the connections,
 and `adjust` can change the connectome before it moves to the device. Each source sends the same spikes
 to all its targets and all members of a batch. For events drawn anew for each neuron and
 member, pass a stimulus as the fourth argument.
@@ -301,7 +302,7 @@ function drive!(
     )
     _check_plasticity("drive!", plasticity)
     p === nothing || throw(ArgumentError("drive! got a rule and `p`. Omit `p` or pass only `p` for fixed probability."))
-    connections isa _DistanceRule && throw(
+    _distance_rule(connections) && throw(
         ArgumentError(
             "drive! cannot use $(nameof(typeof(connections))) because virtual sources have no positions. " *
                 "Use FixedProbability or FixedIndegree."
@@ -550,12 +551,13 @@ end
 function _check_connectome(conn, spec, n, description)
     call = n.external ? "drive!(…, :$(spec.dst), …)" : _project_call(spec.src => spec.dst)
     what = "$call: $description"
-    conn isa AbstractConnectivity || throw(ArgumentError("$what must be a `SparseCSR`. Return one from `Dewdrop.connectome`."))
+    conn isa AbstractConnectivity || throw(ArgumentError("$what must be an `AbstractConnectivity`. Return one from `Dewdrop.connectome`."))
     npre(conn) == n.npre && npost(conn) == n.npost || throw(
         DimensionMismatch(
             "$what is $(npre(conn)) × $(npost(conn)), but this network needs $(n.npre) × $(n.npost) (flat indices over all populations)"
         )
     )
+    conn isa SparseCSR || return nothing
     nedges(conn) == 0 && return nothing
     source = n.external ? "the range of the sources" : "population :$(spec.src)"
     for (role, idx, name, rng) in (("sources", conn.src, source, n.sources), ("targets", conn.post, "population :$(spec.dst)", n.targets))
@@ -572,7 +574,7 @@ function _build_connectome(spec, neurons, arch)
         _check_connectome(rule, spec, neurons, "the prebuilt `connectivity`")
         conn = spec.adjust === nothing ? rule : deepcopy(rule)
     else
-        if rule isa _DistanceRule && neurons.positions === nothing
+        if _distance_rule(rule) && neurons.positions === nothing
             throw(
                 ArgumentError(
                     "$(_project_call(spec.src => spec.dst)) needs `positions` for $(nameof(typeof(rule))). " *
@@ -586,10 +588,11 @@ function _build_connectome(spec, neurons, arch)
         end
     end
     if spec.adjust !== nothing
+        conn isa SparseCSR || _requires_stored("adjust")
         _apply_adjust(spec.adjust, conn, neurons.sources, neurons.targets)
         _check_connectome(conn, spec, neurons, "after `adjust`, the connectome")
     end
-    return on_architecture(arch, conn)
+    return on_architecture(arch, _bound_rows(conn, neurons))
 end
 
 _build_projection(spec::_InputSpec, reg::NamedTuple, positions, arch, N::Int) =

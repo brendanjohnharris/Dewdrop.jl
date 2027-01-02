@@ -66,7 +66,7 @@ export positionplot, positionplot!
 
 Heatmap of a connection-weight matrix densified from a [`SparseCSR`](@ref), a [`Projection`](@ref),
 or a [`DewdropNetwork`](@ref) (`post × pre`). Large connectomes are block-mean binned to keep the
-image bounded. Requires a Makie backend and `TimeseriesMakie` loaded.
+image bounded. All connections must be stored. Requires a Makie backend and `TimeseriesMakie` loaded.
 """
 function connectivity end
 function connectivity! end

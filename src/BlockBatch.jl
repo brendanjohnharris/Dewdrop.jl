@@ -159,7 +159,7 @@ _block_mergeable(s::AbstractSynapseModel) = !is_source_synapse(s)
 
 # What `init` fits to the delay ring of a projection over `N` neurons of float type `T`: its fixed-point scale and, if
 # the weights learn, their bounds.
-_ring_fit(::Union{Nothing, STD}, conn, ::Type, N) = (; scale = fixedpoint_scale(conn.post, conn.weight, N))
+_ring_fit(::Union{Nothing, STD}, conn, ::Type, N) = (; scale = _ring_scale(conn, N))
 function _ring_fit(rule::AbstractPlasticityRule, conn, ::Type{T}, N) where {T}
     fitted, scale = _fit_ring(rule, conn.post, clamp.(conn.weight, T(rule.wmin), T(rule.wmax)), N)
     return (; scale, fitted.wmin, fitted.wmax)
@@ -654,6 +654,10 @@ function CommonSolve.solve(
     _check_uniform_members(nets)
     foreach(net -> _check_member_input(net, alg, B), nets)
     m = mode === :auto ? _choose_mode(nets) : mode
+    if m === :block && any(_has_rows, nets)
+        mode === :auto || throw(ArgumentError("Block offsets require stored connections. Use mode = :multirun for calculated rows."))
+        m = :multirun
+    end
     data = (:input, :model_overrides, :syn_overrides)
     kwargs = NamedTuple(k => v for (k, v) in kwargs if !(k in data && v === nothing))      # `nothing` is the default
     for k in filter(in(keys(kwargs)), data)
