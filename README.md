@@ -68,7 +68,7 @@ Experimental, but broad. Implemented and tested:
 - **Synapses**: current-based (CUBA), delta (voltage-jump), conductance-based (COBA),
   dual-exponential COBA, and a frozen-current COBA variant; per-synapse heterogeneous delays.
 - **Connectivity**: fixed-probability and spatial (distance-kernel / top-k) connectomes over
-  point positions, with periodic boundaries and narrow (Int32) index options.
+  point positions, with periodic boundaries.
 - **Drive & noise**: counter-based (reproducible) RNG, per-neuron Poisson drive, streaming
   Poisson sources, and an exact Ornstein-Uhlenbeck `WhiteNoise` SDE term.
 - **Plasticity**: event-driven STDP (mutable weights + traces) and short-term depression.

@@ -11,6 +11,7 @@ abstract type AbstractConnectionRule end
 
 Build the connections of `rule` on the CPU. Return a [`SparseCSR`](@ref) of size
 `neurons.npre × neurons.npost`, with edges from `neurons.sources` to `neurons.targets`.
+`index_type` is `nothing` unless the user gave one. Pass it on to `SparseCSR`.
 For [`project!`](@ref), `neurons.external` is false and both ranges use indices in the
 whole network. `neurons.positions` holds the positions of all neurons, or `nothing`
 if none were given.

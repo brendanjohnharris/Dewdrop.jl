@@ -26,9 +26,9 @@ target, the weight, and the delay. You rarely build it by hand; the rules below 
 | delay | per-synapse conduction delay; ms (`Float64`), or a number of steps (integer) if it was given with [`steps`](@ref) |
 
 (The other fields are bookkeeping for the CSR layout: `rowptr`, `post`, `src`, `maxdeg`, `npre`,
-`npost`.) `index_type` is not a stored field but a constructor keyword: passing `index_type =
-Int32` narrows the `rowptr`/`post`/`delay` (step-delay) index arrays, halving the bandwidth of the
-bandwidth-bound scatter; safe whenever `nedges < 2^31` (`Int` is the default).
+`npost`.) The indices take 32 bits each, as do delays in steps, unless the network has more than about 2.1 billion
+neurons or connections. A `Float32` connection then takes 16 bytes with its delay in steps. Every rule also takes the keyword
+`index_type`, such as `Int64`, which gives the same connections and the same run.
 
 A [`Projection`](@ref) in a network of `N` neurons needs an `N × N` connectome: [`init`](@ref) refuses any
 other size, and any index outside `1:N`.

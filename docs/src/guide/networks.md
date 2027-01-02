@@ -77,7 +77,7 @@ and take `period` for periodic boundaries.
 
 Give [`project!`](@ref) the `weight` in the unit of the synapse, the `delay` in ms or
 [`steps`](@ref), and a `seed` for the draw. See [connectivity](connectivity.md) for
-weights and delays given as functions. Use `index_type = Int32` for narrower indices.
+weights and delays given as functions.
 
 ```julia
 nearby = DistanceKernel(gaussian_kernel(0.1); period = (1.0, 1.0))
