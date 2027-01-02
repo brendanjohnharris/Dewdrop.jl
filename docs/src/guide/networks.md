@@ -116,7 +116,7 @@ project!(nb, :E => :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), FixedProbabilit
 Write one `project!` for each pair of populations. The inputs through a synapse add up, so projections with the same
 synapse model and parameters share one synaptic current and one delay buffer for each neuron. The cost of a step then
 depends on the number of different synapses, connections, and spikes, and hardly on the number of projections. On a
-GPU each projection still adds about 5 µs to a step.
+GPU each projection still adds about 4 µs to a step.
 
 Each projection keeps its number and its own connections. `Trace(:Isyn; projection = 3)` records the current of the
 third alone, and recording it does not change the run. These have a current of their own:
