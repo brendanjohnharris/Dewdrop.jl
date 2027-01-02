@@ -256,7 +256,7 @@ function microcircuit(scale; arch)
     drive!(nb, :all, syn, background(n, scale, J / factor))
     count = counts(scale)
     for i in 1:8, j in 1:8
-        project!(nb, pops[j] => pops[i], syn, FixedTotal(count[i, j]); seed = 8i + j, index_type = Int32,
+        project!(nb, pops[j] => pops[i], syn, FixedTotal(count[i, j]); seed = 8i + j,
                  weight = W[i, j] / factor, delay = isodd(j) ? 1.5 : 0.75)
     end
     return build(nb), v0
@@ -367,7 +367,7 @@ for the entire second.
 Set `scale` to 1 to restore all 77,169 neurons and about 299 million recurrent synapses.
 With [`GPU`](@ref), `build` copies the connections to the device. The raster (a)
 again samples 4,000 neurons, and the rate distributions (b) include every neuron.
-The run needs about 13 GB of memory on the host and 11 GB on the GPU.
+The run needs about 4 GB of memory on the host and 7 GB on the GPU.
 
 ```julia
 using CUDA
