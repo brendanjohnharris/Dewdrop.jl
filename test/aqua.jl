@@ -9,7 +9,8 @@
         # persistent_tasks precompiles a wrapper package in a subprocess; the 5 s default
         # is the most common spurious failure on loaded/shared CI, so give it headroom.
         persistent_tasks = (tmax = 20,),
-        # All other checks on with defaults (ambiguities, unbound_args, undefined_exports,
+        undocumented_names = true,                         # off by default
+        # All other checks with defaults (ambiguities, unbound_args, undefined_exports,
         # project_extras, stale_deps, deps_compat with check_weakdeps, piracies).
         #
         # FUTURE NOTE: when ext/ weakdeps are added (CUDA, KernelAbstractions, DimensionalData,
@@ -33,4 +34,10 @@ end
     names = filter(n -> isdefined(Dewdrop, n), unique([linked; written]))
     @test length(names) > 50
     @test filter(n -> !Base.ispublic(Dewdrop, n), names) == []
+
+    # Each public name is on a page. The docs build only warns about one that is not.
+    pages = [joinpath(dir, f) for (dir, _, files) in walkdir(dirname(guides)) for f in files if endswith(f, ".md")]
+    blocks = [m[1] for page in pages for m in eachmatch(r"```@docs[^\n]*\n(.*?)```"s, read(page, String))]
+    shown = [Symbol(replace(first(split(line, '(')), "Dewdrop." => "")) for block in blocks for line in split(block, '\n')]
+    @test setdiff(Base.names(Dewdrop), shown) == []
 end
