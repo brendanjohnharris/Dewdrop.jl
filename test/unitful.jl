@@ -361,6 +361,22 @@ end
     @test calls[] == 2 * N * 600
 end
 
+@testitem "connection rules pass lengths, weights and delays to the connectome" tags = [:fast] setup = [UnitInputs] begin
+    using Unitful
+    nb = network(; tspan = (0.0, 10.0))
+    population!(nb, :E, UnitInputs.lif(), 4; positions = line_positions(4; spacing = 10u"μm"))
+    kernel(d::Unitful.Length) = d ≤ 10u"μm" ? 1.0 : 0.0
+    args = (; weight = 500u"μV", delay = 1500u"μs", seed = 1)
+    project!(nb, :E, DeltaSynapse(), DistanceKernel(kernel; period = (0.04u"mm",)); args...)
+    drive!(nb, :E, DeltaSynapse(), FixedIndegree(2); rate = 0.02u"kHz", n_ext = 2, args...)
+    p, d = build(nb).projections
+    @test p.conn.post == [2, 4, 1, 3, 2, 4, 1, 3]
+    @test d.synapse.rate == 20
+    for c in (p.conn, d.synapse.extconn)
+        @test c.weight == fill(0.5, 8) && c.delay == fill(1.5, 8)
+    end
+end
+
 @testitem "results with units" begin
     using Unitful, TimeseriesBase
     ms, mV, pA, nS = u"ms", u"mV", u"pA", u"nS"
@@ -598,6 +614,7 @@ end
     @neuron Named begin
         @parameters   τ = 20.0 R = 0.1
         @state        V refrac g
+        @step         g = g
         @asymptote    R * I
         @resistance   R
         @timeconstant τ

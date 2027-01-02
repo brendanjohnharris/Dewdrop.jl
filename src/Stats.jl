@@ -55,7 +55,7 @@ for a Neuron×Time raster); the trailing remainder is discarded.
 function coarsegrain(S::AbstractMatrix, binsize::Integer; dims::Integer = 2)
     bs = Int(binsize)
     bs ≥ 1 || throw(ArgumentError("binsize must be ≥ 1 (got $bs)"))
-    T = eltype(S) === Bool ? Int : eltype(S)
+    T = Base.promote_op(Base.add_sum, eltype(S), eltype(S))     # widens small integers, as `sum` does
     if dims == 2
         nb = size(S, 2) ÷ bs
         out = zeros(T, size(S, 1), nb)

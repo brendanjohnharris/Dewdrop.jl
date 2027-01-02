@@ -47,6 +47,17 @@ build
 Dewdrop.NetworkBuilder
 ```
 
+### Connection rules
+
+```@docs
+FixedProbability
+FixedIndegree
+DistanceKernel
+DistanceFixedCount
+AbstractConnectionRule
+connectome
+```
+
 ## Deferred network specs
 
 A network described once and materialised at solve time; see [building networks](guide/networks.md).
@@ -88,6 +99,9 @@ asymptote
 propagator_decay
 subthreshold_step
 membrane_step
+step_state
+spike_state
+state_unit
 threshold
 reset_value
 refractory

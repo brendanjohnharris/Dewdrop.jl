@@ -12,17 +12,21 @@ automatic model merge, and the deferred network spec.
 
 ## The builder
 
-Begin with [`network`](@ref), add populations with [`population!`](@ref), wire them with
-[`project!`](@ref), optionally attach an external [`drive!`](@ref), then [`build`](@ref):
+Begin with [`network`](@ref), add populations with [`population!`](@ref), connect them with
+[`project!`](@ref), then [`build`](@ref). Here the two projections use the same connection
+rule with different synapses, weights, and seeds.
 
 ```julia
+using Dewdrop
+
 nb = network(; arch = CPU(), tspan = (0.0, 1000.0))
 adex = AdEx(; C = 281.0, gL = 30.0, EL = -70.6, VT = -50.4, ΔT = 2.0, Vr = -70.6,
             Vpeak = -40.0, a = 4.0, b = 0.0805, τw = 144.0)
 population!(nb, :E, adex, 8000)
 population!(nb, :I, adex, 2000)
-project!(nb, :E => :I, ConductanceSynapse(τ = 5.0, Erev = 0.0); p = 0.02, weight = 0.3, delay = 1.5, seed = 1)
-project!(nb, :I => :E, ConductanceSynapse(τ = 5.0, Erev = -80.0); p = 0.02, weight = 1.2, delay = 1.5, seed = 2)
+rule = FixedProbability(0.02)
+project!(nb, :E => :I, ConductanceSynapse(τ = 5.0, Erev = 0.0), rule; weight = 0.3, delay = 1.5, seed = 1)
+project!(nb, :I => :E, ConductanceSynapse(τ = 5.0, Erev = -80.0), rule; weight = 1.2, delay = 1.5, seed = 2)
 prob = build(nb)
 sol = solve(prob, FixedStep(0.1))
 ```
@@ -56,28 +60,55 @@ population!(nb, :I, lif, 1000; positions = random_positions(1000, (1.0, 1.0); se
 
 ### Projections
 
-[`project!`](@ref) adds a projection from `src` onto `dst`, given as a `src => dst` pair of
-subpopulation names, over a synapse model. The single-symbol form `project!(nb, src, synapse; …)`
-targets the whole network (`src => :all`). Connectivity is chosen by which keyword you pass:
+[`project!`](@ref) connects two populations, `src => dst`, through a synapse. A single
+name `src` means `src => :all`. The fourth argument chooses which pairs to connect.
 
-| keyword | connectivity | notes |
+| Rule | Connections | Short form |
 |---|---|---|
-| `p` | [`fixed_prob`](@ref) | each source--target pair connected with probability `p` |
-| `indegree` | [`fixed_indegree`](@ref) | each target gets exactly `indegree` inputs; with `replace = true`, a pair can connect more than once |
-| `kernel` | [`distance_prob`](@ref) | distance-dependent probability; needs population `positions` |
-| `kernel` + `count` | [`distance_fixed_count`](@ref) | exactly `count` distance-weighted edges in total |
-| `connectivity` | prebuilt | a [`SparseCSR`](@ref) over the flat indices of the whole network, every edge from `src` to `dst` |
+| [`FixedProbability(0.02)`](@ref FixedProbability) | Each pair connects with probability 0.02 | `p = 0.02` |
+| [`FixedIndegree(k)`](@ref FixedIndegree) | Each target receives `k` inputs | `indegree = k` |
+| [`DistanceKernel(f)`](@ref DistanceKernel) | Each pair connects with probability `f(distance)` | `kernel = f` |
+| [`DistanceFixedCount(f, n)`](@ref DistanceFixedCount) | Draw `n` pairs in total without replacement, in proportion to `f(distance)` | `kernel = f, count = n` |
 
-`weight` and `delay` are scalars or per-source functions of the presynaptic index. `delay` is a
-physical time in milliseconds (resolved to integer steps at the solve `dt`); use [`steps`](@ref) for
-an explicit step count. Other keywords: `seed` keys the random wiring, `allow_self` permits
-self-connections, `plasticity` attaches a rule ([`STDP`](@ref) or [`STD`](@ref)), and
-`adjust = conn -> …` runs a hook over the materialized connectivity, or over a copy of a prebuilt one (e.g.
-[`correlate_weights`](@ref) to normalize in-degree):
+The four rules exclude self-connections unless you pass `allow_self = true` to the rule.
+With `FixedIndegree(k; replace = true)` a source can connect to a target more than once.
+Both distance rules need [positions](connectivity.md#Positions-and-kernels)
+and take `period` for periodic boundaries.
+
+Give [`project!`](@ref) the `weight` in the unit of the synapse, the `delay` in ms or
+[`steps`](@ref), and a `seed` for the draw. See [connectivity](connectivity.md) for
+weights and delays given as functions. Use `index_type = Int32` for narrower indices.
 
 ```julia
-project!(nb, :E => :E, ConductanceSynapse(τ = 5.0, Erev = 0.0);
-    p = 0.02, weight = 0.3, delay = 1.5, seed = 0x01, adjust = correlate_weights(0.3; seed = 0x01))
+nearby = DistanceKernel(gaussian_kernel(0.1); period = (1.0, 1.0))
+project!(nb, :E => :I, DeltaSynapse(), nearby; weight = 0.2, delay = 1.5, seed = 3)
+```
+
+In the short form, omit the fourth argument and give the rule and its options as keywords.
+[`project!`](@ref) refuses unused keywords and treats `nothing` as omitted. For example,
+the following call uses `FixedIndegree(20; replace = true)`.
+
+```julia
+project!(nb, :I => :E, DeltaSynapse(); indegree = 20, replace = true, weight = -0.2, delay = 1.5, seed = 4)
+```
+
+For connections you already have, pass a [`SparseCSR`](@ref) as the fourth argument or as
+`connectivity`. The connectome has one row and one column per neuron in the whole network.
+Every edge must run from `src` to `dst`. Give the weights, delays, and index type when
+constructing the connectome.
+
+```julia
+conn = SparseCSR(CPU(), [(1, 4001, 0.3, 1.5)]; npre = 5000, npost = 5000)
+project!(nb, :E => :I, DeltaSynapse(), conn)
+```
+
+With a rule or a prebuilt connectome, `plasticity` attaches [`STDP`](@ref) or [`STD`](@ref).
+The `adjust` function acts on the new connectome or a copy of a prebuilt one. Here
+[`correlate_weights`](@ref) rescales the weights by the number of inputs to each target.
+
+```julia
+project!(nb, :E => :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), FixedProbability(0.02);
+    weight = 0.3, delay = 1.5, seed = 0x01, adjust = correlate_weights(0.3; seed = 0x01))
 ```
 
 ### External drive
@@ -97,13 +128,18 @@ the neuron in the whole network:
 drive!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), PoissonDrive(rate = 2.4, weight = 0.4))   # 2.4 events per ms
 ```
 
-With a synapse and keywords, it wires `n_ext` virtual Poisson sources (rate `rate`, here in Hz) onto a `target` subpopulation by
-[`fixed_prob`](@ref), delivering through any synapse model (the postsynaptic kinetics). This is a
-streaming drive: no precomputed event matrix:
+With a synapse and a connection rule, [`drive!`](@ref) connects `n_ext` virtual Poisson
+sources to the target population. Each source fires at `rate` Hz. Here each neuron
+receives inputs from 20 distinct sources out of 1000.
 
 ```julia
-drive!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0); rate = 8.0, n_ext = 1000, p = 0.02, weight = 0.4)
+drive!(nb, :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), FixedIndegree(20);
+    rate = 8.0, n_ext = 1000, weight = 0.4)
 ```
+
+For a probability per pair, use `FixedProbability(0.02)` or the short form `p = 0.02`.
+A virtual source and a neuron with the same index are distinct. Virtual sources have
+no positions, so neither distance rule applies.
 
 Several such drives are independent: without a `seed`, each gets its own from its position among the
 drives. Give two the same `fire_seed` and `rate` to make them a shared common-mode source: the same external
@@ -112,6 +148,32 @@ spikes, independent fan-out.
 Beyond `drive!`, any input (constant current, time-varying / functional waveforms, tabulated
 [`TimedArray`](@ref)s, [`InhomogeneousPoisson`](@ref)) is an `AbstractStimulus` passed via
 `stimuli =` on [`DewdropNetwork`](@ref). See the [Inputs & stimuli](@ref) guide.
+
+### A custom connection rule
+
+Define a subtype of [`AbstractConnectionRule`](@ref) and one method of
+[`Dewdrop.connectome`](@ref connectome). The builder supplies the sizes of the
+connectome and the ranges of source and target indices. For example, this rule
+pairs neurons in order and takes a constant weight and delay.
+
+```julia
+struct OneToOne <: Dewdrop.AbstractConnectionRule end
+function Dewdrop.connectome(::OneToOne, neurons; weight, delay, seed, index_type)
+    (; sources, targets, npre, npost) = neurons
+    length(sources) == length(targets) || throw(DimensionMismatch("OneToOne needs as many sources as targets"))
+    edges = [(i, j, weight, delay) for (i, j) in zip(sources, targets)]
+    return SparseCSR(CPU(), edges; npre, npost, index_type)
+end
+
+paired = network(lif, 3, 3; tspan = (0.0, 10.0))
+project!(paired, :I => :E, DeltaSynapse(), OneToOne(); weight = -0.5, delay = 1.0, seed = 1)
+drive!(paired, :I, DeltaSynapse(), OneToOne(); rate = 8.0, n_ext = 3)
+build(paired)
+```
+
+The projection connects neurons 4, 5, and 6 to neurons 1, 2, and 3. The drive connects
+virtual sources 1, 2, and 3 to neurons 4, 5, and 6. Every rule receives a `seed`,
+even though `OneToOne` makes no random draws.
 
 ### Assembling
 

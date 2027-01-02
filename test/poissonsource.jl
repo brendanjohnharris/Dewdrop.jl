@@ -245,3 +245,103 @@ end
         @test start(next; kw...).n == 0
     end
 end
+
+@testitem "SpikeSourceArray refuses values that are not spikes" tags = [:fast] setup = [Poissonsource] begin
+    ext = SparseCSR(Dewdrop.CPU(), [(1, 1, 0.5, steps(1))]; npre = 1, npost = 1)
+    start(spikes) = init(DewdropNetwork(_lif(), 1; input = 0.0, tspan = (0.0, 3.0), projection = SpikeSourceArray(DeltaSynapse(), ext, spikes)), FixedStep(1.0))
+    for spikes in ([0 1 2], trues(1, 3, 2), [0.0 0.5 1.0])
+        @test_throws "Boolean `spikes`" start(spikes)
+    end
+    @test solve!(start([0 1 1])).spike_count == solve!(start(Bool[0 1 1])).spike_count
+end
+
+@testitem "a network shows the connections and the rule of a source" tags = [:fast] setup = [Poissonsource] begin
+    nb = network(; tspan = (0.0, 3.0))
+    population!(nb, :out, _lif(), 2)
+    drive!(nb, :out, DeltaSynapse(); p = 1.0, rate = 10.0, n_ext = 3, plasticity = STD())
+    drive!(nb, :out, DeltaSynapse(); p = 1.0, rate = 10.0, n_ext = 5)
+    shown = sprint(show, MIME"text/plain"(), build(nb))
+    @test occursin("6 edges", shown) && occursin("10 edges", shown) && !occursin(" 0 edges", shown)
+    @test occursin("plasticity  STD", shown) && !occursin("plasticity =", shown)
+end
+
+@testitem "drive! distinguishes Poisson and replayed sources" tags = [:fast] setup = [Poissonsource] begin
+    nb = network(; tspan = (0.0, 2.0))
+    population!(nb, :out, _lif(), 2)
+    add(; kw...) = drive!(nb, :out, DeltaSynapse(); p = 1.0, kw...)
+    spikes = trues(3, 2)
+    @test_throws "rate" add(; spikes, rate = 15.0)
+    @test_throws "fire_seed" add(; spikes, fire_seed = 3)
+    @test_throws DimensionMismatch add(; spikes, n_ext = 2)
+    @test_throws "Boolean matrix" add(; spikes = trues(3))
+    @test_throws "n_ext" add(; rate = 15.0)
+    @test_throws "rate" add(; n_ext = 3)
+    @test_throws r"STD.*connection rule.*plasticity" drive!(nb, :out, DeltaSynapse(), STD(); spikes)
+    @test_throws r"FixedIndegree for `plasticity`.*fourth argument" add(; spikes, plasticity = FixedIndegree(1))
+    @test_throws r"FixedIndegree for `plasticity`.*fourth argument" drive!(nb, :out, DeltaSynapse(); spikes, plasticity = FixedIndegree(1))
+    @test_throws r"FixedIndegree for `plasticity`" project!(nb, :out => :out, DeltaSynapse(), FixedIndegree(1); weight = 1.0, delay = 1.0, seed = 1, plasticity = FixedIndegree(1))
+    @test_throws r"needs connections.*`p`" drive!(nb, :out, DeltaSynapse(); spikes)
+    @test isempty(build(nb).projections)
+    add(; spikes, plasticity = STD(), weight = 10.0, delay = steps(1))
+    net = materialize(freeze(nb), FixedStep(1.0))
+    @test net.projlabels == (:replay => :out,)
+    @test solve(net, FixedStep(1.0)).spike_count == [1, 1]
+end
+
+@testitem "each member learns on its own external connections" setup = [Poissonsource] begin
+    alg = FixedStep(1.0)
+    ext = SparseCSR(CPU(), [(1, 2, 8.0, steps(1))]; npre = 1, npost = 3)
+    rule = STDP(; Aplus = 2.0, Aminus = 1.5, τplus = 10.0, τminus = 8.0, wmin = 0.0, wmax = 30.0)
+    source = PoissonSource(DeltaSynapse(), ext; rate = 300, seed = 1)
+    net(projection, input = 0.0) = DewdropNetwork(_lif(), 3; input, tspan = (0.0, 200.0), projection)
+    none = Dewdrop._empty_csr(CPU(), 3)
+    learned = PoissonSource(DeltaSynapse(), ext; rate = 300, seed = 1, plasticity = rule)
+    nets = [net(learned, i) for i in (0.0, 0.3)]
+    recorded = (; pre = Probe(g -> g.syns[1].spiked; n = 1))
+    spikes = solve(net(source), alg; record = recorded).record.pre.data
+    g = init(first(nets), alg)
+    step!(g)
+    @test @allocated(step!(g)) == 0
+    solve!(g)
+    @test g.syns[1].weight != ext.weight
+    for projection in (Projection(source, none; plasticity = rule), SpikeSourceArray(DeltaSynapse(), ext, Bool.(spikes); plasticity = rule))
+        other = init(net(projection), alg)
+        solve!(other)
+        @test other.spike_count == g.spike_count
+        @test other.syns[1].weight == g.syns[1].weight
+        @test other.syns[1].x_pre == g.syns[1].x_pre
+    end
+    @test_throws "twice" net(Projection(learned, none; plasticity = STD()))
+    @test_throws r"FixedProbability.*plasticity.*STDP" net(Projection(source, none; plasticity = FixedProbability(0.5)))
+    @test_throws "Differentiable" init(first(nets), alg; backend = Differentiable())
+    @test_throws "scatter = :edge" init(first(nets), alg; scatter = :compacted)
+    @test_throws r"STDP.*batch = B.*:block" init(first(nets), alg; batch = 2)
+    for mode in (:shared, :fused)
+        @test_throws r"STDP.*:shared.*:fused.*:multirun" solve(batch(nets), alg; mode)
+    end
+    counts = [solve(n, alg).spike_count for n in nets]
+    for mode in (:auto, :block, :multirun)
+        b = solve(batch(nets), alg; mode)
+        @test [b[1], b[2]] == counts
+    end
+end
+
+@testitem "the units of STDP on a source follow its synapse" tags = [:fast] begin
+    using Unitful
+
+    m = LIF(; τ = 10.0, EL = 0.0, Vθ = 1.0, Vr = 0.0, R = 1.0, tref = 0.0)
+    rule = STDP(; Aplus = 100u"pS", Aminus = 0.2u"nS", τplus = 20u"ms", τminus = 10u"ms", wmin = 0u"nS", wmax = 1u"nS")
+    nb = network(; tspan = (0u"ms", 2u"ms"))
+    population!(nb, :out, m, 1)
+    drive!(
+        nb, :out, ConductanceSynapse(; τ = 5u"ms", Erev = 50u"mV"); p = 1.0,
+        rate = 1u"kHz", n_ext = 2, weight = 0.5u"nS", delay = 1u"ms", plasticity = rule
+    )
+    g = init(build(nb), FixedStep(1u"ms"))
+    solve!(g)
+    @test g.syns[1].weight ≈ fill(0.5 + 0.1 * exp(-1 / 20), 2)
+    ext = only(build(nb).projections).synapse.extconn
+    bad = STDP(; Aplus = 1u"pA", Aminus = 1u"pA", τplus = 20, τminus = 20)
+    projection = SpikeSourceArray(ConductanceSynapse(; τ = 5, Erev = 0), ext, trues(2, 2); plasticity = bad)
+    @test_throws "a STDP gives them in pA" DewdropNetwork(m, 1; input = 0, tspan = (0, 2), projection)
+end

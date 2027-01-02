@@ -142,8 +142,8 @@ times, ids = raster(sol)                 # times in ms
 mua(sol; bin = 5u"ms")                   # `bin` takes units with or without `with_units`
 ```
 
-Variables that get a unit are copied. The record of a [`Probe`](@ref) and the additional states of your own models keep plain
-numbers, since Dewdrop does not know their units; so do positions.
+Variables that get a unit are copied. Give the units of additional variables with [`Dewdrop.state_unit`](@ref).
+Variables without a unit, positions and [`Probe`](@ref) records keep plain numbers.
 
 The [balanced random network](../examples/brunel.md) is a complete example with units, including its results and figures.
 

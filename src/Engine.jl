@@ -89,25 +89,27 @@ end
 end
 
 """
-    PoissonDrive(; rate, weight, seed=0)
+    PoissonDrive(; rate, weight, seed=nothing)
 
 External Poisson drive: each step every neuron receives `n ~ Poisson(rate·dt)` independent
 external spikes, each an instantaneous voltage kick of `weight`. `rate` is the total external
 rate per neuron (per unit time); `init` refuses a mean of 700 or more spikes per step, `rate·dt`.
 Drawn reproducibly from the counter-based RNG keyed by `(seed, step, neuron)`, so the drive is
-identical across runs, threads and devices. Through a synapse ([`SynapticInput`](@ref)), `weight` is in the unit
-of the weights of that synapse instead.
+identical across runs, threads and devices. Without a `seed`, the drive draws as with `seed = 0`, unless a
+builder gives it a seed of its own (see [`drive!`](@ref)). Through a synapse ([`SynapticInput`](@ref)), `weight`
+is in the unit of the weights of that synapse instead.
 """
 struct PoissonDrive{T} <: AbstractStimulus
     rate::T
     weight::T
     seed::UInt64
     given::WeightKind
+    seeded::Bool          # whether the caller chose the seed, which a builder then keeps
 end
-PoissonDrive(rate, weight, seed) = PoissonDrive(rate, weight, seed, any_weight)
-function PoissonDrive(; rate, weight, seed = 0)
+PoissonDrive(rate, weight, seed, given = any_weight) = PoissonDrive(rate, weight, seed, given, true)
+function PoissonDrive(; rate, weight, seed = nothing)
     r, w = _promote_float(to_rate(rate), to_weight(weight))
-    return PoissonDrive(r, w, domain_seed(seed, DOMAIN_DRIVE), _weight_kind(weight))
+    return PoissonDrive(r, w, domain_seed(something(seed, 0), DOMAIN_DRIVE), _weight_kind(weight), seed !== nothing)
 end
 export PoissonDrive
 _given(d::PoissonDrive) = d.given
@@ -166,6 +168,7 @@ function _network(
         projection = nothing, projections = nothing, drive = nothing, noise = nothing,
         subpops = nothing, positions = nothing, projlabels = nothing, stimuli = nothing
     )
+    _check_state(model)
     :record in phases(schedule) || throw(
         ArgumentError("the schedule $(phases(schedule)) has no phase `:record`, which counts the spikes and fills the monitors; add it")
     )
@@ -174,7 +177,7 @@ function _network(
     in_ = on_architecture(arch, _per_neuron(to_current(input), N))     # per-unit input arrays move to the architecture
     projs = map(p -> _upload_projection(p, arch), _normalize_projections(projection, projections, arch, Int(N)))
     stim = _upload_stimuli(map(s -> _per_neuron(s, N), _stimtuple(stimuli)), arch)  # extra AbstractStimulus data → architecture (validated at init)
-    foreach(_check_stimulus, _opt_stim(noise))
+    noise === nothing || (noise = stim_upload(_check_stimulus(noise), arch))
     for s in (_opt_stim(drive)..., _opt_stim(noise)..., stim...)
         _check_kind(_given(s), voltage_weight, s, "the voltage of the neurons")
     end
@@ -255,7 +258,7 @@ function _check_batch_kwargs(batch, input, streams, syn_overrides, model_overrid
             )
         end
     else
-        (backend isa Auto && step === nothing) || throw(
+        (backend isa Union{Nothing, Auto} && step === nothing) || throw(
             ArgumentError(
                 "`backend` / `step` do not apply to a batched solve: `batch = B` always runs the fused " *
                     "megakernel. Drop the keyword, or run the members as separate scalar solves."
@@ -282,7 +285,7 @@ Base.@constprop :aggressive function _init(
         prob::DewdropNetwork, alg::FixedStep, threaded::Bool;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
-        scatter::Symbol = :auto, backend::SimBackend = Auto(), step::Union{Nothing, Symbol} = nothing,
+        scatter::Symbol = :auto, backend::Union{Nothing, SimBackend} = nothing, step::Union{Nothing, Symbol} = nothing,
         progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
     )
     # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size and the
@@ -300,7 +303,7 @@ Base.@constprop :aggressive function _init(
     )
     # the execution backend (Auto/Serial/Fused/Turbo; see Backends.jl). `Auto` resolves to the best
     # available for this problem; the deprecated `step::Symbol` (:auto/:fused/…) maps onto a backend.
-    bk = _resolve_backend(step === nothing ? backend : _step_to_backend(step), prob)
+    bk = _resolve_backend(_choose_backend(backend, step), prob)
     _check_backend(bk, prob)
     arch = prob.arch
     T = float_type(prob.model)
@@ -325,8 +328,14 @@ Base.@constprop :aggressive function _init(
     # plastic projections (STDP) build a PlasticState (mutable weights + traces); static ones the
     # base synapse state. The compacted scatter walks active sources only, so it cannot drive STDP's
     # postsynaptic-potentiation branch: plastic projections require the edge scatter.
-    scatter === :compacted && any(p -> p.plasticity !== nothing, prob.projections) &&
-        throw(ArgumentError("STDP (plastic projections) require scatter = :edge; the compacted scatter cannot drive the postsynaptic potentiation branch"))
+    for p in prob.projections
+        p.plasticity === nothing && continue
+        scatter === :compacted &&
+            throw(ArgumentError("scatter = :compacted is not supported with plasticity ($(nameof(typeof(p.plasticity)))). Use scatter = :edge or :auto."))
+        # The spikes of a source that learns pair with those of the neurons in the same step.
+        is_source_synapse(p.synapse) && filter(in((:threshold, :propagate)), phases(prob.schedule)) !== (:threshold, :propagate) &&
+            throw(ArgumentError("$(nameof(typeof(p.synapse))) with plasticity fires in the phase `:propagate`, which the schedule must have once, after `:threshold`. Got $(phases(prob.schedule))."))
+    end
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
@@ -340,6 +349,8 @@ Base.@constprop :aggressive function _init(
     compaction = _make_compaction(scatter, arch, N, bk)
     stimuli = _assemble_stimuli(prob.input, prob.drive, prob.noise, prob.stimuli)   # ConstantCurrent + drive? + noise? + extras
     _validate_stimuli(stimuli, N, nsteps, dt)                         # shape-check `input` and the extras vs (N, nsteps, dt)
+    _check_clocks(stimuli, prob.projections, tspan[1], alg.dt, nsteps)
+    _check_noise(prob)
     foreach(_check_single, stimuli)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     return DewdropIntegrator(
@@ -550,7 +561,7 @@ end
     membrane_step(model, V, gtot, itot, dt) -> V
 
 Advance the membrane potential `V` of one neuron by a step, below the threshold, for the summed conductance `gtot` and
-current `itot` of its inputs. Part of the neuron-model interface. An adaptation variable takes further methods.
+current `itot` of its inputs. Part of the neuron-model interface. For additional variables, define [`step_state`](@ref).
 """
 @inline membrane_step(m::LIF, V, gtot, itot, dt) = _coba_step(V, m.EL, m.R, m.τ, gtot, itot, dt)
 public membrane_step
@@ -574,12 +585,9 @@ end
     gtot, itot = integ.gtot, integ.itot
     step = _StimStep(integ)
     _accum_base!(integ, V, step)
-    Vr = reset_value(m)
-    z = zero(eltype(refrac))
-    # subthreshold membrane step, dispatched on the model's state shape: V-only models (LIF, every
-    # @neuron) take a single broadcast; adaptation models co-advance (V, w).
-    _integrate_membrane!(Val(_has_w(typeof(m))), m, st, gtot, itot, dt, refrac, Vr, z)
-    _apply_noises!(step, V, refrac, z)
+    cells = _cells(st, m)
+    cells .= _advance_held.(m, cells, gtot, itot, dt, refrac)
+    _apply_noises!(step, V, refrac, zero(eltype(refrac)))
     @. refrac = _refrac_tick(refrac, dt)
     _decay_all!(integ.syns)                                # advance each projection's synaptic state
     return nothing
@@ -596,11 +604,10 @@ end
 @inline function run_phase!(::Val{:reset}, integ::DewdropIntegrator)
     st = integ.state.state
     spiked = integ.spiked
-    Vr = reset_value(integ.model)
+    cells = _cells(st, integ.model)
     tref = _refrac_arm(refractory(integ.model), integ.dt)
-    @. st.V = ifelse(spiked, Vr, st.V)
+    cells .= _spike.(integ.model, cells, spiked)
     @. st.refrac = ifelse(spiked, tref, st.refrac)
-    _reset_aux!(integ.model, st, spiked)        # spike-triggered adaptation increment (no-op if no w)
     return nothing
 end
 
@@ -712,15 +719,14 @@ end
 export DewdropSolution
 
 # What a variable of a run measures, as a symbol such as `:mV`, or `nothing`.
-_state_unit(m::AbstractNeuronModel, var) = get((; V = :mV, refrac = :ms), var, nothing)
-_state_unit(m::Union{AdaptLIF, AdEx}, var) = var === :w ? :pA : get((; V = :mV, refrac = :ms), var, nothing)
-_state_unit(m::FNSNeuron, var) = var === :w ? :nS : get((; V = :mV, refrac = :ms), var, nothing)
-_state_unit(h::Heterogeneous, var) = _state_unit(h.base, var)
-_state_unit(m, var, neurons) = _state_unit(m, var)
+state_unit(::Type{<:AbstractNeuronModel}, var) = get((; V = :mV, refrac = :ms), var, nothing)
+state_unit(::Type{<:Union{AdaptLIF, AdEx}}, var) = get((; V = :mV, refrac = :ms, w = :pA), var, nothing)
+state_unit(::Type{<:FNSNeuron}, var) = get((; V = :mV, refrac = :ms, w = :nS), var, nothing)
+_state_unit(m, var, neurons = Colon()) = state_unit(typeof(_scalar(m)), var)
 # The `w` of an `AdEx` and that of an `FNSNeuron` group differ, so a unit holds for neurons of groups that agree.
 function _state_unit(mm::MultiModel, var, neurons = Colon())
-    recorded(r) = neurons isa Colon || any(in(r), neurons)
-    units = Union{Nothing, Symbol}[_state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r)]
+    recorded(r) = !isempty(r) && (neurons isa Union{Colon, _Members} || any(in(r), neurons))
+    units = Union{Nothing, Symbol}[_state_unit(m, var) for (m, r) in zip(mm.models, mm.ranges) if recorded(r) && var in statevars(typeof(m))]
     return !isempty(units) && allequal(units) ? first(units) : nothing
 end
 _source_unit(src, integ, neurons) = nothing                             # spikes, and what a `Probe` returns

@@ -24,6 +24,13 @@ end
 @inline _select(a, idx) = @inbounds view(a, idx, _lead(a)...)
 @inline _selected(m, integ) = _select(_read(m.src, integ), m.idx)
 
+# All neurons of a block network, whose members lie one after another. An aggregate keeps one row for each member.
+struct _Members
+    ranges::Vector{UnitRange{Int}}
+end
+Adapt.adapt_structure(to, m::_Members) = m            # the host reads them
+@inline _select(a, ::_Members) = a
+
 const _DEFAULT_WINDOW = 1024
 
 mutable struct WindowBuffer{W <: AbstractArray, H <: Array}
@@ -164,6 +171,18 @@ end
 end
 @inline _stage!(w, m::PerUnitMonitor, vals, add) = _store!(w, _samples(m.src, vals), add)
 @inline _stage!(w, m::AggMonitor, vals, add) = _aggregate!(w, m.acc, m.reducer, vals, add)
+function _stage!(w, m::AggMonitor{<:Any, _Members}, vals, add)
+    ranges = m.idx.ranges
+    n = length(first(ranges))
+    if !(m.acc isa Array) && all(r -> length(r) == n, ranges)        # one reduction on the device for all members
+        return _aggregate!(w, m.acc, m.reducer, reshape(vals, n, length(ranges)), add)
+    end
+    for (b, r) in enumerate(ranges)
+        acc = m.acc isa Array ? m.acc : view(m.acc, b:b)
+        _aggregate!(view(w, b:b), acc, m.reducer, view(vals, r), add)
+    end
+    return nothing
+end
 
 # A stride samples step zero and every kth step after it. A bin takes every
 # step, overwriting the column at its start and closing it on its last step.
@@ -275,8 +294,8 @@ end
     Aggregate(inner, reducer; every=1, bin=1)
 
 Reduce an inner [`Trace`](@ref)/[`Spikes`](@ref) over its selected units to one scalar per member and step.
-The result has one row per member, including one row for a single run. On the CPU a member
-sums in the same order as its own run. A GPU can round a floating-point sum differently.
+The result has one row per member in every mode of a batch, including one row for a single run. On the CPU a
+member sums in the same order as its own run. A GPU can round a floating-point sum differently.
 `reducer` is `sum` (or `:sum`) or `:mean`: e.g. `Aggregate(Spikes(), sum)` is the population
 spike count per step; `Aggregate(Trace(:V), :mean)` the population mean V. Arbitrary reductions go
 through [`Probe`](@ref).
@@ -333,6 +352,7 @@ _resolve_idx(arch, of::AbstractVector{Bool}) =        # read as indices, every `
 
 # Propagate literal selectors and specs through init so it infers the monitor types.
 _resolve_of(arch, of::Colon, subpops) = Colon()
+_resolve_of(arch, of::_Members, subpops) = of
 _resolve_of(arch, of::AbstractVector{<:Integer}, subpops) = _resolve_idx(arch, of)
 Base.@constprop :aggressive function _resolve_of(arch, of::Symbol, subpops)
     of === :all && return Colon()                                     # full-N fast path (no index vector)
@@ -342,7 +362,7 @@ Base.@constprop :aggressive function _resolve_of(arch, of::Symbol, subpops)
 end
 function _selection(of, dims, ctx)
     idx = _resolve_of(ctx.arch, of, ctx.subpops)
-    idx isa Colon && return idx, first(dims)
+    idx isa Union{Colon, _Members} && return idx, first(dims)
     _check_indices(idx, first(dims), "the neurons that a monitor records (`of`)")
     return idx, length(idx)
 end
@@ -388,8 +408,9 @@ end
 Base.@constprop :aggressive function _materialize(spec::Aggregate, ::Type{T}, dims, ctx) where {T}
     idx, _ = _selection(spec.inner.of, dims, ctx)
     cols = _ncols(ctx.nsteps, spec)
-    buf = WindowBuffer(ctx.arch, T, (ctx.members,), cols)
-    acc = allocate(ctx.arch, T, 1, Base.tail(dims)...)
+    members = idx isa _Members ? length(idx.ranges) : ctx.members
+    buf = WindowBuffer(ctx.arch, T, (members,), cols)
+    acc = idx isa _Members ? allocate(ctx.arch, T, 1, members) : allocate(ctx.arch, T, 1, Base.tail(dims)...)
     return AggMonitor(_srcof(spec.inner), idx, buf, spec.every, spec.bin, Val(spec.reducer), acc)
 end
 function _materialize(spec::Probe, ::Type{T}, ::Dims{1}, ctx) where {T}
@@ -451,8 +472,10 @@ _times(r::Record) = r.times === nothing ? _refuse(r, "a recording over time") : 
 _interval(r::Record) = eltype(_times(r))(step(r.times))  # a range with a unit has its step in `Float64`
 _refuse(r::Record, needed) = throw(ArgumentError("this needs $needed, and got a $(summary(r))"))
 
-_numbers(::Colon, n) = 1:n
+_numbers(::Union{Colon, _Members}, n) = 1:n
 _numbers(idx, n) = adapt(Array, idx)
+_of(::Union{Colon, _Members}, neurons) = :all          # as in the monitor that the user wrote
+_of(idx, neurons) = neurons
 _ids(r::Record) = something(r.neurons, axes(r, 1))     # of the rows: the neurons, or the numbers of what a probe returned
 _ids(r::Record{<:Aggregate}) = _refuse(r, "the recording of each neuron")
 function _rows(r::Record, neurons)                     # the rows that hold these neurons
@@ -474,12 +497,12 @@ _asked(::ProbeSrc, of, m) = Probe(nothing, size(m.buf.store, 1), m.every, m.bin)
 function Record(m::PerUnitMonitor, integ)
     store = m.buf.store
     neurons = _numbers(m.idx, size(store, 1))
-    asked = _asked(m.src, m.idx isa Colon ? :all : neurons, m)
+    asked = _asked(m.src, _of(m.idx, neurons), m)
     return Record(store, asked, m.src isa ProbeSrc ? nothing : neurons, _times(m, integ), integ.t0, _source_unit(m.src, integ, neurons))
 end
 function Record(m::AggMonitor{S, I, B, R}, integ) where {S, I, B, R}
     neurons = _numbers(m.idx, size(integ.spiked, 1))
-    inner = _asked(m.src, m.idx isa Colon ? :all : neurons, (; every = 1, bin = 1))
+    inner = _asked(m.src, _of(m.idx, neurons), (; every = 1, bin = 1))
     return Record(m.buf.store, Aggregate(inner, R, m.every, m.bin), nothing, _times(m, integ), integ.t0, _source_unit(m.src, integ, neurons))
 end
 

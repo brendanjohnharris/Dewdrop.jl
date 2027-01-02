@@ -171,7 +171,9 @@ BatchedModel(base, params) = BatchedModel(base, params, _custom(_scalar(base)) ?
 Base.Broadcast.broadcastable(bm::BatchedModel) = Ref(bm)
 statevars(::Type{<:BatchedModel{M}}) where {M} = statevars(M)
 float_type(bm::BatchedModel) = float_type(bm.base)
-_state_unit(bm::BatchedModel, var) = _state_unit(bm.base, var)
+_state_unit(bm::BatchedModel, var, neurons = Colon()) = _state_unit(bm.base, var, neurons)
+_check_state(bm::BatchedModel) = _check_state(bm.base)
+_plain_model(bm::BatchedModel) = _plain_model(bm.base)
 _resting(bm::BatchedModel) = _resting(bm.base)
 
 # Member values take precedence over per-neuron values, including at the initial voltage.
@@ -433,9 +435,16 @@ Base.@constprop :aggressive function _batched_init(
     # STDP in the ensemble batch needs per-column (nedges,B) weights + traces (a follow-on); the
     # shared-CSR batch deliberately keeps one immutable weight set. Rules that never mutate weights
     # (STD: only a per-member (N,B) resource) opt in via `_batch_plastic_supported`.
-    foreach(p -> p.plasticity === nothing || _check_plastic_wrappable(p.synapse), prob.projections)   # as a single run says
-    any(p -> !(p.plasticity === nothing || _batch_plastic_supported(p.plasticity)), prob.projections) &&
-        throw(ArgumentError("this plasticity rule is not supported in batched runs (per-column weights are not expressible on the shared CSR); run B sequential plastic solves instead"))
+    for p in prob.projections
+        (p.plasticity === nothing || _batch_plastic_supported(p.plasticity)) && continue
+        _plastic_conn(p.synapse, p.conn)    # refuse a drive without connections as in a single run
+        throw(
+            ArgumentError(
+                "$(nameof(typeof(p.plasticity))) needs separate weights for each member. " *
+                    "`batch = B`, `mode = :shared`, and `mode = :fused` share weights. Use `mode = :block` or `mode = :multirun`."
+            )
+        )
+    end
     # `model_overrides` (a NamedTuple of per-member (B) or per-(neuron,member) (N×B) field arrays) wraps the
     # model in a `BatchedModel`, so any neuron-model parameter can vary per member over the shared connectome.
     # The override arrays must be uploaded to `arch` first, exactly like `syn_overrides`, `input`, and
@@ -487,6 +496,8 @@ Base.@constprop :aggressive function _batched_init(
         scatter === :edge ? nothing :
         throw(ArgumentError("scatter must be :edge or :compacted (got :$scatter)"))
     _validate_stimuli(extras, N, nsteps, dt)                   # shape-check all but `input` vs (N, nsteps, dt)
+    _check_clocks(extras, prob.projections, prob.tspan[1], alg.dt, nsteps)
+    _check_noise(prob)
     foreach(p -> _check_synapse(p.synapse, N, nsteps, dt), prob.projections)   # and the data a source synapse holds
     stimuli = _assemble_stimuli(inp, prob.drive, prob.noise, prob.stimuli)    # ConstantCurrent(inp) + drive? + noise? + extras
     return BatchedIntegrator(

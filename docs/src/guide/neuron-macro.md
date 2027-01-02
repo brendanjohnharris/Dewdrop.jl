@@ -4,53 +4,36 @@ CurrentModule = Dewdrop
 
 # Custom models with @neuron
 
-A neuron model in Dewdrop is "model as code": a small isbits parameter struct plus a handful of
-pure, scalar hooks ([`statevars`](@ref), [`float_type`](@ref), a subthreshold propagator,
-[`threshold`](@ref), [`reset_value`](@ref), [`refractory`](@ref)). Writing those out by hand is
-mechanical for the common case of a *linear* membrane, so [`@neuron`](@ref) generates the whole lot
-from a short declaration. You write the hooks as expressions over the model's parameters; the macro
-emits the struct, a keyword constructor, and every method.
+Use [`@neuron`](@ref) for a linear membrane. It defines a parameter struct, a keyword
+constructor and the methods that advance one neuron. The other variables can have
+nonlinear dynamics. For a nonlinear membrane or a different order of updates,
+[write the methods yourself](#The-hand-written-path).
 
-## The linear-membrane constraint
+## The linear membrane
 
-[`@neuron`](@ref) covers the LIF family: the subthreshold dynamics must be **linear** in `V`, so the
-exact propagator (the Rotter-Diesmann exponential step) applies over a time step at constant input.
-That is the same step every built-in linear model uses, and it is what lets conductance synapses fold
-in as an effective leak. You do not write `dV/dt`; you declare its two consequences directly:
+Dewdrop takes the exact exponential step in `V` at constant input. Give the steady
+voltage at total current `I` and the slope with respect to `I`. The slope lets
+Dewdrop include a synaptic conductance in the leak.
 
-- `@asymptote`: the steady-state potential `V∞` for total input current `I` (must be linear in `I`).
-- `@resistance`: `dV∞/dI`, the slope coupling [`ConductanceSynapse`](@ref) / COBA input to the membrane.
-
-Nonlinear membranes (Izhikevich's quadratic term, AdEx's exponential spike initiation) cannot be
-expressed this way yet; full `dV/dt` parsing is a later front-end. For those, drop to the
-[hand-written path](#The-hand-written-path) below.
-
-## Sub-macros
-
-Inside the `@neuron` block, each line is a sub-macro. Parameter symbols in any expression are
-rewritten to field accesses; the reserved names `I` (total input current) and `V` (membrane
-potential) are left alone, as are functions and literals.
-
-| sub-macro | meaning |
+| Line | Meaning |
 |---|---|
-| `@parameters` | parameter names; `name=value` gives a constructor default |
-| `@state` | per-unit state column names (must include `V`, plus `refrac` for the refractory clock) |
-| `@asymptote` | steady-state `V∞` as a function of total input `I` (linear in `I`) |
-| `@resistance` | `dV∞/dI`, e.g. `R` or `1 / g`; couples conductance (COBA) synapses |
-| `@timeconstant` | the membrane time constant for the exponential decay, e.g. `τ` or `C / g` |
-| `@threshold` | spike predicate over `V`, e.g. `V ≥ Vθ` |
-| `@reset` | the post-spike membrane value |
-| `@refractory` | absolute refractory duration, rounded up to whole steps |
+| `@parameters` | Parameter names, with `name = value` for a default |
+| `@state` | `V`, the refractory timer `refrac` and any other variables |
+| `@step` | One assignment per additional variable, before the voltage step |
+| `@asymptote` | Steady voltage, linear in `I`, using the updated variables |
+| `@resistance` | Slope of the steady voltage with respect to `I`, such as `1 / g` |
+| `@timeconstant` | Membrane time constant, such as `C / g` |
+| `@threshold` | Spike condition on `V`, such as `V ≥ Vθ` |
+| `@jump` | Optional assignment to an additional variable at a spike, before reset |
+| `@reset` | Voltage after a spike |
+| `@refractory` | Absolute refractory duration, rounded up to whole steps |
 
-All of `@asymptote`, `@resistance`, `@timeconstant`, `@threshold`, `@reset` and `@refractory` are
-required; omitting one errors at macro expansion. So does `V` or `I` in `@resistance` or `@timeconstant`:
-the exact propagator holds both constant over a step, so they may depend on the parameters alone.
+Give all six membrane expressions. The resistance and time constant may depend only on
+parameters. The current `I` is in pA, `gtot` in nS, `V` in mV and `dt` in ms.
 
 ## A worked example
 
-A leaky integrator with a constant bias current folded into the resting drive. The bias shifts the
-fixed point but not its slope, so `@resistance` stays `R` (the bias is a constant, not a
-function of `I`):
+A constant bias current shifts the steady voltage. The slope stays `R`.
 
 ```@example custom
 using Dewdrop
@@ -68,20 +51,62 @@ end
 nothing # hide
 ```
 
-The macro returns the type. Construct it with keywords (defaults from `@parameters`); every
-parameter promotes to a common float type:
+Construct the model with keywords. Dewdrop promotes the parameters to a common float type.
 
 ```julia
 model = BiasLIF(; τ = 15.0, Ibias = 0.2)     # other parameters take their declared defaults
 ```
 
-It now behaves like any built-in model: pass it to [`DewdropNetwork`](@ref) (or the
-[builder](networks.md)) and [`solve`](@ref):
+Pass the model to [`DewdropNetwork`](@ref) or the [builder](networks.md).
 
 ```julia
 net = DewdropNetwork(model, 64; input = 15.0, tspan = (0.0, 500.0))   # V∞ = -44.8, above Vθ
 sol = solve(net, FixedStep(0.1))
 firing_rate(sol)                                                     # about 0.05 spikes per ms in each neuron
+```
+
+## Additional variables
+
+Here the adaptation current `u` decays between spikes. At a spike it increases by `b`.
+
+```@example custom
+@neuron AdaptingCell begin
+    @parameters τ = 20.0 R = 1.0 τu = 100.0 b = 2.0
+    @state V refrac u
+    @step u = u * exp(-dt / τu)
+    @asymptote -65 + R * (I - u)
+    @resistance R
+    @timeconstant τ
+    @threshold V ≥ -50
+    @jump u = u + b
+    @reset -65
+    @refractory 2
+end
+
+net = DewdropNetwork(AdaptingCell(), 1; input = 24, tspan = (0, 100))
+sol = solve(net, FixedStep(0.1); record = (; u = Trace(:u)))
+last(sol.record.u.data)
+```
+
+Write each `@step` as a Julia assignment. The steps run in the order written, so the
+next assignment can read the new value. Each can use the parameters, the other variables,
+`V`, `I`, `gtot` and `dt`. The exponential above gives the exact step for linear decay.
+For a nonlinear equation, supply the update you want, for example
+`@step u = u + dt * (V - u^3)` for an Euler step. Dewdrop uses the expression as written.
+
+The `@jump` assignments also run in order. They can read the parameters, the other variables
+and the voltage just before reset. Omit `@jump` for a variable that stays constant at a spike.
+During the refractory period the steps continue while Dewdrop holds the voltage at reset.
+
+Additional variables start at zero. To set an initial value, use [`init`](@ref) as in the
+example below. For [`with_units`](@ref), give the unit of each column. A variable with
+unit `nothing` keeps its plain numbers.
+
+```@example custom
+using Unitful
+Dewdrop.state_unit(::Type{<:AdaptingCell}, k) = get((; V = :mV, refrac = :ms, u = :pA), k, nothing)
+physical = with_units(solve(net, FixedStep(0.1); record = (; u = Trace(:u))))
+last(physical.record.u.data)
 ```
 
 ## Training a custom model
@@ -108,24 +133,17 @@ bias -= 0.25 * ForwardDiff.derivative(loss, bias)
 spikes(bias, Serial())
 ```
 
-For another threshold, or a model written by hand, define the method yourself. A model `ShiftedLIF` with
-`@threshold V + offset ≥ Vθ` needs
+For another threshold, define the method yourself. For example, if `ShiftedLIF` fires when
+`V + offset ≥ Vθ`, use `Dewdrop.threshold_voltage(m::ShiftedLIF) = m.Vθ - m.offset`.
 
-```julia
-Dewdrop.threshold_voltage(m::ShiftedLIF) = m.Vθ - m.offset
-```
+Each jump contributes to the gradient. For spike value `s` and values `x` before the
+spike and `y` after it, Dewdrop differentiates `x + s * (y - x)`. With hard spikes the
+forward step still uses the exact value of `x` or `y`.
 
 ## The hand-written path
 
-When the membrane is nonlinear, define the hooks directly on a struct `<: AbstractNeuronModel`. The
-core never special-cases your type; it dispatches on these methods. For a `V`-only model you provide:
-
-- `statevars(::Type{YourModel})` returning the state column names (a `Tuple` of `Symbol`s);
-- [`float_type`](@ref)`(::YourModel)` returning the parameter/state float type;
-- `membrane_step(m, V, gtot, itot, dt)`: one subthreshold step from `V` given accumulated
-  conductance `gtot` and total current `itot` (this is where your nonlinear update lives; the linear
-  models route through the shared exact-COBA step internally);
-- [`threshold`](@ref), [`reset_value`](@ref), [`refractory`](@ref) as for the macro.
+For a voltage alone, define [`membrane_step`](@ref) and the methods below.
+This model takes an Euler step for a quadratic membrane with a current input.
 
 ```julia
 import Dewdrop: AbstractNeuronModel, statevars, float_type, membrane_step,
@@ -163,15 +181,55 @@ overrides both). `Dewdrop._tau(m)` returns the membrane time constant, which [`W
 If the constructor derives a field or rescales an argument, define [`Dewdrop.rebuild`](@ref)
 to support per-neuron values and parameter sweeps. See [changing fields of a custom model](models.md#Changing-fields-of-a-custom-model).
 
-Models that carry an auxiliary state variable (a spike-triggered adaptation current or conductance,
-like the built-in [`AdaptLIF`](@ref), [`AdEx`](@ref) and [`FNSNeuron`](@ref)) add a third state column
-and hook into an internal aux-state seam (the `w`-first split) rather than `membrane_step` alone. That
-seam is not part of the public API; read `src/Adaptation.jl` and copy the closest built-in as a
-template.
+## Choosing the order of updates
+
+With more variables, define [`step_state`](@ref). Its argument `s` is a named tuple of the
+variables in [`statevars`](@ref) order, excluding `:refrac`. Return the same names in the
+same order. Dewdrop handles the timer. Define [`spike_state`](@ref) to change any variable
+at a spike. By default Dewdrop resets only `V`.
+
+[Izhikevich's 2003 simulation](https://www.izhikevich.org/publications/net.m) tests the
+threshold and resets first. It then advances voltage twice by half a step and updates
+the recovery variable `u` from the new voltage. Use a [`Schedule`](@ref) for the order
+of phases and ordinary Julia for the order within the step.
+
+```@example custom
+struct Izh{T} <: Dewdrop.AbstractNeuronModel
+    a::T
+    b::T
+    c::T
+    d::T
+end
+
+Dewdrop.statevars(::Type{<:Izh}) = (:V, :refrac, :u)
+Dewdrop.float_type(::Izh{T}) where {T} = T
+Dewdrop.threshold(::Izh, V) = V ≥ 30
+Dewdrop.reset_value(m::Izh) = m.c
+Dewdrop.refractory(m::Izh) = zero(m.c)
+Dewdrop.spike_state(m::Izh, s) = (; V = m.c, u = s.u + m.d)
+
+function Dewdrop.step_state(m::Izh, s, g, i, dt)
+    V = s.V
+    for _ in 1:2
+        V += dt / 2 * (0.04 * V^2 + 5V + 140 - s.u + i - g * V)
+    end
+    return (; V, u = s.u + dt * m.a * (m.b * V - s.u))
+end
+
+m = Izh(0.02, 0.2, -65.0, 8.0)
+schedule = Schedule(:deliver, :threshold, :reset, :integrate, :propagate, :record)
+net = DewdropNetwork(m, 1; schedule, input = 10, tspan = (0, 1000))
+integ = init(net, FixedStep(1); v0 = -65, record = (; V = Trace(:V), u = Trace(:u)))
+integ.state.state.u .= m.b .* integ.state.state.V
+solve!(integ).spike_count
+```
+
+With the default schedule the step comes first, followed by the threshold test and reset.
+Use the default schedule for training, batches and [`MultiModel`](@ref) groups.
 
 ## Turbo for a custom model
 
 A custom model runs on [`Serial`](@ref), [`Fused`](@ref) and [`Auto`](@ref) with no extra work. To get
-the vectorised [`Turbo`](@ref) path you register one method, [`turbo_kernel`](@ref), replicating your
+the vectorized [`Turbo`](@ref) path you register one method, [`turbo_kernel`](@ref), replicating your
 scalar math branch-free. See [Turbo & model specialization](turbo.md) for the kernel idiom and the
 constraints (canonical schedule, no [`WhiteNoise`](@ref), CPU only).

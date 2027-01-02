@@ -75,8 +75,9 @@ end
 
 Set a `weight` or `delay` from the distance `d` between the two neurons. [`distance_prob`](@ref)
 and [`distance_fixed_count`](@ref) supply the positions and periodic boundaries of the kernel.
-For [`fixed_prob`](@ref) and [`fixed_indegree`](@ref), supply one vector of coordinate tuples
-indexed by both `pre` and `post`, and optionally a tuple of box lengths `period`.
+In [`project!`](@ref), every rule uses the positions of the populations. For [`fixed_prob`](@ref) and
+[`fixed_indegree`](@ref) themselves, supply one vector of coordinate tuples indexed by both `pre` and
+`post`. With these two, `period` is an optional tuple of box lengths.
 
 Dewdrop calls `f(d)` once per connection in the order described in [`fixed_prob`](@ref).
 The distance is a plain number, in μm for positions with units. A function that requires

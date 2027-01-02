@@ -218,3 +218,140 @@ end
     end
     @test_throws "is 2 × 4, but this network needs 4 × 4" wire(:E => :I, csr([(1, 3)], 2, 4))
 end
+
+@testitem "project! refuses unused keywords before adding a projection" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    nb = network(m, 1, 1; tspan = (0.0, 10.0))
+    conn = SparseCSR(CPU(), [(1, 2, 3.0, 1.0)]; npre = 2, npost = 2)
+    add(args...; kw...) = project!(nb, :E => :I, DeltaSynapse(), args...; kw...)
+    @test_throws r"project!.*connectivity.*weight.*delay.*construct" add(; connectivity = conn, weight = 50.0, delay = 20.0)
+    options = (; p = 0.5, indegree = 1, kernel = box_kernel(1.0), count = 1, period = (2.0,), allow_self = false, replace = false)
+    for (k, v) in pairs((; options..., weight = 3.0, delay = 1.0, seed = 0, index_type = Int))
+        @test_throws "`$k`" add(; connectivity = conn, k => v)
+        @test_throws "`$k`" add(conn; k => v)
+    end
+    for (k, v) in pairs((; options..., connectivity = conn))
+        @test_throws "`$k`" add(FixedProbability(0.5); weight = 0.1, delay = 1.0, seed = 1, k => v)
+    end
+    @test_throws r"kernel.*`p`.*either" add(; kernel = options.kernel, p = 0.5)
+    @test_throws r"kernel.*`p`.*count" add(; p = 0.5, count = 1)
+    @test_throws r"kernel.*`p`.*period" add(; p = 0.5, period = options.period)
+    @test_throws "needs `kernel` to use `count`" add(; count = 1)
+    @test_throws r"FixedProbability.*`p`.*Omit" add(FixedProbability(0.5); p = 1)
+    @test_throws r"indegree.*period" add(; indegree = 1, period = options.period)
+    @test_throws r"weight.*delay.*seed" add(FixedProbability(1.0); weight = nothing)
+    @test_throws "wieght" add(FixedIndegree(1); wieght = 1)
+    @test isempty(build(nb).projections)
+
+    omitted = map(_ -> nothing, options)
+    add(; connectivity = conn, weight = nothing, delay = nothing, seed = nothing, index_type = nothing, omitted...)
+    @test only(build(nb).projections).conn.weight === conn.weight
+    add(FixedProbability(1.0); connectivity = nothing, weight = 0.5, delay = 1.0, seed = 1, index_type = nothing, omitted...)
+    @test last(build(nb).projections).conn.weight == [0.5]
+end
+
+@testitem "connection rules keep the draws and absolute indices of the connectome constructors" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    nb = network(; tspan = (0.0, 10.0))
+    pos = line_positions(10)
+    population!(nb, :E, m, 6; positions = pos[1:6])
+    population!(nb, :I, m, 4; positions = pos[7:10])
+    population!(nb, :empty, m, 0; positions = pos[1:0])
+    args = (; weight = i -> 0.25f0 * i, delay = steps, seed = -3, index_type = Int32)
+    ranges = (; sources = 7:10, targets = 1:6)
+    kernel, period = gaussian_kernel(3.0), (10.0,)
+    for rule in (FixedProbability(0.4), FixedIndegree(5; replace = true), DistanceKernel(kernel; period), DistanceFixedCount(kernel, 9; period))
+        project!(nb, :I => :E, DeltaSynapse(), rule; args...)
+    end
+    expected = (
+        fixed_prob(CPU(), 10, 10, 0.4; ranges..., args...),
+        fixed_indegree(CPU(), 10, 10, 5; replace = true, ranges..., args...),
+        distance_prob(CPU(), pos; kernel, period, ranges..., args...),
+        distance_fixed_count(CPU(), pos; kernel, period, count = 9, ranges..., args...),
+    )
+    net = build(nb)
+    for (proj, c) in zip(net.projections, expected)
+        a = proj.conn
+        @test a.rowptr == c.rowptr && a.src == c.src && a.post == c.post
+        @test a.weight == c.weight && a.delay == c.delay
+        @test eltype(a.weight) === Float32 && eltype(a.post) === eltype(a.delay) === Int32
+    end
+    project!(nb, :I, DeltaSynapse(), FixedProbability(1; allow_self = nothing); args...)
+    @test length(last(build(nb).projections).conn.post) == 4 * 9
+    project!(nb, :empty, DeltaSynapse(), DistanceFixedCount(kernel, 0); args..., weight = i -> error("no source"))
+    @test isempty(last(build(nb).projections).conn.post)
+end
+
+@testitem "virtual sources are distinct from targets with the same index" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    nb = network(m, 4, 2; tspan = (0.0, 10.0))
+    add(args...; kw...) = drive!(nb, :E, DeltaSynapse(), args...; rate = 8.0, n_ext = 3, kw...)
+    for rule in (DistanceKernel(box_kernel(2)), DistanceFixedCount(box_kernel(2), 2))
+        @test_throws r"drive!.*positions.*FixedIndegree" add(rule)
+        @test_throws r"project!.*positions.*population!" build(project!(deepcopy(nb), :E, DeltaSynapse(), rule; weight = 1.0, delay = 1.5, seed = 1))
+    end
+    @test_throws r"drive!.*rule.*`p`" add(FixedIndegree(1); p = 1.0)
+    add(FixedIndegree(3); index_type = Int32, weight = i -> Float32(i), delay = steps)
+    add(FixedIndegree(5; replace = true))
+    add(FixedProbability(1.0))
+    add(FixedProbability(0.5); seed = 7, fire_seed = 4)
+    add(; p = 0.5, seed = 7, fire_seed = 4)
+    a, b, c, d, e = map(p -> p.synapse, build(nb).projections)
+    @test a.extconn.post == c.extconn.post == repeat(1:4, 3)
+    @test eltype(a.extconn.post) === Int32 && a.extconn.delay == a.extconn.src == a.extconn.weight
+    @test all(i -> count(==(i), b.extconn.post) == 5, 1:4)
+    @test length(unique((a.seed, b.seed, c.seed))) == 3
+    @test d.seed == e.seed && d.extconn.src == e.extconn.src && d.extconn.post == e.extconn.post
+end
+
+@testitem "one connectome method serves project! and drive!" tags = [:fast] begin
+    struct OneToOne <: Dewdrop.AbstractConnectionRule end
+    function Dewdrop.connectome(::OneToOne, neurons; weight, delay, seed, index_type)
+        (; sources, targets, npre, npost) = neurons
+        length(sources) == length(targets) || throw(DimensionMismatch("OneToOne needs as many sources as targets"))
+        edges = [(i, j, weight, delay) for (i, j) in zip(sources, targets)]
+        return SparseCSR(CPU(), edges; npre, npost, index_type)
+    end
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    start() = network(m, 3, 3; tspan = (0.0, 10.0))
+    nb = start()
+    args = (; weight = 0.5f0, delay = steps(2), seed = 3, index_type = Int32)
+    project!(nb, :I => :E, DeltaSynapse(), OneToOne(); args..., adjust = c -> (c.weight .*= 2))
+    drive!(nb, :I, DeltaSynapse(), OneToOne(); rate = 8.0, n_ext = 3, args...)
+    @test occursin("OneToOne", repr(MIME("text/plain"), nb))
+    net = build(nb)
+    @test net.projlabels == (:I => :E, :poisson => :I)
+    a, b = net.projections[1].conn, net.projections[2].synapse.extconn
+    @test a.src == b.post == 4:6 && a.post == b.src == 1:3
+    @test a.npre == a.npost == b.npost == 6 && b.npre == 3
+    @test a.weight == 2 .* b.weight == ones(3) && eltype(b.post) === Int32
+
+    struct Miswired <: Dewdrop.AbstractConnectionRule end
+    Dewdrop.connectome(::Miswired, n; kw...) = a
+    @test_throws r"Miswired.*sources" build(project!(start(), :E => :I, DeltaSynapse(), Miswired(); args...))
+    @test_throws DimensionMismatch build(drive!(start(), :E, DeltaSynapse(), Miswired(); rate = 8.0, n_ext = 3))
+end
+
+@testitem "by_distance uses the positions of the populations with every rule" tags = [:fast] begin
+    m = LIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 2.0)
+    x = [0.0, 1.0, 9.0, 3.0, 7.0]
+    nb = network(; tspan = (0.0, 10.0))
+    population!(nb, :E, m, 3; positions = [(a,) for a in x[1:3]])
+    population!(nb, :I, m, 2; positions = [(a,) for a in x[4:5]])
+    near, all_pairs = box_kernel(20.0), 6
+    lag = by_distance(d -> 1.0 + d)
+    wrapped = by_distance(d -> 1.0 + d; period = (10.0,))
+    add(rule, delay) = project!(nb, :E => :I, DeltaSynapse(), rule; weight = 1.0, delay, seed = 1)
+    flat = (FixedProbability(1.0), FixedIndegree(3))
+    foreach(rule -> add(rule, lag), (flat..., DistanceKernel(near), DistanceFixedCount(near, all_pairs)))
+    foreach(rule -> add(rule, wrapped), flat)
+    add(DistanceKernel(near; period = (10.0,)), lag)
+    for (k, p) in enumerate(build(nb).projections)
+        d = abs.(x[p.conn.src] .- x[p.conn.post])
+        @test length(d) == all_pairs && p.conn.delay == 1 .+ (k ≤ 4 ? d : min.(d, 10 .- d))
+    end
+    @test_throws "supplies the positions and period" build(add(DistanceKernel(near), wrapped))
+    @test_throws r"drive!.*by_distance.*no positions" drive!(nb, :E, DeltaSynapse(); rate = 1.0, n_ext = 2, p = 1.0, delay = lag)
+    plain = network(m, 2, 2; tspan = (0.0, 10.0))
+    @test_throws "needs positions" build(project!(plain, :E => :I, DeltaSynapse(); p = 1.0, weight = lag, delay = 1.0, seed = 1))
+end

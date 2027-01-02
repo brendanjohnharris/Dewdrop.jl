@@ -37,7 +37,7 @@ end
 
 # clean float/number formatting (shortest round-trip; ASCII minus → copy-pasteable).
 # a stimulus may hold a whole table, so it shows its name, unless it holds numbers alone
-_fmt(x) = applicable(stim_point, typeof(x)) && !(x isa Union{PoissonDrive, WhiteNoise}) ? _stim_label(x) : string(x)
+_fmt(x) = applicable(stim_point, typeof(x)) && !(x isa Union{PoissonDrive, WhiteNoise{<:Number}}) ? _stim_label(x) : string(x)
 
 # thousands separators for edge counts etc.
 function _commas(n::Integer)
@@ -136,8 +136,7 @@ end
 
 # a leaf model's parameters as aligned `name = value unit` tree child rows: shared by population neuron
 # models and projection synapses (with their units, `_unit_for`).
-function _param_children(m)
-    fns = fieldnames(typeof(m))
+function _param_children(m, fns = fieldnames(typeof(m)))
     isempty(fns) && return Any[]
     dims = _parameter_units(typeof(m))
     namew = maximum(f -> length(string(f)), fns)
@@ -329,7 +328,13 @@ function _proj_head(net::DewdropNetwork, i::Int)
     p = net.projections[i]
     kind = _synkind(p.synapse)
     tag = isempty(kind) ? "" : " · " * kind
-    return string(_proj_label(net, i), "  ", nameof(typeof(p.synapse)), tag, "  ", _commas(nedges(p.conn)), " edges")
+    edges = nedges(p.synapse isa Union{PoissonSource, SpikeSourceArray} ? p.synapse.extconn : p.conn)
+    return string(_proj_label(net, i), "  ", nameof(typeof(p.synapse)), tag, "  ", _commas(edges), " edges")
+end
+# The projection holds the rule, also for a source that was made with one.
+function _proj_children(p)
+    rows = _param_children(p.synapse, filter(!=(:plasticity), fieldnames(typeof(p.synapse))))
+    return p.plasticity === nothing ? rows : push!(rows, ("plasticity  " * string(nameof(typeof(p.plasticity))), Any[]))
 end
 _npops(subpops) = count(!=(:all), keys(subpops))
 
@@ -361,13 +366,13 @@ function Base.show(io::IO, ::MIME"text/plain", net::DewdropNetwork)
     isempty(popkids) || push!(children, ("populations ($(length(popkids)))", popkids))
     if !isempty(net.projections)
         projkids = Any[
-            (_proj_head(net, i), full ? _param_children(net.projections[i].synapse) : Any[])
+            (_proj_head(net, i), full ? _proj_children(net.projections[i]) : Any[])
                 for i in eachindex(net.projections)
         ]
         push!(children, ("projections ($(length(projkids)))", projkids))
     end
     net.drive === nothing || push!(children, ("drive  " * _oneline(net.drive), Any[]))
-    net.noise === nothing || push!(children, ("noise  " * _oneline(net.noise), Any[]))
+    net.noise === nothing || push!(children, ("noise  " * _fmt(net.noise), Any[]))
     _push_stimuli!(children, net.stimuli)
     _print_tree(io, children)
     return nothing
@@ -376,23 +381,23 @@ Base.show(io::IO, net::DewdropNetwork) =
     print(io, "DewdropNetwork(N=", net.n, ", ", _npops(net.subpops), " pops, ", length(net.projections), " projs)")
 
 # === NetworkBuilder: the exact, unbuilt named hierarchy ===
-# projection sub-tree (builder/spec, `:full`): the synapse's parameters + the fixed-count edge budget. The
-# distance kernel and weight `adjust` are anonymous closures (no clean render), so they stay in the head/kw.
+# Show the edge count with the synapse parameters, without printing the kernel.
 function _proj_param_children(s::_ProjSpec)
-    rows, count = _param_children(s.synapse), get(_wiring(s), :count, nothing)
-    count === nothing || push!(rows, (string("count = ", _fmt(count)), Any[]))
+    rows = _param_children(s.synapse)
+    s isa _ConnSpec && s.rule isa DistanceFixedCount && push!(rows, (string("count = ", _fmt(s.rule.count)), Any[]))
     return rows
 end
+_rule_label(r::FixedProbability) = "p=$(_fmt(r.p))"
+_rule_label(r::FixedIndegree) = "indegree=$(_fmt(r.k))"
+_rule_label(r) = string(nameof(typeof(r)))
 function _builder_proj_head(s::_ProjSpec)
     head = string(_source_name(s), " → ", s.dst, "  ", nameof(typeof(s.synapse)))
-    kw = _wiring(s)
-    parts = String[]
-    (haskey(kw, :p) && kw.p isa Number) && push!(parts, "p=$(_fmt(kw.p))")
-    (haskey(kw, :indegree) && kw.indegree isa Number) && push!(parts, "indegree=$(_fmt(kw.indegree))")
+    s isa _InputSpec && return head
+    kw = s.kw
+    parts = [_rule_label(s.rule)]
     (haskey(kw, :weight) && kw.weight isa Number) && push!(parts, "w=$(_fmt(kw.weight))")
     (haskey(kw, :delay) && kw.delay isa Number) && push!(parts, "delay=$(_fmt(kw.delay))")
-    isempty(parts) || (head *= "  " * join(parts, " "))
-    return head
+    return head * "  " * join(parts, " ")
 end
 # shared builder/spec tree render (NetworkBuilder + the structured FrozenBuilder spec carry the same fields).
 function _show_builder(io::IO, arch, tspan, names, models, sizes, projspecs, drive; head::String, tag::String, stimuli = ())

@@ -29,18 +29,31 @@ All notable changes to Dewdrop.jl are documented here.
 - `weight` and `delay` take functions of both neurons, `f(pre, post)`, or of their distance, `by_distance(f)`.
   Each connection gets one call, including repeats. Callable objects work in both forms and in `f(pre)` (#30).
   The virtual sources of `drive!` have no positions, so `by_distance` is refused there.
+- `project!` takes a fourth argument, either a prebuilt connectome or a connection rule (`FixedProbability`,
+  `FixedIndegree`, `DistanceKernel`, or `DistanceFixedCount`). The keywords remain as short forms. `drive!` takes
+  rules that need no positions, so each target can receive a fixed number of external inputs. Define
+  `Dewdrop.connectome` for a new rule (#70).
+- `PoissonSource`, `SpikeSourceArray`, and `drive!` accept `plasticity = STDP(…)` or `plasticity = STD(…)`
+  on the connections from virtual sources. To replay spikes with `drive!`, pass a Boolean matrix
+  `spikes` with one row per source and one column per step in place of `rate` and `n_ext` (#59).
 - `Differentiable()` trains networks with a `Heterogeneous` or `MultiModel` model, and `FNSNeuron`: each neuron or
   group can have its own trained parameters (#24).
 - `MultiModel((exc, inh), (800, 200))` takes tuples as well as vectors, so that Julia can infer its type.
+- Custom neurons can advance any number of state variables in `Dewdrop.step_state` and change them at a spike
+  in `Dewdrop.spike_state`. The corresponding lines in `@neuron` are `@step` and `@jump`. Define
+  `Dewdrop.state_unit` for the type of the model to give the variables units in `with_units` (#28).
 - `Dewdrop.rebuild(model, fields)` lets a model with a derived or rescaled field accept per-neuron
   and per-member parameters. The same method serves synapse parameters and learning rules.
 - `solve(net; batch = B)` runs a network with a `MultiModel`, launching each group once for all members, and
   `mode = :shared` of a `batch(…)` takes members with equal ones. Both were refused.
 - `FunctionalCurrent`, `FunctionalKick`, `FunctionalConductance`, and the rate of an `InhomogeneousPoisson` also take
   a function `f(i, t, b)` of the member `b` of a batch (1 in a single run).
+- `WhiteNoise(σ)` takes a vector of strengths or a function `σ(t)`, `σ(i, t)`, or `σ(i, t, b)`.
+  `drive!` and `stimulate!` can target a population with `WhiteNoise` or `PoissonDrive`, as in
+  `drive!(nb, :E, WhiteNoise(0.67))`. Strengths count from 1 in the population (#58).
 - `SynapticInput(synapse, stimulus, targets)` delivers `PoissonDrive`, `InhomogeneousPoisson`, or any other voltage
   kick through a synapse model, drawn anew for every neuron and every member of a batch. In a builder:
-  `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus left at seed 0 gets a seed of its own, so that
+  `drive!(nb, target, synapse, stimulus)`, where a Poisson stimulus without a `seed` gets a seed of its own, so that
   inputs are independent unless they are given the same seed.
 - A `SynapticInput`, `PoissonSource`, or `SpikeSourceArray` is a `projection` of a `DewdropNetwork` by itself, without
   an empty connectome around it.
@@ -64,8 +77,26 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
+- `DewdropNetwork` refuses a model with additional state variables and no step for them. These variables
+  could stay at their initial values throughout the run. List `V` and `refrac` once each, use distinct names
+  and leave `itot` and `gtot` for the total inputs recorded by `Trace`. `@neuron` checks at expansion (#28).
+  A model that copied the internal `_step_w`, `_step_V` and `spike_increment` of a built-in one needs
+  `Dewdrop.step_state` and `Dewdrop.spike_state` instead.
+- The voltage of a custom model is rounded to the number type of the network before the threshold is tested, on every
+  backend. With a literal such as `0.04` in a `Float32` model, `Fused` and `Serial` could give different spikes (#28).
+- `@neuron` refuses a line that it does not know, such as `@rest`. It left the line out without an error (#28).
 - The connection builders reject a nonnumeric constant `weight`. A vector was stored whole on each connection.
   Use `weight = i -> weights[i]` for one weight per source (#30).
+- An `Aggregate` over a batch gives one row per member in the `:block` mode too. It added up all members (#74).
+- `TimedArray` of a time series is refused if its times are irregular, if its sampling period is not the `dt` of the run,
+  or if it starts at another time. It played one sample per step, whatever its times, as a plain array still does.
+  `InhomogeneousPoisson` and `SpikeSourceArray` refuse a time series, since they do not read its times (#75).
+- `Dewdrop.coarsegrain` widens small integers as `sum` does. Sums of binned spike counts overflowed (#76).
+- `backend` beside the deprecated `step` is refused. `step` won, and the options of `backend` were dropped. `step` alone
+  gives a deprecation warning, and is removed in 0.2 (#77).
+- `drive!` keeps a `seed` of 0 that was given to a `PoissonDrive` or an `InhomogeneousPoisson`, and gives a seed of its
+  own only to an input without one. Such a network draws other events than before. The default is now
+  `seed = nothing`, with the same draws (#78).
 - `radial_autocorrelation(sol)` takes the positions of the recorded neurons, in their order. With `Spikes(of = [3, 1, 2])`
   it paired the spikes with the positions of other neurons, or refused (#80).
 - `efficiency` refuses indices outside of the raster, which it read without a check (#80).
@@ -80,6 +111,10 @@ All notable changes to Dewdrop.jl are documented here.
 - `Serial`, `Turbo`, and training add several jumps, kicks, conductances, or noises of one step in the same order as
   `Fused`, so `Serial` and `Fused` give the same bits there too. The last digits of such runs change, and over a long
   run some spikes. Every kick reads the voltage at the start of the step (#41).
+- Repeated calls to `drive!` for the whole network add their inputs. Only the last drive used to run. In a
+  builder, a `WhiteNoise`, `PoissonDrive`, or `InhomogeneousPoisson` without a `seed` draws independently of the
+  others of its kind. Several used to draw alike. The first keeps its draws, unless another was given `seed = 0`.
+  `drive!(nb, nothing)` after an input is refused, since it can no longer replace the input (#58).
 - A `SynapticInput` evaluates its stimulus once per neuron and step, and no longer twice for a dual-exponential
   synapse on `Serial` and `Turbo` (#22).
 - `@neuron` defines `Dewdrop.threshold_voltage` for a threshold such as `V ≥ Vθ`, so these models train without a
@@ -147,6 +182,10 @@ All notable changes to Dewdrop.jl are documented here.
 - `project!` with a prebuilt `connectivity` is refused at `build` unless every edge runs from the source to the
   target population, and likewise for a connectome that an `adjust` hook rewired. Wiring for other populations
   ran without an error.
+- `project!` refuses keywords it ignored. With a prebuilt `connectivity`, omit `weight`, `delay`, `seed`,
+  `index_type`, `allow_self`, `p`, `kernel`, `count`, and `period`. The keywords `p` and `kernel` exclude each
+  other. Both `count` and `period` require `kernel`, and `replace` requires `indegree` even when false.
+  A keyword set to `nothing` counts as omitted (#70).
 - `adjust` in `project!` works on a copy of a prebuilt `connectivity`. It changed the connectome passed in, so a
   hook that rescales weights did so again each time a frozen spec was solved or a network was built.
 - A connectome whose delays mix milliseconds and `steps(n)` is refused; the unit of the first edge was applied
@@ -236,6 +275,8 @@ All notable changes to Dewdrop.jl are documented here.
   `monitor`, such as `Trace(:V)`, replaces `kind`, `every`, `bin`, `var`, and `spike_reducer` (#80).
 - `raster(sol; of = :E)` reads the first `Spikes()` that recorded a neuron of `:E`, and throws an error if there is none.
   It read the first of all, and returned no spikes if that one held other neurons (#80).
+- `mua` and `power_spectrum` refuse an `Aggregate` with a row for each member of a batch, whose members they added up or
+  averaged. Give them one row, as in `mua(sol.record.n.data[1:1, :])` (#80).
 - **Breaking:** with TimeseriesBase, `Dewdrop.Neuron` and `Dewdrop.Synapse` are gone. Select these dimensions by name, as
   in `dims(V, :Neuron)` or `V[Neuron = At(3)]`.
 - About 50 checks of arguments throw an `ArgumentError`, as the others do, instead of an `ErrorException`.

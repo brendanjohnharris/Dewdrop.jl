@@ -172,11 +172,6 @@
         pc = DewdropNetwork(m, 32; input = 400.0f0, tspan = (0.0f0, 10.0f0), stimuli = (TimedArray(fill(1.0f0, 101)),))
         @test init(pc, FixedStep(0.1f0); backend = Turbo()) isa Dewdrop.DewdropIntegrator
         # deprecated step alias also reaches Turbo
-        @test sum(
-            solve(
-                DewdropNetwork(m, 64; input = 400.0f0, tspan = (0.0f0, 30.0f0)),
-                FixedStep(0.1f0); step = :turbo, v0 = (-70.0f0, -50.0f0)
-            ).spike_count
-        ) ≥ 0
+        @test init(pc, FixedStep(0.1f0); step = :turbo).backend isa Turbo
     end
 end

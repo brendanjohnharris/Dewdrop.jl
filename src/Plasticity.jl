@@ -1,17 +1,5 @@
-# * Event-driven STDP: pair-based spike-timing-dependent plasticity with analytic
-# between-spike trace decay. A plastic projection wraps a base synapse state (CUBA/COBA/delta:
-# the transmission is orthogonal to the learning) and adds its own mutable per-edge weight array
-# (CSR-parallel), leaving the shared `SparseCSR` immutable (so the same connectome stays sharable,
-# and the batched path's one-CSR-across-B broadcast is never violated). Two per-neuron eligibility
-# traces (`x_pre`, `x_post`) decay exponentially and are bumped on spikes.
-#
-# The rule rides the existing edge scatter: a thread owns edge `e`, so the weight write needs no
-# atomic (only the ring deposit keeps its atomic). On a pre spike it deposits the current weight
-# and depresses by `Aminus·x_post[post]`; on a post spike it potentiates by `Aplus·x_pre[pre]`.
-# Plasticity uses actual spike times (`integ.spiked` this step); the conduction delay is purely a
-# transmission detail. Trace decay folds into :integrate (broadcast `_decay!` / fused `_syn_one`),
-# the bump into :propagate, so the decay→update→bump order falls out of the phase order with no new
-# schedule phase; the fused fast path stays engaged for non-plastic networks.
+# The scatter reads the decayed traces and transmits the current weight before changing it.
+# Only then do this step's spikes enter the traces. Each thread owns one edge.
 
 using KernelAbstractions: @kernel, @index, @Const, get_backend
 import KernelAbstractions as _KA
@@ -20,23 +8,11 @@ import Atomix
 """
     AbstractPlasticityRule
 
-A synaptic learning rule. Attached to a [`Projection`](@ref) via `plasticity =`; turns its
-weights mutable and updates them on spikes. The canonical rule is [`STDP`](@ref).
+A rule that changes the weight or efficacy of a synapse on spikes. Attach [`STDP`](@ref)
+or [`STD`](@ref) with the `plasticity` keyword.
 """
 abstract type AbstractPlasticityRule end
 Base.Broadcast.broadcastable(r::AbstractPlasticityRule) = Ref(r)
-
-# The traces are indexed by the flat neuron index (the fused step reads `x_pre[i]` for every
-# `i in 1:N`), so they must span the population, not just the projection.
-function _check_recurrent_full(rule, conn, N)
-    (npre(conn) == npost(conn) == N) || throw(
-        ArgumentError(
-            "$rule needs a recurrent projection over the whole population (npre == npost == N); " *
-                "got npre = $(npre(conn)), npost = $(npost(conn)), N = $N"
-        )
-    )
-    return nothing
-end
 
 """
     STDP(; Aplus, Aminus, τplus, τminus, wmin=-Inf, wmax=Inf)
@@ -44,6 +20,11 @@ end
 Pair-based additive STDP. A post-after-pre pairing potentiates by `Aplus·exp(-|Δt|/τplus)`, a
 pre-after-post pairing depresses by `Aminus·exp(-|Δt|/τminus)`; weights are clamped to `[wmin, wmax]`.
 `Aplus`, `Aminus`, `wmin`, and `wmax` are in the unit of the weights.
+
+Pass the rule as `plasticity` to [`project!`](@ref), [`drive!`](@ref), [`Projection`](@ref),
+[`PoissonSource`](@ref), or [`SpikeSourceArray`](@ref). An external spike pairs at its emission
+time. Two spikes in the same step do not pair with each other. Read the learned weights of
+projection `i` from `integ.syns[i].weight` in the edge order of its connectome.
 
 The delay ring of the projection has a fixed range. `init` therefore narrows wider bounds, such as the infinite
 defaults, to the largest weight that the ring can hold on all synapses of a neuron at once: at least `2^19` (5e5)
@@ -97,12 +78,13 @@ struct PlasticState{B <: AbstractSynapseState, W, XP, XO, R, T} <: AbstractSynap
 end
 Adapt.@adapt_structure PlasticState
 
-# A source model builds a state whose event generator a plastic wrapper would hide from
-# `_synprestep!`, silently killing the drive, so every plasticity builder checks before wrapping.
-# Derived from `is_source_synapse` rather than restated per type (see Synapses.jl).
+# Only ordinary synapses learn on the network's connectome. Virtual sources supply their own.
+# `_check_projection` has checked both sets of indices against the network.
 _plastic_wrappable(s::AbstractSynapseModel) = !is_source_synapse(s)
-_check_plastic_wrappable(syn) = _plastic_wrappable(syn) ||
-    throw(ArgumentError("plasticity is not supported on an external drive model ($(nameof(typeof(syn)))); attach it to a network projection"))
+function _plastic_conn(syn, conn)
+    _plastic_wrappable(syn) && return conn
+    throw(ArgumentError("Projection cannot apply `plasticity` to the external drive $(nameof(typeof(syn))). Use PoissonSource or SpikeSourceArray."))
+end
 
 # The delay ring keeps its scale for the whole run, so it is sized for the weights the rule allows. Bounds that are
 # infinite, or so wide that they would cost the resolution, count as 2^11 times a weight at the start or a single
@@ -124,19 +106,16 @@ end
 # build the runtime state (called from `init`, dispatched on the projection's plasticity)
 _make_synstate(arch, syn, conn, ::Nothing, ::Type{T}, N, dt) where {T} = _make_synstate(arch, syn, conn, T, N, dt)
 function _make_synstate(arch, syn, conn, rule::AbstractPlasticityRule, ::Type{T}, N, dt) where {T}
-    _check_plastic_wrappable(syn)
-    _check_recurrent_full("STDP", conn, N)
-    w = clamp.(conn.weight, T(rule.wmin), T(rule.wmax))    # mutable working copy on the architecture, in bounds
-    rule, scale = _fit_ring(rule, conn.post, w, N)
+    edges = _plastic_conn(syn, conn)
+    w = clamp.(edges.weight, T(rule.wmin), T(rule.wmax))    # mutable working copy on the architecture, in bounds
+    rule, scale = _fit_ring(rule, edges.post, w, N)
     base = _make_synstate(arch, syn, conn, T, N, dt; scale)
-    xpre = fill!(allocate(arch, T, npre(conn)), zero(T))
-    xpost = fill!(allocate(arch, T, npost(conn)), zero(T))
+    xpre = fill!(allocate(arch, T, npre(edges)), zero(T))
+    xpost = fill!(allocate(arch, T, N), zero(T))
     return PlasticState(base, w, xpre, xpost, rule, T(trace_decay_pre(rule, dt)), T(trace_decay_post(rule, dt)))
 end
 
-# The traces decay with the synapse: for all neurons in a phase, or for one cell in the shared step.
-@inline function _decay!(syn::PlasticState)
-    _decay!(syn.base)
+@inline function _decay_traces!(syn::PlasticState)
     @. syn.x_pre *= syn.dpre
     @. syn.x_post *= syn.dpost
     return nothing
@@ -150,7 +129,7 @@ end
 
 # the plastic scatter: deposit (current weight) + STDP weight update, one thread per edge
 @kernel function _plastic_scatter_kernel!(
-        slots, weight, @Const(spiked), @Const(src), @Const(post), @Const(delay),
+        slots, weight, @Const(prespiked), @Const(spiked), @Const(src), @Const(post), @Const(delay),
         @Const(x_pre), @Const(x_post), Aplus, Aminus, wmin, wmax, now, L, scale,
     )
     e = @index(Global)
@@ -158,7 +137,7 @@ end
         pre = src[e]
         po = post[e]
         w = weight[e]
-        if spiked[pre]
+        if prespiked[pre]
             slot = mod(now + delay[e], L) + 1
             Atomix.@atomic slots[po, slot] += _fp_quantise(eltype(slots), w, scale)   # transmission: deposit the current weight
             w -= Aminus * x_post[po]                       # depression on the pre-spike
@@ -168,7 +147,7 @@ end
         end
         # Only a spiking edge can have changed, and a dense write of every edge every step is the
         # bandwidth cost of the kernel at biological rates.
-        if spiked[pre] | spiked[po]
+        if prespiked[pre] | spiked[po]
             weight[e] = clamp(w, wmin, wmax)               # per-edge write: single owner, no atomic
         end
     end
@@ -177,17 +156,17 @@ end
 # Dispatched on the KernelAbstractions backend (the same split Fused.jl uses): native CPU takes the
 # serial fast path; every device backend (CUDA, the JLArrays reference GPU) takes the edge kernel.
 # Backend dispatch avoids the parametric-method ambiguity of constraining the weight storage type.
-@inline plastic_scatter!(syn::PlasticState, spiked::AbstractArray, now::Integer) =
-    _plastic_scatter!(get_backend(syn.weight), syn, spiked, Int(now))
+@inline plastic_scatter!(syn::PlasticState, spiked::AbstractArray, now::Integer, prespiked = spiked) =
+    _plastic_scatter!(get_backend(syn.weight), syn, prespiked, spiked, Int(now))
 
 # device path: the edge-parallel kernel (one thread per synapse)
-function _plastic_scatter!(backend, syn::PlasticState, spiked, now::Int)
-    base = syn.base
+function _plastic_scatter!(backend, syn::PlasticState, prespiked, spiked, now::Int)
+    base = _transmission(syn)
     buf, conn, rule = base.buf, base.conn, syn.rule
     ne = length(syn.weight)
     if ne > 0
         _plastic_scatter_kernel!(backend)(
-            buf.slots, syn.weight, spiked, conn.src, conn.post, conn.delay,
+            buf.slots, syn.weight, prespiked, spiked, conn.src, conn.post, conn.delay,
             syn.x_pre, syn.x_post, rule.Aplus, rule.Aminus, rule.wmin, rule.wmax, now, buf.L, buf.scale;
             ndrange = ne,
         )
@@ -198,8 +177,8 @@ end
 # CPU fast path: a serial per-edge walk (no KA launch round-trip → allocation-free, deterministic).
 # Each edge is visited once, so the weight write order is fixed and the ring deposit accumulates in a
 # fixed edge order (bit-reproducible, no atomics): matching the device kernel for exact weights.
-function _plastic_scatter!(::_KA.CPU, syn::PlasticState, spiked, now::Int)
-    base = syn.base
+function _plastic_scatter!(::_KA.CPU, syn::PlasticState, prespiked, spiked, now::Int)
+    base = _transmission(syn)
     buf, conn, rule = base.buf, base.conn, syn.rule
     slots, L, scale, w = buf.slots, buf.L, buf.scale, syn.weight
     src, post, delay = conn.src, conn.post, conn.delay
@@ -208,19 +187,19 @@ function _plastic_scatter!(::_KA.CPU, syn::PlasticState, spiked, now::Int)
     @inbounds for e in eachindex(w)
         pre, po = src[e], post[e]
         we = w[e]
-        if spiked[pre]
+        if prespiked[pre]
             slots[po, mod(now + delay[e], L) + 1] += _fp_quantise(eltype(slots), we, scale)   # deposit the current weight
             we -= Am * xpost[po]                            # depression on the pre-spike
         end
         spiked[po] && (we += Ap * xpre[pre])               # potentiation on the post-spike
-        (spiked[pre] | spiked[po]) && (w[e] = clamp(we, lo, hi))   # quiet edges cannot have changed
+        (prespiked[pre] | spiked[po]) && (w[e] = clamp(we, lo, hi))   # quiet edges cannot have changed
     end
     return nothing
 end
 
 # bump the eligibility traces for this step's spikes (after the scatter has read the decayed traces)
-@inline function _bump_traces!(syn::PlasticState, spiked)
-    @. syn.x_pre += spiked
+@inline function _bump_traces!(syn::PlasticState, prespiked, spiked)
+    @. syn.x_pre += prespiked
     @. syn.x_post += spiked
     return nothing
 end
@@ -228,8 +207,9 @@ end
 # the :propagate hook for a plastic projection (overrides the base `_propagate_nosync!`): scatter +
 # weight update, then the trace bump. Used by both the broadcast and fused paths.
 @inline function _propagate_nosync!(syn::PlasticState, integ)
-    plastic_scatter!(syn, integ.spiked, integ.n)
-    _bump_traces!(syn, integ.spiked)
+    pre = _prespikes!(syn, integ)
+    plastic_scatter!(syn, integ.spiked, integ.n, pre)
+    _bump_traces!(syn, pre, integ.spiked)
     return nothing
 end
 
@@ -245,7 +225,8 @@ end
 
 Tsodyks-Markram short-term synaptic depression: a presynaptic spike transmits `w·x_pre` and then
 depletes the presynaptic resource, `x ← (1-U)·x`, which recovers towards 1 as `ẋ = (1-x)/τD` (ms).
-Attach to a projection via `plasticity = STD(...)`.
+Attach with `plasticity = STD(...)` as for [`STDP`](@ref). Each virtual source of a
+[`PoissonSource`](@ref) or [`SpikeSourceArray`](@ref) shares one resource across its targets.
 
 Depression makes the recurrent gain rate-dependent, `λ_eff = λ/(1 + U·ν·τD)`: an intrinsic
 saturation that can sustain balanced activity without external drive (Vinci, Angulo-Garcia &
@@ -271,25 +252,19 @@ _batch_plastic_supported(::STD) = true
 
 # The resource starts full, so STDP's `_make_synstate` (traces at zero) cannot be inherited.
 function _make_synstate(arch, syn, conn, rule::STD, ::Type{T}, N, dt) where {T}
-    _check_plastic_wrappable(syn)
-    _check_recurrent_full("STD", conn, N)
+    edges = _plastic_conn(syn, conn)
     base = _make_synstate(arch, syn, conn, T, N, dt)
-    x = fill!(allocate(arch, T, npre(conn)), one(T))
-    xpost = fill!(allocate(arch, T, npost(conn)), zero(T))   # unused
-    return PlasticState(base, copy(conn.weight), x, xpost, rule, T(exp(-dt / rule.τD)), one(T))
+    x = fill!(allocate(arch, T, npre(edges)), one(T))
+    xpost = fill!(allocate(arch, T, N), zero(T))   # unused
+    return PlasticState(base, copy(edges.weight), x, xpost, rule, T(exp(-dt / rule.τD)), one(T))
 end
 
 # Recovery 1 − (1−x)·e^(−dt/τD) replaces the trace decay, on both engine paths.
 @inline _recover(x, decay) = 1 - (1 - x) * decay
-@inline function _decay!(s::STDState)
-    _decay!(s.base)
-    @. s.x_pre = _recover(s.x_pre, s.dpre)
-    return nothing
-end
 
 # Deposit w·x, with x read before this step's depletion: the scatter runs before the bump.
-function _plastic_scatter!(::_KA.CPU, s::STDState, spiked, now::Int)
-    buf, conn = s.base.buf, s.base.conn
+function _plastic_scatter!(::_KA.CPU, s::STDState, spiked, _, now::Int)
+    (; buf, conn) = _transmission(s)
     slots, L, scale, w = buf.slots, buf.L, buf.scale, s.weight
     rowptr, post, delay = conn.rowptr, conn.post, conn.delay
     x = s.x_pre
@@ -320,8 +295,8 @@ end
         end
     end
 end
-function _plastic_scatter!(backend, s::STDState, spiked, now::Int)
-    buf, conn = s.base.buf, s.base.conn
+function _plastic_scatter!(backend, s::STDState, spiked, _, now::Int)
+    (; buf, conn) = _transmission(s)
     ne = length(s.weight)
     if ne > 0
         _std_scatter_kernel!(backend)(
@@ -333,7 +308,7 @@ function _plastic_scatter!(backend, s::STDState, spiked, now::Int)
 end
 
 # Depletion once per spiking neuron, not per edge: a neuron's out-edges share its resource.
-@inline function _bump_traces!(s::STDState, spiked)
+@inline function _bump_traces!(s::STDState, spiked, _)
     @. s.x_pre *= 1 - s.rule.U * spiked
     return nothing
 end
@@ -348,24 +323,36 @@ end
 Adapt.@adapt_structure BatchedSTDState
 
 function _make_batched_synstate(arch, m, conn, rule::STD, ::Type{T}, N, B, dt, over) where {T}
-    _check_plastic_wrappable(m)
-    _check_recurrent_full("STD", conn, N)
+    edges = _plastic_conn(m, conn)
     base = _make_batched_synstate(arch, m, conn, T, N, B, dt, over)
-    x = fill!(allocate(arch, T, Int(N), Int(B)), one(T))
+    x = fill!(allocate(arch, T, npre(edges), Int(B)), one(T))
     return BatchedSTDState(base, x, rule, T(exp(-dt / rule.τD)))
 end
 
 @inline _resource(s::STDState) = s.x_pre
 @inline _resource(s::BatchedSTDState) = s.x
+@inline function _decay_traces!(s::Union{STDState, BatchedSTDState})
+    x = _resource(s)
+    @. x = _recover(x, s.dpre)
+    return nothing
+end
 @inline function _decay_cell!(::STD, s, x)
     resource = _resource(s)
     @inbounds resource[x.index...] = _recover(resource[x.index...], s.dpre)
     return nothing
 end
 
-@inline _transmission(s::Union{PlasticState, BatchedSTDState}) = s.base
-# Decay the traces or recover the resource before the scatter uses it.
-@inline function _syn_one(s::Union{PlasticState, BatchedSTDState}, x, vj, gtot, itot)
+@inline _transmission(s::Union{PlasticState, BatchedSTDState}) = _transmission(s.base)
+_step_limit(s::Union{PlasticState, BatchedSTDState}, nsteps) = _step_limit(s.base, nsteps)
+
+# Only traces indexed by neurons can decay in the cell loop. Virtual sources have their own pass.
+const _RecurrentPlastic = Union{PlasticState{<:SynState}, BatchedSTDState{<:BatchedSyn}}
+@inline _prespikes!(s::_RecurrentPlastic, integ) = integ.spiked
+@inline function _decay!(s::_RecurrentPlastic)
+    _decay!(s.base)
+    return _decay_traces!(s)
+end
+@inline function _syn_one(s::_RecurrentPlastic, x, vj, gtot, itot)
     _decay_cell!(s.rule, s, x)
     return _syn_one(s.base, x, vj, gtot, itot)
 end
@@ -432,11 +419,12 @@ end
 
 # Scatter before depleting the resource of each firing cell.
 function _propagate_nosync!(syn::BatchedSTDState, integ)
-    base = syn.base
+    base = _transmission(syn)
     x = _resource(syn)
-    _batched_std_scatter!(base.buf, base.conn, x, integ.spiked, integ.n)
+    pre = _prespikes!(syn, integ)
+    _batched_std_scatter!(base.buf, base.conn, x, pre, integ.n)
     U = syn.rule.U
-    @. x *= 1 - U * integ.spiked
+    @. x *= 1 - U * pre
     return nothing
 end
 

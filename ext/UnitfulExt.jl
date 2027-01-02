@@ -33,8 +33,11 @@ for to_unit in (
         :to_time, :to_voltage, :to_current, :to_conductance, :to_resistance, :to_capacitance, :to_rate, :to_hertz, :to_noise,
         :to_length, :to_number, :to_weight, :to_canonical,
     )
-    @eval Dewdrop.$to_unit(x::AbstractArray) = _has_unit(x) ? map(Dewdrop.$to_unit, x) : x
+    @eval Dewdrop.$to_unit(x::AbstractArray) = _has_unit(x) ? map(v -> Dewdrop.$to_unit(_bare(v)), x) : x
 end
+# Beside a quantity in an array literal, Julia turns a plain number into a quantity without a unit.
+_bare(x) = x
+_bare(x::Quantity{<:Any, <:Any, typeof(NoUnits)}) = ustrip(x)
 Dewdrop._unit(::Val{:ms}) = u"ms"
 Dewdrop._unit(::Val{:μm}) = u"μm"
 @inline Dewdrop._delayval(d::Quantity) = Dewdrop._delayval(Dewdrop.to_time(d))   # a synaptic delay
@@ -56,7 +59,7 @@ function Dewdrop._weight_kind(x::Quantity)
     )
 end
 Dewdrop._weight_kind(x::AbstractArray) =
-    _has_unit(x) ? mapreduce(Dewdrop._weight_kind, Dewdrop._join_kinds, x; init = any_weight) : any_weight
+    _has_unit(x) ? mapreduce(v -> Dewdrop._weight_kind(_bare(v)), Dewdrop._join_kinds, x; init = any_weight) : any_weight
 Dewdrop.to_weight(x::Quantity) = Dewdrop._to_kind(Dewdrop._weight_kind(x), x)
 
 # The system is coherent, so mV, ms, pA (and μm for lengths) give the unit of every other dimension.

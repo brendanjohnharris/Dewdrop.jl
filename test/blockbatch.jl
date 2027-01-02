@@ -1321,3 +1321,59 @@ end
         end
     end
 end
+
+@testitem "an aggregate has one row per member in every mode" setup = [Blockbatch] begin
+    record = (;
+        I = Aggregate(Trace(:itot), sum), V = Aggregate(Trace(:V), :mean), n = Aggregate(Spikes(), sum; bin = 5),
+        f = Aggregate(Spikes(; of = Colon()), :mean), s = Aggregate(Trace(:Isyn; projection = 1), sum; every = 7),
+    )
+    function net(n, input)
+        conn = fixed_prob(Dewdrop.CPU(), n, n, 0.5; weight = 4.0, delay = steps(2), seed = 1, allow_self = true)
+        return DewdropNetwork(_lif(), n; input, tspan = (0.0, 50.0), projection = Projection(CurrentSynapse(; τ = 5.0), conn))
+    end
+    run(x; kw...) = solve(x, FixedStep(0.1); record, progress = false, kw...)
+    rows(bs, key) = bs.mode === :multirun ? reduce(vcat, [sol.record[key].data for sol in bs.raw]) : bs.raw.record[key].data
+    a = net(40, 0.3)
+    b = Dewdrop._respec(a; input = 0.45)
+    for (nets, modes) in ([a, b] => (:auto, _MODES...), [a, net(7, 0.45), net(40, 0.35)] => (:auto, :block, :multirun))
+        own = run.(nets)
+        for mode in modes, key in keys(record)
+            @test rows(run(batch(nets); mode), key) == reduce(vcat, [sol.record[key].data for sol in own])
+        end
+    end
+    # one row for what a monitor selects by name or by the indices of the whole stack
+    spikes(of) = solve(batch([a, b]), FixedStep(0.1); mode = :block, progress = false, record = (n = Aggregate(Spikes(; of), sum),)).raw.record.n.data
+    each = spikes(:all)
+    @test size(each, 1) == 2 && spikes(:member2) == each[2:2, :] && spikes(1:80) == sum(each; dims = 1)
+    # the unit of a voltage is that of every model in the stack
+    adapting = DewdropNetwork(AdaptLIF(; τ = 20.0, EL = -70.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0, a = 0.0, b = 1.0, τw = 100.0), 3; input = 0.3, tspan = (0.0, 50.0))
+    mixed = run(batch([Dewdrop._respec(adapting; model = _lif()), adapting]); mode = :block, record = (V = Aggregate(Trace(:V), :mean),)).raw.record.V
+    @test size(mixed.data, 1) == 2 && mixed.unit === :mV
+end
+
+@testitem "members with the same input run together, however it was given" setup = [Blockbatch] begin
+    net(; kw...) = DewdropNetwork(_lif(), 4; input = 0.3, tspan = (0.0, 5.0), kw...)
+    counts(nets, mode) = solve(batch(nets), FixedStep(0.1); mode, streams = [0, 0], progress = false).spike_counts
+    for make in ((; kw...) -> PoissonDrive(; rate = 1.0, weight = 5.0, kw...), (; kw...) -> InhomogeneousPoisson(1.0; weight = 5.0, kw...))
+        for mode in _MODES
+            a, b = counts([net(stimuli = make()), net(stimuli = make(; seed = 0))], mode)
+            @test a == b && sum(a) > 0
+        end
+        @test_throws "differ in `stimuli`" counts([net(stimuli = make()), net(stimuli = make(; seed = 1))], :auto)
+    end
+    @test allequal(counts([net(drive = PoissonDrive(; rate = 1.0, weight = 5.0)), net(drive = PoissonDrive(; rate = 1.0, weight = 5.0, seed = 0))], :auto))
+end
+
+@testitem "a temporal statistic has the same values in every mode" setup = [Blockbatch] begin
+    record = (r = SpikeRate(), f = Fano(; taus = [5.0]), m = MADev(:V; lags = [1, 3]))
+    base = _mk(0.3)
+    nets = [base, Dewdrop._respec(base; input = 0.45)]
+    run(x; kw...) = solve(x, FixedStep(0.1); record, progress = false, kw...)
+    own = run.(nets)
+    for mode in _MODES, key in keys(record), b in 1:2
+        raw = run(batch(nets); mode).raw
+        data = raw isa Vector ? raw[b].record[key].data : raw.record[key].data
+        mine = raw isa Vector ? data : mode === :block ? data[raw.subpops[Symbol(:member, b)], axes(data)[2:end]...] : selectdim(data, 2, b:b)
+        @test isapprox(mine, own[b].record[key].data; rtol = 1.0e-6, nans = true)
+    end
+end

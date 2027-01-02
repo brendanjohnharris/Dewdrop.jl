@@ -75,8 +75,6 @@ These gaps break principle 2 or 3.
 - **Training with plasticity or on a GPU.** [`Differentiable`](@ref) trains networks with distributed parameters
   and several neuron models. It requires a single CPU run with the default schedule and static projections.
   It refuses both `STDP` and `STD`.
-- **Custom models with adaptation.** A model with a further state variable, such as an adaptation current, uses
-  methods that are not public yet.
 - **Learning in a shared batch.** The keyword `batch = B` and the modes `:shared` and `:fused` refuse `STDP`; the
   other modes of [`batch`](guide/batching.md) accept it.
 - **Weights by distance.** Weight and delay can be functions of the source neuron, but not of the pair or its

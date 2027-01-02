@@ -226,6 +226,26 @@
                 @test second.raw.record.i.data == Isyn(nets[2]).record.i.data != Isyn(nets[1]).record.i.data
             end
 
+            @testset "an aggregate of a block network has one row per member" begin
+                function member_rows(arch, sizes)
+                    members = map(enumerate(sizes)) do (k, n)
+                        wiring = fixed_prob(arch, n, n, 0.3; weight = 4.0f0, delay = steps(5), seed = k)
+                        cell = LIF(; τ = 20.0f0, EL = 0.0f0, Vθ = 20.0f0, Vr = 10.0f0, R = 1.0f0, tref = 2.0f0)
+                        DewdropNetwork(cell, n; input = 20.0f0 + 5k, tspan = (0.0f0, 50.0f0), arch, projection = Projection(CurrentSynapse(; τ = 5.0f0), wiring))
+                    end
+                    monitors = (spikes = Aggregate(Spikes(), sum), voltage = Aggregate(Trace(:V), :mean; bin = 4))
+                    stack = solve(batch(members), FixedStep(0.1f0); mode = :block, record = monitors, progress = false).raw
+                    fired = Array(stack.spike_count)
+                    return stack.record.spikes.data, stack.record.voltage.data, [sum(fired[stack.subpops[Symbol(:member, b)]]) for b in eachindex(members)]
+                end
+                @testset "$sizes" for sizes in ((40, 40, 40), (40, 7, 90))
+                    on_gpu, on_cpu = member_rows(Dewdrop.GPU(), sizes), member_rows(Dewdrop.CPU(), sizes)
+                    @test size(on_gpu[1]) == size(on_cpu[1]) == (3, 500)
+                    @test vec(sum(on_gpu[1]; dims = 2)) == on_gpu[3] && all(>(0), on_gpu[3])
+                    @test on_gpu[2][:, 1:25] ≈ on_cpu[2][:, 1:25] rtol = 1.0f-4
+                end
+            end
+
             @testset "Int32 indices + Float32 path on the GPU (scatter perf knobs)" begin
                 function ei(::Type{T}, N, IT; Tend = 150.0) where {T}
                     mm = LIF(; τ = T(20), EL = T(0), Vθ = T(20), Vr = T(10), R = T(1), tref = T(2))
