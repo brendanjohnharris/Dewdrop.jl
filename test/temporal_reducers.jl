@@ -185,7 +185,7 @@ end
     for batch in (1, 2)
         members = solve(net(0.0), alg; batch, input = input[:, 1:batch], record).record
         @test all(r -> any(>(0), r.data), members)
-        @test_throws "no time axis" Dewdrop._coltimes(members.r, alg.dt, 0.0)
+        @test_throws "recording over time" Dewdrop._times(members.r)
         for b in 1:batch
             alone = solve(net(input[:, b]), alg; record).record
             for name in keys(record)

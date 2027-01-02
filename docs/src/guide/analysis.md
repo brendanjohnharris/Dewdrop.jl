@@ -10,7 +10,7 @@ end
 Dewdrop separates two ways of computing statistics from a run:
 
 - **Post-hoc host observables** ([`src/Stats.jl`](https://github.com/brendanjohnharris/Dewdrop.jl/blob/main/src/Stats.jl)):
-  pure functions of a [`DewdropSolution`](@ref) (or a raw raster matrix) that run on the host
+  pure functions of a [`DewdropSolution`](@ref), a [`Record`](@ref), or a raw raster matrix that run on the host
   *after* the integration finishes, from the recorded [`Trace`](@ref)/[`Spikes`](@ref) data and the
   per-neuron positions.
 - **Streaming device reducers** ([`MADev`](@ref), [`Welch`](@ref), [`SpikeRate`](@ref),
@@ -24,16 +24,18 @@ trace at all, at the cost of fixing the statistic before the run.
 ## Host observables
 
 These are the spatial-network measures ported from the reference `stats.py` and cross-validated
-against it. Each has a matrix-core method over a Neuron×Time raster `S` (Dewdrop's recording
-orientation) and a `sol`-based wrapper that pulls the recorded data, the time step `sol.dt`, the
-named-subpopulation registry, and (for spatial measures) the positions off the solution.
-
-By default the raster measures use the first `Spikes()` recording. Pass the monitors through
-`record` (see [recording](recording.md)).
+against it. Each takes a Neuron×Time raster `S` (Dewdrop's recording orientation), a record, which knows its time
+step, or a solution:
 
 ```julia
-sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), V = Trace(:V)))
+sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), V = Trace(:V)))    # see the guide to recording
+
+mua(sol.record.spikes; bin = 1.0)     # a record
+mua(sol; bin = 1.0)                   # the first `Spikes()` of the solution; `name = :spikes` picks one
+mua(sol[:E]; bin = 1.0)               # a subpopulation, as with `of = :E`
 ```
+
+In the table, `sol` stands for a solution, a subpopulation of it, or a record. `of` and `name` go with a solution.
 
 | observable | computes | inputs → output |
 |---|---|---|
@@ -44,10 +46,10 @@ sol = solve(prob, FixedStep(0.1); record = (spikes = Spikes(), V = Trace(:V)))
 | [`grand_distribution`](@ref) | histogram of all values in `X` into `nbins` equal-width bins | `(X, nbins)` → `(; counts, centers)` |
 | [`cv_isi`](@ref) | coefficient of variation of inter-spike intervals, averaged over neurons | `(sol; of)` → `Float64` |
 | [`power_spectrum`](@ref) | Bartlett-averaged PSD of the raster (periodogram per segment, averaged over segments and neurons) | `(sol; n_segments, of)` → `(; psd, freqs)` |
-| [`efficiency`](@ref) | spatial coding efficiency per time bin `η = n·H/C` (entropy of the spatial spike distribution over energy cost) | `(S, bin_indices, tau; dt)` → `Vector` |
-| [`radial_autocorrelation`](@ref) | radially-averaged 2-D spatial autocorrelation of each frame on a rectangular lattice | `(sol; dr, of)` → `(; g_r, r_bins)` |
+| [`efficiency`](@ref) | spatial coding efficiency per time bin `η = n·H/C` (entropy of the spatial spike distribution over energy cost) | `(S, bin_indices, tau; dt)` or `(record, bin_indices, tau)` → `Vector` |
+| [`radial_autocorrelation`](@ref) | radially-averaged 2-D spatial autocorrelation of each frame on a rectangular lattice | `(sol; dr, of)` or `(record, positions; dr)` → `(; g_r, r_bins)` |
 
-Use `name` to choose an unbinned recording (`bin = 1`). A named `Probe` can supply a custom
+The recording must be unbinned (`bin = 1`). A `Probe` can supply a custom
 reduction. Its function determines what the values mean.
 
 | Statistic | Recordings besides `Spikes()` |
@@ -57,12 +59,12 @@ reduction. Its function determines what the values mean.
 | `radial_autocorrelation` | A probe with one row per grid site in the order of the positions. |
 | `power_spectrum` | Any trace, probe, or aggregate, including sums and means of voltages or spikes. |
 
-To select a subpopulation with `of = :E` at analysis time, record every neuron. For a population
+A subpopulation has the neurons of it that were recorded, and no part of an aggregate or a probe. For a population
 sum, select the neurons when recording, as in `Aggregate(Spikes(of = :E), sum)`.
 `mua` and `susceptibility` take `bin` in time units to group the recorded samples.
 
 ```julia
-chi = susceptibility(sol; bin = 1.0, of = :E)   # bin in time units, excitatory subpop
+chi = susceptibility(sol[:E]; bin = 1.0)         # bin in time units, excitatory subpop
 m   = mua(sol; bin = 1.0)                        # population count per 1.0-unit bin
 psd, f = power_spectrum(sol; n_segments = 8)     # Bartlett over 8 segments
 ```

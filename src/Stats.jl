@@ -1,9 +1,8 @@
 # * Statistical observables (analysis layer): spatial-network measures,
-# operating on the recorded traces of a `DewdropSolution`. Two layers: matrix-core functions over a
-# Neuron×Time raster `S` (Dewdrop's recording orientation), and
-# `sol`-based wrappers that pull the `Spikes`/`Trace` data, the time step, positions, and the
-# named-subpopulation registry (`of = :E`) from the solution. These are host-side analysis, not engine
-# work: pure functions of recorded output.
+# operating on the recorded traces of a run. Three layers: matrix-core functions over a Neuron×Time
+# raster `S` (Dewdrop's recording orientation), methods for a `Record`, which check its kind and take the
+# time step from it, and methods for a solution or a subpopulation of it, which find the record (`name`).
+# These are host-side analysis, not engine work: pure functions of recorded output.
 
 using FFTW: fft, ifft
 using Statistics: mean, std, var
@@ -22,25 +21,29 @@ function _fftfreq(n::Integer, d = 1.0)
     return f
 end
 
-# A named probe can supply a raster. Only its caller knows what the function returns.
-_spike_raster(sol::DewdropSolution; kw...) = first(_sampled_raster(sol; kw...))
-# The raster, and the time between its columns, which `every` makes longer than a step.
-function _sampled_raster(sol::DewdropSolution; of = :all, name = nothing, kinds = (:spikes, :probe))
-    res = _find_spikes(sol.record, name, kinds)
-    res === nothing && throw(ArgumentError("no spikes recorded: pass `record = (spikes = Spikes(),)` to `solve`"))
-    _require_unbinned(res, "this statistic")
-    data = res.data                                   # (neuron × time), over the recorded set res.idx
-    interval = res.every * sol.dt
-    of === :all && return data, interval
-    r = _subrange(sol.subpops, of)
-    res.idx isa Colon || throw(ArgumentError("subpop slicing (`of = :$of`) needs a full `Spikes()` recording (idx = :all)"))
-    return view(data, r, :), interval
-end
+# What a statistic takes, by the kind of the record. Only its caller knows what a probe returns.
+_spikes(r::Record{<:Union{Spikes, Probe}}) = _unbinned(r)
+_spikes(r::Record) = _refuse(r, "the spikes of each neuron, as from `Spikes()`")
+_counts(r::Record{<:Union{Spikes, Probe}}) = _unbinned(r)
+_counts(r::Record) =
+    r.monitor isa Aggregate{Spikes} && r.monitor.reducer === :sum ? _unbinned(_one_run(r)) :
+    _refuse(r, "the spike counts of one run, as from `Spikes()` or `Aggregate(Spikes(), sum)`")
+
 # `bin` is in units of time. A bin holds at least one sample, so a finer one than the record allows is refused.
-function _bin_samples(S, interval, bin)
-    k = round(Int, to_time(bin) / to_time(interval))
-    k ≥ 1 || throw(ArgumentError("`bin = $bin` is shorter than the time between recorded samples ($interval)"))
-    return coarsegrain(S, k; dims = 2)
+_binned(r, ::Nothing) = r.data
+function _binned(r, bin)
+    k = round(Int, to_time(bin) / to_time(_interval(r)))
+    k ≥ 1 || throw(ArgumentError("`bin = $bin` is shorter than the time between recorded samples ($(_interval(r)))"))
+    return coarsegrain(r.data, k; dims = 2)
+end
+
+# A statistic of a solution is that of one of its records.
+for statistic in (:susceptibility, :mua, :cv_isi, :power_spectrum)
+    @eval $statistic(sol::AnySolution; name = nothing, of = :all, kw...) = $statistic(_recorded(_restrict(sol, of), name); kw...)
+end
+# The methods below take the record of one run. That of a batch has one more axis, as have some temporal statistics.
+for statistic in (:susceptibility, :mua, :temporal_average, :power_spectrum, :radial_autocorrelation)
+    @eval $statistic(r::Record, args...; kw...) = _refuse(r, "the recording of one run")
 end
 
 """
@@ -83,6 +86,7 @@ public coarsegrain
 
 """
     susceptibility(S) -> χ
+    susceptibility(record; bin=nothing) -> χ
     susceptibility(sol; bin=nothing, of=:all, name=nothing) -> χ
 
 Population susceptibility `χ = ⟨ρ²⟩_t − ⟨ρ⟩_t²`, where `ρ(t)` is the fraction of active neurons at
@@ -102,15 +106,12 @@ function susceptibility(S::AbstractMatrix)
     end
     return var(ρ; corrected = false)
 end
-function susceptibility(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    S, interval = _sampled_raster(sol; of = of, name = name)
-    bin === nothing || (S = _bin_samples(S, interval, bin))
-    return susceptibility(S)
-end
+susceptibility(r::RecordMatrix; bin = nothing) = susceptibility(_binned(_spikes(r), bin))
 export susceptibility
 
 """
     mua(S) -> Vector
+    mua(record; bin=nothing) -> Vector
     mua(sol; bin=nothing, of=:all, name=nothing) -> Vector
 
 Multi-unit activity: the population spike count per time bin (sum over neurons of a Neuron×Time
@@ -119,44 +120,28 @@ Use `name` to select a spike raster, `Aggregate(Spikes(), sum)`, or a `Probe` th
 Record with `bin = 1`. For a sum over a subpopulation, set `of` on the inner `Spikes`.
 """
 mua(S::AbstractMatrix) = vec(sum(S; dims = 1))
-function mua(sol::DewdropSolution; bin = nothing, of = :all, name = nothing)
-    name === nothing || sol.record[name].kind !== :aggregate || sol.record[name].spike_reducer === :sum || throw(
-        ArgumentError("`record.$name` does not hold spike counts. For `mua`, record `Spikes()` or `Aggregate(Spikes(), sum)`.")
-    )
-    S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate))
-    bin === nothing || (S = _bin_samples(S, interval, bin))
-    return mua(S)
-end
+mua(r::RecordMatrix; bin = nothing) = mua(_binned(_counts(r), bin))
 export mua
 
 """
     temporal_average(M) -> Vector
+    temporal_average(record) -> Vector
     temporal_average(sol, var=:V; of=:all) -> Vector
 
-Per-unit average over time of a Neuron×Time trace `M` (e.g. the mean membrane potential). The
+Per-unit average over time of a Neuron×Time trace `M` (e.g. the mean membrane potential) or of a [`Record`](@ref). The
 `sol` form reads the recorded `var` trace (`Trace(var)`).
 """
 temporal_average(M::AbstractMatrix) = vec(sum(M; dims = 2)) ./ size(M, 2)
-function temporal_average(sol::DewdropSolution, var::Symbol = :V; of = :all)
-    res = nothing
-    for r in values(sol.record)
-        (r.kind === :trace && r.var === var) && (res = r; break)
+function temporal_average(r::RecordMatrix)
+    _times(r)                                            # refuses a statistic, whose second axis is the members
+    return temporal_average(r.data)
+end
+function temporal_average(sol::AnySolution, var::Symbol = :V; of = :all)
+    part = _restrict(sol, of)
+    for r in values(part.record)
+        r isa Record{Trace} && r.monitor.var === var && return temporal_average(r)
     end
-    if res === nothing
-        traced = [String(r.var) for r in values(sol.record) if r.kind === :trace]
-        throw(
-            ArgumentError(
-                isempty(traced) ?
-                    "no trace recorded: pass e.g. `record = (V = Trace(:$var),)` to `solve`" :
-                    "no trace of :$var was recorded (recorded traces: $(join(traced, ", ")))"
-            )
-        )
-    end
-    data = res.data
-    of === :all && return temporal_average(data)
-    r = _subrange(sol.subpops, of)
-    res.idx isa Colon || throw(ArgumentError("subpop slicing needs a full `Trace($var)` recording"))
-    return temporal_average(@view data[r, :])
+    return _not_recorded(part, "`Trace(:$var)`")
 end
 export temporal_average
 
@@ -184,11 +169,12 @@ export grand_distribution
 
 """
     cv_isi(times) -> Float64
-    cv_isi(sol; of=:all) -> Float64
+    cv_isi(record) -> Float64
+    cv_isi(sol; of=:all, name=nothing) -> Float64
 
 Coefficient of variation of inter-spike intervals (population std ÷ mean of the ISIs). The `times`
-form takes one neuron's sorted spike times; the `sol` form averages the per-neuron CV-ISI over
-neurons in subpopulation `of` (neurons with < 2 spikes are skipped). NaN if undefined.
+form takes one neuron's sorted spike times; the others average the per-neuron CV-ISI over the recorded
+neurons, or those in subpopulation `of` (neurons with < 2 spikes are skipped). NaN if undefined.
 """
 function cv_isi(times::AbstractVector)
     length(times) < 2 && return NaN
@@ -197,8 +183,8 @@ function cv_isi(times::AbstractVector)
     iszero(μ) && return NaN
     return std(isis; corrected = false) / μ
 end
-function cv_isi(sol::DewdropSolution; of = :all, name = nothing)
-    t, id = raster(sol; of = of, name = name)
+function cv_isi(r::Record)
+    t, id = raster(r)
     isempty(id) && return NaN
     # Group by neuron in one pass. `t[id .== n]` inside a loop over neurons rescans the whole spike
     # list for every neuron, i.e. O(neurons × spikes); `unique` keeps the visiting order, so the mean
@@ -219,11 +205,12 @@ export cv_isi
 
 """
     power_spectrum(S; n_segments=1, dt=1.0) -> (; psd, freqs)
+    power_spectrum(record; n_segments=1) -> (; psd, freqs)
     power_spectrum(sol; n_segments=1, of=:all, name=nothing) -> (; psd, freqs)
 
 Bartlett-averaged power spectral density of a Neuron×Time raster: split time into `n_segments`
 segments, form the periodogram `|FFT|²/seg` of each, average over segments and neurons. Returns the
-PSD and the `fftfreq` frequency axis (from the segment length and `dt`). The `sol` form takes `dt` from the record,
+PSD and the `fftfreq` frequency axis (from the segment length and `dt`). A record knows its `dt`,
 so a stride (`every`) lowers the highest frequency but moves no peak. Use `name` to select an unbinned
 `Trace`, `Spikes`, `Probe`, or `Aggregate` of any signal.
 
@@ -247,19 +234,17 @@ function power_spectrum(S::AbstractMatrix; n_segments::Integer = 1, dt = 1.0)
     psd ./= (Int(n_segments) * nN)
     return (; psd = psd .* one_S^2, freqs = _fftfreq(seg, dt))
 end
-function power_spectrum(sol::DewdropSolution; n_segments::Integer = 1, of = :all, name = nothing)
-    S, interval = _sampled_raster(sol; of, name, kinds = (:spikes, :probe, :aggregate, :trace))
-    return power_spectrum(S; n_segments = n_segments, dt = interval)
-end
+power_spectrum(r::RecordMatrix; n_segments::Integer = 1) = power_spectrum(_unbinned(_one_run(r)).data; n_segments, dt = _interval(r))
 export power_spectrum
 
 """
     efficiency(S, bin_indices, tau; dt=1.0) -> Vector
+    efficiency(record, bin_indices, tau) -> Vector
 
 Spatial coding efficiency per time bin: coarse-grain time by `tau`, group neurons into spatial bins
 (`bin_indices[i,j]` is a vector of neuron indices in spatial bin `(i,j)`), form the spatial spike
 distribution per time bin, its entropy `H`, and the energy cost `C` (total spikes); `η = n·H/C`
-(`n` = neuron count).
+(`n` = neuron count). The indices are rows of `S`, or for a record the numbers of its neurons in the network.
 
 `H` is the SUM over the second spatial axis of the entropies of each column, each normalised within
 its own column; it is not the entropy of the joint 2D distribution. This follows the reference
@@ -267,6 +252,7 @@ its own column; it is not the entropy of the joint 2D distribution. This follows
 cross-validated.
 """
 function efficiency(S::AbstractMatrix, bin_indices::AbstractMatrix{<:AbstractVector{<:Integer}}, tau; dt = 1.0)
+    all(bin -> checkbounds(Bool, S, bin, :), bin_indices) || throw(ArgumentError("`bin_indices` names rows outside of 1:$(size(S, 1))"))
     tbinned = coarsegrain(S, round(Int, to_time(tau) / to_time(dt)); dims = 2)        # neuron × n_tbins
     nbx, nby = size(bin_indices)
     ntb = size(tbinned, 2)
@@ -295,10 +281,13 @@ function efficiency(S::AbstractMatrix, bin_indices::AbstractMatrix{<:AbstractVec
     n = size(S, 1)
     return n .* H ./ C
 end
+efficiency(r::RecordMatrix, bin_indices::AbstractMatrix{<:AbstractVector{<:Integer}}, tau; dt = _interval(r)) =
+    efficiency(_spikes(r).data, map(bin -> _rows(r, bin), bin_indices), tau; dt)
 export efficiency
 
 """
     radial_autocorrelation(S, positions; dr=0.05) -> (; g_r, r_bins)
+    radial_autocorrelation(record, positions; dr=0.05) -> (; g_r, r_bins)
     radial_autocorrelation(sol; dr=0.05, of=:all, name=nothing) -> (; g_r, r_bins)
 
 Radially-averaged spatial autocorrelation of a Neuron×Time raster on a rectangular lattice
@@ -361,10 +350,12 @@ function radial_autocorrelation(S::AbstractMatrix, positions; dr = 0.05)
     g_r = [mean(getindex.(profiles, k)) for k in 1:length(r_bins)]
     return (; g_r, r_bins)
 end
-function radial_autocorrelation(sol::DewdropSolution; dr = 0.05, of = :all, name = nothing)
-    sol.positions === nothing && throw(ArgumentError("the solution carries no positions: build with `positions = …`"))
-    S = _spike_raster(sol; of = of, name = name)
-    pos = of === :all ? sol.positions : sol.positions[_subrange(sol.subpops, of)]
-    return radial_autocorrelation(S, pos; dr = dr)
+radial_autocorrelation(r::RecordMatrix, positions; dr = 0.05) = radial_autocorrelation(_spikes(r).data, positions; dr)
+function radial_autocorrelation(sol::AnySolution; dr = 0.05, of = :all, name = nothing)
+    part = _restrict(sol, of)
+    part.positions === nothing && throw(ArgumentError("the solution carries no positions: build with `positions = …`"))
+    r = _recorded(part, name)
+    positions = r.neurons === nothing ? part.positions : [part.positions[n - _offset(part)] for n in r.neurons]
+    return radial_autocorrelation(r, positions; dr)
 end
 export radial_autocorrelation

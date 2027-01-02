@@ -6,10 +6,11 @@
 
 """
     traceplot(sol, name = :V; of = :all, kwargs...)
-    traceplot!(ax, sol, name = :V; of = :all, kwargs...)
+    traceplot(record; kwargs...)
+    traceplot!(ax, …)
 
 Recorded state traces of a [`Trace`](@ref) monitor (`name` is the record key) as stacked lines, one
-per unit, over time; `of` restricts to a named subpopulation. Reuses TimeseriesMakie's `traces`
+per unit, over time; `of` restricts to a named subpopulation, as does `sol[:E]` in place of `sol`. Reuses TimeseriesMakie's `traces`
 recipe. Requires a Makie backend and `TimeseriesMakie` loaded.
 """
 function traceplot end
@@ -27,7 +28,7 @@ export traceplot, traceplot!
     phaseplane!(ax, sol; vars = (:V, :w), neuron = 1, kwargs...)
 
 Phase-plane trajectory of one `neuron`'s two recorded state variables (`vars`, each a [`Trace`](@ref)
-record key): e.g. the `(V, w)` plane of an [`AdEx`](@ref) unit. Reuses TimeseriesMakie's `trajectory`
+record key): e.g. the `(V, w)` plane of an [`AdEx`](@ref) unit. In a subpopulation, `sol[:E]`, neuron 1 is its first. Reuses TimeseriesMakie's `trajectory`
 recipe. Requires a Makie backend and `TimeseriesMakie` loaded.
 """
 function phaseplane end

@@ -572,7 +572,7 @@ end
 function BatchedSolution(integ::BatchedIntegrator)
     return BatchedSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), integ.batch, map(m -> _result(m, integ), integ.monitors),
+        _covered_tspan(integ), integ.batch, map(m -> Record(m, integ), integ.monitors),
         integ.subpops, _state_units(integ),
     )
 end

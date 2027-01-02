@@ -485,6 +485,12 @@ function _sol_rate_line(sol::DewdropSolution, dur)
     overall = round(_rate_hz(sol.spike_count, length(sol.spike_count), dur); digits = 1)
     return isempty(parts) ? string("mean ", overall, " Hz") : string(join(parts, " · "), "  (mean ", overall, " Hz)")
 end
+_monitor_name(r::Record) = nameof(typeof(r.monitor))
+_record_list(record) = join([string(k, " (", lowercase(string(_monitor_name(r))), ")") for (k, r) in pairs(record)], ", ")
+function Base.summary(io::IO, r::Record)
+    print(io, Base.dims2string(size(r)), " Record{", _monitor_name(r), "} of ", eltype(r))
+    return r.times === nothing || print(io, ", at ", r.times, r.times isa AbstractRange{<:Real} ? " ms" : "")
+end
 function Base.show(io::IO, ::MIME"text/plain", sol::DewdropSolution)
     get(io, :compact, false) && return show(io, sol)
     dur = sol.nsteps * sol.dt
@@ -497,7 +503,7 @@ function Base.show(io::IO, ::MIME"text/plain", sol::DewdropSolution)
     popkids = Any[(string(rpad(pops[i][1], nw), "  ", rpad(rngs[i], rw)), Any[]) for i in eachindex(pops)]
     isempty(popkids) || push!(children, ("populations ($(length(popkids)))", popkids))
     isempty(sol.record) ||
-        push!(children, ("recorded  " * join([string(k, " (", r.kind, ")") for (k, r) in pairs(sol.record)], ", "), Any[]))
+        push!(children, ("recorded  " * _record_list(sol.record), Any[]))
     push!(children, ("firing rate  " * _sol_rate_line(sol, dur), Any[]))
     _print_tree(io, children)
     return nothing
@@ -518,6 +524,7 @@ function Base.show(io::IO, ::MIME"text/plain", ss::SubSolution)
             "? (device-resident; `collect` the solution to summarise)"
         end
     )
+    isempty(ss.record) || (print(io, "\n  "); _styled(io, "recorded: ", :section); print(io, _record_list(ss.record)))
     return nothing
 end
 Base.show(io::IO, ss::SubSolution) = print(io, "SubSolution(", ss.name, ", ", length(ss.range), " neurons)")
@@ -541,7 +548,7 @@ function Base.show(io::IO, ::MIME"text/plain", bsol::BatchedSolution)
     )
     isempty(bsol.record) || (
         print(io, "\n  "); _styled(io, "recorded: ", :section);
-        print(io, join([string(k, " (", r.kind, ")") for (k, r) in pairs(bsol.record)], ", "))
+        print(io, _record_list(bsol.record))
     )
     return nothing
 end

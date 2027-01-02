@@ -427,6 +427,10 @@ end
     @test repr(MIME("text/plain"), sol) == repr(MIME("text/plain"), plain) && repr(sol) == repr(plain)
 
     # other solutions
+    for (name, r) in pairs(sol.record)
+        @test r.times === nothing ? plain.record[name].times === nothing : ustrip.(ms, r.times) == plain.record[name].times
+    end
+    @test mua(sol.record.spikes; bin = 1ms) == mua(plain.record.spikes; bin = 1) && raster(sol[:I]) == raster(sol; of = :I)
     b = solve(build(nb; input = 150.0), FixedStep(0.1); batch = 3, record = (; V = Trace(:V)))
     @test with_units(b).record.V.data == b.record.V.data .* mV && firing_rate(with_units(b), :E) == firing_rate(b, :E) .* ms^-1
     @test repr(MIME("text/plain"), with_units(b)) == repr(MIME("text/plain"), b)

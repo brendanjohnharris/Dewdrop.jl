@@ -114,6 +114,64 @@ end
     @test g_r[1] ≈ 1.0 atol = 1.0e-8
 end
 
+@testitem "a record, a subpopulation, and `name` with `of` give the same numbers" setup = [Stats] begin
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+    net = DewdropNetwork(
+        m, 24; input = collect(range(18.0, 40.0; length = 24)), tspan = (0.0, 200.0), noise = WhiteNoise(3.0; seed = UInt64(1)),
+        subpops = (E = 1:16, I = 17:24), positions = [grid_positions(4, 4); grid_positions(4, 2)]
+    )
+    record = (;
+        V = Trace(:V), i = Spikes(; of = :I), all = Spikes(), some = Spikes(; of = [20, 3, 16, 9]), coarse = Trace(:V; every = 4),
+        n = Aggregate(Spikes(), sum), p = Probe(g -> Float64.(g.spiked); n = 24), rate = SpikeRate(), binned = Spikes(; bin = 2),
+    )
+    sol = solve(net, FixedStep(0.1); record, progress = false)
+    (; r, E) = (; r = sol.record, E = sol[:E])
+    spikes = r.all.data
+
+    for (statistic, kw) in (
+            (mua, (;)), (mua, (; bin = 5.0)), (susceptibility, (; bin = 2.0)), (cv_isi, (;)), (power_spectrum, (; n_segments = 2)), (raster, (;)),
+        )
+        @test isequal(statistic(r.all; kw...), statistic(sol; name = :all, kw...))
+        @test isequal(statistic(sol[:E]; kw...), statistic(sol; of = :E, kw...))
+        @test isequal(statistic(sol[:I]; kw...), statistic(r.i; kw...)) != (statistic === raster)     # `raster` of a part counts from its first neuron
+    end
+    @test mua(r.all) == vec(sum(spikes; dims = 1)) == mua(r.n) == mua(r.p)
+    @test mua(E) == vec(sum(spikes[1:16, :]; dims = 1))
+    @test power_spectrum(r.coarse).freqs ≈ power_spectrum(r.coarse.data; dt = 0.4).freqs
+    @test temporal_average(r.V) == temporal_average(sol) && temporal_average(E) == temporal_average(sol)[1:16] == temporal_average(E.record.V)
+    @test radial_autocorrelation(E; dr = 1.0) == radial_autocorrelation(spikes[1:16, :], grid_positions(4, 4); dr = 1.0) ==
+        radial_autocorrelation(E.record.all, E.positions; dr = 1.0)
+    bins = [[1, 2, 3], [4, 5], [6], [7, 8, 9]] |> x -> reshape(x, 2, 2)
+    @test isequal(efficiency(r.all, bins, 5.0), efficiency(spikes, bins, 5.0; dt = 0.1)) &&
+        isequal(efficiency(r.all, bins, 5.0; dt = 0.2), efficiency(spikes, bins, 5.0; dt = 0.2))
+    column(bins...) = reshape(collect(bins), :, 1)
+    @test isequal(efficiency(r.some, column([3], [20], [9, 16]), 5.0), efficiency(spikes[[20, 3, 16, 9], :], column([2], [1], [4, 3]), 5.0; dt = 0.1))
+    @test_throws "neurons [4] are not in this" efficiency(r.some, column([3], [4]), 5.0)
+    @test_throws "outside of 1:24" efficiency(spikes, column([3], [25]), 5.0)
+    swapped = [5, 2, 3, 4, 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]           # positions follow the recorded neurons
+    lattice = solve(net, FixedStep(0.1); record = (; s = Spikes(; of = swapped)), progress = false)
+    @test radial_autocorrelation(lattice; dr = 1.0).g_r ≈ radial_autocorrelation(E; dr = 1.0).g_r ≈ radial_autocorrelation(lattice[:E]; dr = 1.0).g_r
+
+    # the recorded neurons of a subpopulation, with their numbers in the network
+    @test sol[:E].record.some.neurons == [3, 16, 9] && mua(sol; name = :some, of = :E) == vec(sum(spikes[[3, 16, 9], :]; dims = 1))
+    @test issubset(raster(sol[:I].record.all).ids, 17:24) && raster(sol[:I].record.all).ids .- 16 == raster(sol[:I]).ids
+    @test raster(r.all).times == [c[2] * 0.1 for c in findall(spikes)] ≈ r.all.times[[c[2] for c in findall(spikes)]]
+
+    for refused in (
+            () -> mua(r.V), () -> mua(r.rate), () -> mua(r.binned), () -> susceptibility(r.n), () -> raster(r.p), () -> cv_isi(r.V), () -> temporal_average(r.rate),
+            () -> power_spectrum(r.rate), () -> power_spectrum(r.binned), () -> mua(E; name = :n), () -> mua(E; name = :i), () -> mua(sol; name = :none), () -> temporal_average(sol, :w),
+        )
+        @test_throws ArgumentError refused()
+    end
+    two = solve(net, FixedStep(0.1); batch = 2, record = (; s = Spikes(), n = Aggregate(Spikes(), sum)), progress = false).record
+    for f in (mua, raster, cv_isi, susceptibility, temporal_average, power_spectrum, s -> radial_autocorrelation(s, net.positions))
+        @test_throws "one run" f(two.s)
+    end
+    @test_throws "one run" mua(two.n)
+    @test_throws "one run" power_spectrum(two.n)
+    @test temporal_average(two.n) == vec(sum(two.n.data; dims = 2)) ./ 2000      # one row per member
+end
+
 @testitem "only a spike monitor is selected by default" setup = [Stats] begin
     m = LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 1.0, tref = 2.0)
     net = DewdropNetwork(m, 1; input = 0.0, tspan = (0.0, 1.0))
@@ -228,10 +286,9 @@ end
     )
     sol = solve(net, alg; record)
     @test mua(sol; name = :count, bin = 2) == mua(sol; of = :E, bin = 2) == [2, 2]
-    @test_throws "full" mua(sol; name = :count, of = :E)
+    @test_throws "no `count` recorded for the neurons of `:E`" mua(sol; name = :count, of = :E)
     @test_throws "unbinned" mua(sol; name = :binned)
     for name in (:fraction, :voltage, :current)
-        @test_throws "record.$name" mua(sol; name)
         @test_throws "Aggregate(Spikes(), sum)" mua(sol; name)
         @test_throws ArgumentError susceptibility(sol; name)
         @test power_spectrum(sol; name) == power_spectrum(sol.record[name].data; dt = sol.dt)
@@ -240,6 +297,9 @@ end
     members = batch([net, net])
     block = solve(members, alg; mode = :block, record = (; a = Aggregate(Spikes(; of = :member2), sum), record.voltage)).raw
     @test mua(block; name = :a) == mua(sol)
+    both = solve(members, alg; mode = :block, record = (; n = Aggregate(Spikes(), sum))).raw.record.n       # a row per member
+    @test both.monitor == Aggregate(Spikes(), sum) && both == repeat(sum(sol.record.s; dims = 1), 2)
+    @test_throws "one run" mua(both)
     for run in (sol, block, solve(members, alg; mode = :multirun, record).raw...)
         @test_throws ArgumentError mua(run; name = :voltage)
     end

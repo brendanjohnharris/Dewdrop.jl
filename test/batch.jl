@@ -247,13 +247,12 @@ end
 end
 
 @testitem "batched aggregates distinguish spike counts from fractions and voltages" setup = [Batch] begin
-    net = DewdropNetwork(_lif(), 2; input = 0.0, tspan = (0, 2))
+    net = DewdropNetwork(_lif(), 2; input = [0.0, 1.0e6], tspan = (0, 2))        # the second neuron fires
     record = (; count = Aggregate(Spikes(), sum), fraction = Aggregate(Spikes(), :mean), voltage = Aggregate(Trace(:V), sum))
     for mode in (:shared, :fused)
         r = solve(batch([net, net]), FixedStep(1.0); mode, record).raw.record
-        @test r.count.spike_reducer === :sum
-        @test r.fraction.spike_reducer === :mean
-        @test isnothing(r.voltage.spike_reducer)
+        @test map(x -> x.monitor, r) == record
+        @test r.fraction == r.count ./ 2 && any(==(1), r.count)
     end
 end
 
