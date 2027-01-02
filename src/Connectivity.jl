@@ -449,12 +449,15 @@ end
     return nothing
 end
 
+@inline _ordered(draw) = true                                      # whether the targets come in the order of `draw.targets`
 function _draw_edges!(edges, draw, sources, of_source)
     for pre in sources
         w, d = of_source(pre)
+        row = length(edges) + 1
         _foreach_target(draw, pre, nothing) do post
             push!(edges, (Int(pre), post, w, d))
         end
+        _ordered(draw) || sort!(view(edges, row:length(edges)); by = e -> e[2])
     end
     return edges
 end

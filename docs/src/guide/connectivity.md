@@ -112,13 +112,14 @@ Layouts:
 | [`ring_positions`](@ref) | `n` points on a circle (wraparound built into the geometry) |
 | [`random_positions`](@ref) | `N` uniform-random points in a box, reproducible from `seed` |
 
-Kernels (each returns a `distance -> probability` closure):
+Kernels (each maps a distance to a probability):
 
 | function | shape |
 |---|---|
 | [`gaussian_kernel`](@ref) | `pmax·exp(-d²/2σ²)` |
 | [`exponential_kernel`](@ref) | `pmax·exp(-d/λ)` |
-| [`box_kernel`](@ref) | `p` within radius `r`, else 0 (local neighbourhood) |
+| [`box_kernel`](@ref) | `p` within radius `r`, else 0 (local neighborhood) |
+| [`Cutoff(kernel, r)`](@ref Cutoff) | `kernel` within radius `r`, else 0 |
 
 ## Distance-dependent connectivity
 
@@ -154,6 +155,46 @@ as [`fixed_prob`](@ref). Pairs with zero kernel probability are never selected.
 Since sampling is without replacement, `count` cannot exceed the number of pairs the kernel and the
 source/target sets admit, and a request that does is an error rather than a smaller connectome. Reading
 it as a per-target in-degree, `count = K * length(targets)` needs `K ≤ length(sources)`.
+
+### Kernels with a cutoff
+
+A rule tests every pair of neurons, unless its kernel has a cutoff. It then tests only neurons that are near each other, and
+the time to build a network grows with the number of neurons instead of its square. The connections are the same.
+
+[`box_kernel`](@ref) has a cutoff, its radius. [`Cutoff`](@ref) gives one to any other kernel:
+
+```julia
+conn = distance_prob(CPU(), pos; kernel = Cutoff(gaussian_kernel(3.0), 12.0),
+                     weight = 0.2, delay = 1.0, seed = 0x7, period = (40.0, 40.0))
+```
+
+| On one CPU core | Every pair | With a cutoff |
+|---|---:|---:|
+| Four neighbors, `box_kernel(1.0)`, 40,000 neurons | 47 s | 0.02 s |
+| Four neighbors, 1 million neurons | about 8 h | 0.5 s |
+| A Gaussian of 56 connections per neuron, 40,000 neurons | 40 s | 1.1 s |
+
+`Cutoff` removes the connections beyond its radius. In two dimensions a Gaussian loses 1.1% of its connections at `3σ`, and
+0.03% at `4σ`.
+
+A kernel of your own is a subtype of [`Dewdrop.AbstractCutoffKernel`](@ref) with a method for [`Dewdrop.cutoff`](@ref):
+
+```@example cutoff
+using Dewdrop
+struct Ring <: Dewdrop.AbstractCutoffKernel    # connects neurons at a distance between two radii
+    inner::Float64
+    outer::Float64
+end
+(k::Ring)(d) = k.inner ≤ d ≤ k.outer ? 1.0 : 0.0
+Dewdrop.cutoff(k::Ring) = k.outer
+
+ring = distance_prob(CPU(), grid_positions(100, 100); kernel = Ring(3.0, 4.0), period = (100, 100),
+                     weight = 0.2, delay = 1.0, seed = 1)
+@assert length(ring.post) == 24 * 10^4 # hide
+length(ring.post) / 10^4
+```
+
+Each neuron has 24 others between 3 and 4 units away.
 
 ### Weights and delays by distance
 
@@ -208,7 +249,10 @@ On a CPU the draws cost more. Delivering 200 spikes to 1,000 targets each took 1
 and 2.4 ms instead of 1.2 ms on eight.
 
 These measurements use `FixedProbability`, which skips directly to the next target.
-`DistanceKernel` tests every candidate target.
+`DistanceKernel` tests the neurons within the [cutoff of its kernel](#Kernels-with-a-cutoff), and every neuron if it has none.
+On an L40S, one million neurons with 78 connections each, drawn from a Gaussian with a cutoff, took 1.2 ms for a step with
+calculated connections and 0.07 ms with stored ones. The stored connections took 1.3 GB and 70 s to build, and the
+calculated ones 0.02 GB and 0.04 s.
 
 Give `weight` and `delay` as numbers, `f(pre)`, `f(pre, post)` or [`by_distance(f)`](@ref by_distance),
 with the same units as for stored connections. Functions must be pure and return one concrete

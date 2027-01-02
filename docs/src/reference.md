@@ -149,6 +149,9 @@ random_positions
 gaussian_kernel
 exponential_kernel
 box_kernel
+Cutoff
+Dewdrop.AbstractCutoffKernel
+Dewdrop.cutoff
 by_distance
 distance_prob
 distance_fixed_count

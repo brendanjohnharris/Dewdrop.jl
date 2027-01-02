@@ -147,36 +147,233 @@ An exponential connection kernel `d -> pmax·exp(-d/λ)`.
 """
 exponential_kernel(λ; pmax = 1.0) = (λ = to_length(λ); d -> pmax * exp(-to_length(d) / λ))
 
+# * Kernels with a cutoff
+"""
+    AbstractCutoffKernel
+
+Supertype of the connection kernels that are 0 beyond a distance, which [`cutoff`](@ref Dewdrop.cutoff) returns. The
+distance rules then test only neurons that are near each other. Without a cutoff they test every pair.
+
+A kernel of your own is a subtype with two methods, `kernel(d)` and `Dewdrop.cutoff(kernel)`. [`Cutoff`](@ref) gives one
+to any other kernel.
+"""
+abstract type AbstractCutoffKernel end
+
+"""
+    Dewdrop.cutoff(kernel)
+
+The distance beyond which an [`AbstractCutoffKernel`](@ref Dewdrop.AbstractCutoffKernel) is 0.
+"""
+function cutoff end
+public AbstractCutoffKernel, cutoff
+
+struct BoxKernel{T, P} <: AbstractCutoffKernel
+    r::T
+    p::P
+end
+(k::BoxKernel)(d) = to_length(d) ≤ k.r ? k.p : zero(k.p)
+cutoff(k::BoxKernel) = k.r
+
 """
     box_kernel(r; p=1.0)
 
-A top-hat kernel: probability `p` within radius `r`, else 0 (local/neighbourhood connectivity).
+A top-hat kernel: probability `p` within radius `r`, else 0 (local/neighborhood connectivity).
 """
-box_kernel(r; p = 1.0) = (r = to_length(r); d -> to_length(d) ≤ r ? p : zero(p))
+box_kernel(r; p = 1.0) = BoxKernel(to_length(r), p)
 
-export gaussian_kernel, exponential_kernel, box_kernel
+"""
+    Cutoff(kernel, r)
 
-struct _Pairs{R, K, P, L}
+`kernel(d)` up to the distance `r`, and 0 beyond it. The distance rules then test only neurons within `r` of each other,
+which makes large networks faster to build. A kernel that has a smaller cutoff keeps it.
+
+The cutoff removes connections that `kernel` would draw. In two dimensions, a [`gaussian_kernel`](@ref) of width `σ`
+loses 1.1% of them at `3σ`, and 0.03% at `4σ`.
+
+```julia
+DistanceKernel(Cutoff(gaussian_kernel(0.1), 0.4))
+```
+"""
+struct Cutoff{K, T} <: AbstractCutoffKernel
+    kernel::K
+    r::T
+    function Cutoff(kernel, r)
+        kernel, r = _takes_length(kernel), to_length(r)
+        r ≥ 0 || throw(ArgumentError("a cutoff is a distance of 0 or more (got $r)"))
+        return new{typeof(kernel), typeof(r)}(kernel, r)
+    end
+end
+(k::Cutoff)(d) = (x = to_length(d); x ≤ k.r ? Float64(k.kernel(x)) : 0.0)     # one type, and no call beyond the cutoff
+cutoff(k::Cutoff) = k.r
+cutoff(k::Cutoff{<:AbstractCutoffKernel}) = min(k.r, to_length(cutoff(k.kernel)))
+Adapt.adapt_structure(to, k::Cutoff) = Cutoff(adapt(to, k.kernel), k.r)
+
+export gaussian_kernel, exponential_kernel, box_kernel, Cutoff
+
+# The targets in cells at least as wide as the cutoff, so a neuron connects only to those in its own cell and the cells
+# around it. The targets of cell `c` are `members[start[c]:(start[c + 1] - 1)]`, in the order of their index.
+struct _Grid{D, P}
+    origin::NTuple{D, Float64}
+    width::NTuple{D, Float64}
+    dims::NTuple{D, Int}
+    period::P
+end
+struct _Cells{G, S}
+    grid::G
+    start::S
+    members::S
+    most::Int                                                      # of the targets that one neuron can test
+end
+Adapt.@adapt_structure _Cells
+
+@inline _wraps(::Nothing, k) = false
+@inline _wraps(period, k) = isfinite(period[k])                    # a side of infinite length has edges
+@inline _coordinate(x, period, k) = _wraps(period, k) ? mod(Float64(x), Float64(period[k])) : Float64(x)
+# Coordinates of a cell, from 0. A source can lie outside the targets, and is then at most one cell away from the grid.
+@inline function _cell(g::_Grid{D}, x) where {D}
+    return ntuple(Val(D)) do k
+        u = floor((_coordinate(x[k], g.period, k) - g.origin[k]) / g.width[k])
+        unsafe_trunc(Int, ifelse(u ≥ -2, min(u, Float64(g.dims[k] + 1)), -2.0))     # NaN gives -2
+    end
+end
+# First cell and number of cells to visit along a side. With fewer than three, periodic cells would come twice.
+@inline function _span(c, n, wraps)
+    wraps && return n ≥ 3 ? (min(c, n - 1) - 1, 3) : (0, n)
+    lo = max(c - 1, 0)
+    return (lo, max(min(c + 1, n - 1) - lo + 1, 0))
+end
+@inline function _around(g::_Grid{D}, x) where {D}
+    at = _cell(g, x)
+    return ntuple(k -> _span(at[k], g.dims[k], _wraps(g.period, k)), Val(D))
+end
+# The targets of the `j`-th of these cells, as a range of `members`.
+@inline function _members(c::_Cells, spans::NTuple{D}, j) where {D}
+    dims = c.grid.dims
+    cell, stride = 1, 1
+    for k in 1:D
+        first, count = spans[k]
+        j, digit = divrem(j, count)
+        cell += stride * mod(first + digit, dims[k])
+        stride *= dims[k]
+    end
+    return @inbounds Int(c.start[cell]), Int(c.start[cell + 1]) - 1
+end
+@inline _ncells(spans) = prod(last, spans)
+
+# Number and width of the cells along a side of length `len`. Periodic cells fill the side, others start at the lowest target.
+@inline function _divide(len, wide, wraps)
+    n = floor(Int, min(len / wide, 2.0^40))
+    return wraps ? (max(n, 1), len / max(n, 1)) : (n + 1, wide)
+end
+
+_cells(reach, positions, targets, period) = nothing                # `distance` reports such positions
+function _cells(reach, positions::AbstractVector{<:Tuple{Vararg{Real, D}}}, targets, period) where {D}
+    (isnan(reach) || (period !== nothing && length(period) != D)) && return nothing
+    at(i) = (x = positions[i]; ntuple(k -> _coordinate(x[k], period, k), Val(D)))
+    finite(a, other) = isfinite(a) ? a : other
+    low = mapreduce(i -> map(a -> finite(a, Inf), at(i)), (a, b) -> min.(a, b), targets)
+    high = mapreduce(i -> map(a -> finite(a, -Inf), at(i)), (a, b) -> max.(a, b), targets)
+    origin = ntuple(k -> _wraps(period, k) ? 0.0 : finite(low[k], 0.0), Val(D))
+    len = ntuple(k -> _wraps(period, k) ? Float64(period[k]) : max(high[k] - low[k], 0.0), Val(D))
+    # Rounding in `distance`, which grows with the coordinates, can accept a pair slightly beyond the cutoff
+    farthest = maximum(x -> maximum(a -> finite(abs(Float64(a)), 0.0), x), positions)
+    rounding = 16 * Float64(eps(typeof(float(sum(first(positions)))))) * max(farthest, maximum(len))
+    wide = max(Float64(reach) * (1 + 1.0e-6) + rounding, floatmin(Float64))
+    divide(wide) = ntuple(k -> _divide(len[k], wide, _wraps(period, k)), Val(D))
+    sides = divide(wide)
+    while prod(n -> Float64(first(n)), sides) > 2 * length(targets) + 1      # more cells than targets only cost memory
+        wide *= 2
+        sides = divide(wide)
+    end
+    grid = _Grid(origin, map(last, sides), map(first, sides), period)
+    return _fill_cells(_index_type(nothing, max(length(positions), prod(grid.dims))), grid, positions, targets)
+end
+function _fill_cells(::Type{IT}, grid::_Grid{D}, positions, targets) where {IT, D}
+    dims = grid.dims
+    homes = map(targets) do i
+        at, cell, stride = _cell(grid, positions[i]), 1, 1
+        for k in 1:D
+            cell += stride * clamp(at[k], 0, dims[k] - 1)
+            stride *= dims[k]
+        end
+        cell
+    end
+    start = zeros(IT, prod(dims) + 1)
+    for c in homes
+        start[c + 1] += one(IT)
+    end
+    most = min(Int(maximum(start)) * prod(min.(dims, 3)), length(targets))
+    start[1] = 1
+    cumsum!(start, start)
+    members, next = Vector{IT}(undef, length(targets)), start[1:(end - 1)]
+    for (i, c) in zip(targets, homes)
+        members[next[c]] = i
+        next[c] += one(IT)
+    end
+    return _Cells(grid, start, members, most)
+end
+
+struct _Pairs{R, K, P, L, C}
     targets::R
     allow_self::Bool
     seed::UInt64
     kernel::K
     positions::P
     period::L
+    near::C                                                        # `_Cells`, or `nothing` to test every target
 end
-_distance_pairs(seed, targets, allow_self, kernel, positions, period) =
-    _Pairs(targets, allow_self, domain_seed(seed, DOMAIN_DISTPROB), _takes_length(kernel), to_length(positions), to_length(period))
+function _distance_pairs(seed, targets, allow_self, kernel, positions, period)
+    positions, period = to_length(positions), to_length(period)
+    near = kernel isa AbstractCutoffKernel && !isempty(targets) ? _cells(to_length(cutoff(kernel)), positions, targets, period) : nothing
+    return _Pairs(targets, allow_self, seed, _takes_length(kernel), positions, period, near)
+end
 
+@inline _chance(draw::_Pairs, pre, post) = draw.kernel(distance(draw.positions[pre], draw.positions[post], draw.period))
 @inline function _accept(draw::_Pairs, pre, post)
-    d = distance(draw.positions[pre], draw.positions[post], draw.period)
-    return draw_uniform(Float64, draw.seed, pre, post) < draw.kernel(d)
+    p = _chance(draw, pre, post)
+    return p > 0 && draw_uniform(Float64, draw.seed, pre, post) < p
 end
-@inline function _foreach_target(f::F, draw::_Pairs, pre, table) where {F}
+
+# The targets that a source tests: how many, the `n`-th of them, and all of them in turn. Cells give them in another order.
+@inline _ncandidates(draw, pre) = length(draw.targets)
+@inline _candidate(draw, pre, n) = @inbounds draw.targets[n]
+@inline function _ncandidates(draw::_Pairs{<:Any, <:Any, <:Any, <:Any, <:_Cells}, pre)
+    spans = _around(draw.near.grid, draw.positions[pre])
+    total = 0
+    for j in 0:(_ncells(spans) - 1)
+        lo, hi = _members(draw.near, spans, j)
+        total += hi - lo + 1
+    end
+    return total
+end
+@inline function _candidate(draw::_Pairs{<:Any, <:Any, <:Any, <:Any, <:_Cells}, pre, n)
+    spans = _around(draw.near.grid, draw.positions[pre])
+    for j in 0:(_ncells(spans) - 1)
+        lo, hi = _members(draw.near, spans, j)
+        n ≤ hi - lo + 1 && return Int(@inbounds draw.near.members[lo + n - 1])
+        n -= hi - lo + 1
+    end
+    return 0
+end
+@inline function _foreach_candidate(f::F, draw::_Pairs, pre) where {F}
     for post in draw.targets
-        _visit_target(f, draw, pre, post)
+        f(post)
     end
     return nothing
 end
+@inline function _foreach_candidate(f::F, draw::_Pairs{<:Any, <:Any, <:Any, <:Any, <:_Cells}, pre) where {F}
+    spans = _around(draw.near.grid, draw.positions[pre])
+    for j in 0:(_ncells(spans) - 1)
+        lo, hi = _members(draw.near, spans, j)
+        for m in lo:hi
+            f(Int(@inbounds draw.near.members[m]))
+        end
+    end
+    return nothing
+end
+@inline _ordered(draw::_Pairs) = draw.near === nothing
+@inline _foreach_target(f::F, draw::_Pairs, pre, table) where {F} =
+    _foreach_candidate(post -> _visit_target(f, draw, pre, post), draw, pre)
 
 """
     distance_prob(arch, positions; kernel, weight, delay, seed, allow_self=false, period=nothing, sources=eachindex(positions), targets=eachindex(positions),
@@ -192,13 +389,15 @@ distance as the kernel. `period` (a tuple of box side lengths) enables periodic 
 `index_type` is as in [`fixed_prob`](@ref). Returns a [`SparseCSR`](@ref). Together with
 [`grid_positions`](@ref)/[`ring_positions`](@ref) and the kernel helpers this expresses
 distance-kernel, ring and grid topologies.
+
+It tests every pair, or only neurons near each other if `kernel` has a cutoff (see [`Cutoff`](@ref)).
 """
 function distance_prob(
         arch::AbstractArchitecture, positions; kernel, weight::W, delay::D,
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type = nothing
     ) where {W, D}
-    draw = _distance_pairs(seed, targets, allow_self, kernel, positions, period)
+    draw = _distance_pairs(domain_seed(seed, DOMAIN_DISTPROB), targets, allow_self, kernel, positions, period)
     npost = length(draw.positions)
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npost; index_type)
     of_source = SourceValues(:distance_prob, weight, delay, sources, draw.positions, draw.period)
@@ -281,7 +480,8 @@ without replacement, with probability ∝ `kernel(distance(positions[pre], posit
 Gumbel-max top-k trick (`score = log p + Gumbel`, keep the top `count`), reproducibly from the
 counter-based RNG. Unlike per-pair Bernoulli [`distance_prob`](@ref) (random edge count), this fixes
 the total exactly; the degrees of the neurons still vary. `sources`/`targets` restrict the pair set; pairs
-with zero kernel probability are never selected. O(|sources|·|targets|) time, O(count) memory.
+with zero kernel probability are never selected. O(count) memory, and O(|sources|·|targets|) time, or less if `kernel` has
+a cutoff (see [`Cutoff`](@ref)).
 
 `weight`, `delay`, `period`, and `index_type` are as in [`distance_prob`](@ref). A function of the source
 alone runs once on the first source and once per selected pair before sorting. Functions
@@ -292,22 +492,21 @@ function distance_fixed_count(
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type = nothing
     ) where {W, D}
-    positions, period = to_length(positions), to_length(period)
-    kernel = _takes_length(kernel)
     cnt = Int(count)
     cnt ≥ 0 || throw(ArgumentError("count must be ≥ 0 (got $cnt)"))
     # a non-zero `count` without sources or targets is caught by the exact-count check below, which says more
     (isempty(sources) || isempty(targets)) && cnt == 0 && return _empty_csr(arch, length(positions); index_type)
-    dseed = domain_seed(seed, DOMAIN_DISTCOUNT)                        # independent of positions / other builders
+    # the seed is independent of positions / other builders
+    draw = _distance_pairs(domain_seed(seed, DOMAIN_DISTCOUNT), targets, allow_self, kernel, positions, period)
+    positions, period = draw.positions, draw.period
     h = _TopK(cnt)
     for pre in sources
-        ppos = positions[pre]
-        for post in targets
-            (!allow_self && pre == post) && continue
-            p = kernel(distance(ppos, positions[post], period))
-            p > 0 || continue                                 # zero-probability pairs are never selected
-            u = draw_uniform(Float64, dseed, pre, post)
-            _topk_push!(h, log(p) + _gumbel(u), Int(pre), Int(post))
+        _foreach_candidate(draw, pre) do post
+            (allow_self || pre != post) || return
+            p = _chance(draw, pre, post)
+            p > 0 || return                                   # zero-probability pairs are never selected
+            _topk_push!(h, log(p) + _gumbel(draw_uniform(Float64, draw.seed, pre, post)), Int(pre), Int(post))
+            return
         end
     end
     # the exact-count promise is the point of this builder, so a short heap is an error rather than a

@@ -54,6 +54,7 @@ FixedIndegree(k; replace = nothing, allow_self = nothing) =
 
 Connect each pair with probability `kernel(distance)` using [`distance_prob`](@ref).
 Give every population `positions`. For periodic boundaries, pass the side lengths as `period`.
+A `kernel` with a cutoff, such as [`box_kernel`](@ref) or [`Cutoff`](@ref), makes large networks faster to build.
 """
 struct DistanceKernel{K, P} <: AbstractConnectionRule
     kernel::K

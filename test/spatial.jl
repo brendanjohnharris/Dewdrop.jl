@@ -212,3 +212,68 @@ end
     )
     @test Dewdrop.nedges(c) == 8              # a reachable count is still delivered exactly
 end
+
+@testitem "a kernel with a cutoff draws the same connections as one that tests every pair" begin
+    using Random
+    rng = Xoshiro(1)
+    fields(c) = (c.rowptr, c.post, c.weight, c.delay)
+    drawn = Ref(0)
+    for D in 1:3, lattice in (true, false), sides in ((8.0, 5.0, 4.0), (8.0, 1.0, 2.5)), edges in (:open, :periodic, :mixed), T in (Float64, Float32)
+        box = ntuple(k -> sides[k], D)
+        place = lattice ? _ -> ntuple(k -> T(rand(rng, 0:(2 * Int(ceil(box[k])))) / 2), D) : _ -> ntuple(k -> T(box[k] * (1.5 * rand(rng) - 0.25)), D)
+        positions = map(place, 1:150)
+        period = edges === :open ? nothing : edges === :periodic ? box : (Inf, Base.tail(box)...)
+        # a cutoff on the lattice, near the size of the box, beyond it, and none
+        for r in (0.0, 0.5, 1.0, 2.4, 4.0, 20.0, Inf), kernel in (box_kernel(r; p = 0.7), Cutoff(gaussian_kernel(1.5), r))
+            kw = (; period, seed = 3, weight = (i, j) -> i + j / 1000, delay = 1.0, sources = 1:120, targets = 20:150)
+            every = distance_prob(CPU(), positions; kernel = d -> kernel(d), kw...)
+            @assert fields(distance_prob(CPU(), positions; kernel, kw...)) == fields(every)
+            count = length(every.post) ÷ 2
+            @assert fields(distance_fixed_count(CPU(), positions; kernel, count, kw...)) ==
+                fields(distance_fixed_count(CPU(), positions; kernel = d -> kernel(d), count, kw...))
+            drawn[] += length(every.post)
+        end
+    end
+    @test drawn[] > 100_000
+end
+
+@testitem "the pairs that are tested grow with the neurons, not with their square" tags = [:fast] begin
+    struct Counting <: Dewdrop.AbstractCutoffKernel
+        calls::Base.RefValue{Int}
+    end
+    (k::Counting)(d) = (k.calls[] += 1; d ≤ 1 ? 1.0 : 0.0)
+    Dewdrop.cutoff(::Counting) = 1.0
+    function calls(side, build)
+        kernel = Counting(Ref(0))
+        connections = build(grid_positions(side, side), kernel, (side, side))
+        @test length(connections.post) == 4 * side^2
+        return kernel.calls[] / side^2
+    end
+    prob(x, kernel, period) = distance_prob(CPU(), x; kernel, period, weight = 1.0, delay = 1.0, seed = 1)
+    fixed(x, kernel, period) = distance_fixed_count(CPU(), x; kernel, period, weight = 1.0, delay = 1.0, seed = 1, count = 4 * length(x))
+    for build in (prob, fixed)
+        @test calls(20, build) < 20
+        @test calls(60, build) < 20
+    end
+end
+
+@testitem "Cutoff gives any kernel a cutoff, and keeps a smaller one" tags = [:fast] begin
+    using Unitful
+    far = Cutoff(exponential_kernel(1.0), 2.0)
+    @test far(2.0) == exp(-2.0) && far(nextfloat(2.0)) == 0
+    @test Dewdrop.cutoff(far) == 2 && far isa Dewdrop.AbstractCutoffKernel
+    @test Dewdrop.cutoff(Cutoff(box_kernel(1.0), 2.0)) == 1
+    @test Dewdrop.cutoff(Cutoff(box_kernel(3.0), 2.0)) == 2
+    @test Cutoff(d -> d > 1 ? error("called beyond the cutoff") : 0.5f0, 1.0)(5.0) === 0.0
+    # lengths with units, also for a kernel that takes only these
+    for kernel in (Cutoff(gaussian_kernel(0.1u"mm"), 0.2u"mm"), Cutoff((d::Unitful.Length) -> exp(-(d / 0.1u"mm")^2 / 2), 200u"μm"))
+        @test kernel(100.0) ≈ exp(-0.5) && kernel(100u"μm") ≈ exp(-0.5)
+        @test kernel(0.21u"mm") == 0 && Dewdrop.cutoff(kernel) == 200
+        positions = [(50.0i * u"μm",) for i in 0:20]
+        conn = distance_prob(CPU(), positions; kernel, weight = 1.0, delay = 1.0, seed = 1)
+        plain = distance_prob(CPU(), positions; kernel = d -> kernel(d), weight = 1.0, delay = 1.0, seed = 1)
+        @test conn.post == plain.post && !isempty(conn.post)
+    end
+    @test_throws ArgumentError Cutoff(gaussian_kernel(1.0), -1.0)
+    @test_throws ArgumentError Cutoff(gaussian_kernel(1.0), NaN)
+end
