@@ -15,9 +15,10 @@ end
 # out of the CPU loop even with an inlined exponential.
 @inline function _ring_take!(buf, x)
     slot = buf.slots isa Array ? signed(unsigned(x.n) % unsigned(buf.L)) + 1 : _slotof(x.n, buf.L)
-    @inbounds due = _fp_value(buf.slots[x.index..., slot], buf.scale)
-    @inbounds buf.slots[x.index..., slot] = zero(eltype(buf.slots))
-    return due
+    index = CartesianIndex(x.index..., slot)
+    held = @inbounds buf.slots[index]
+    _store!(buf.slots, index, zero(eltype(buf.slots)), held)
+    return _fp_value(held, buf.scale)
 end
 
 @inline function _syn_one(s, x, vj, gtot, itot, due = _ring_take!(_transmission(s).buf, x))
@@ -28,8 +29,9 @@ end
 @inline function _syn_apply(::Union{Val{:current}, Val{:conductance}}, s, x, due, vj, gtot, itot)
     index = CartesianIndex(x.index)
     coeffs = _cellcoeffs(s.coeffs, x)
-    Δg, Δi, acc = _syn_kinetics(s.model, _read_acc(s.acc, index), due, coeffs, x.v)
-    _write_acc!(s.acc, index, acc)
+    old = _read_acc(s.acc, index)
+    Δg, Δi, acc = _syn_kinetics(s.model, old, due, coeffs, x.v)
+    _write_acc!(s.acc, index, acc, old)
     return (vj, gtot + Δg, itot + Δi)
 end
 
@@ -95,12 +97,12 @@ end
         v = (x.v + jump) + _stim_kick(stimuli, x)
         cell = _rounded(rule, m, cell, _advance_unit(rule, m, merge(cell, (; V = v)), gtot, itot, dt))
         noise = _stim_noise(stimuli, merge(x, (; v = cell.V)))          # drawn by refractory neurons too
-        r = state.refrac[index...]
-        cell, r, s = _reset(rule, m, _hold(m, cell, r, noise), r, dt)
+        held = state.refrac[index...]
+        cell, r, s = _reset(rule, m, _hold(m, cell, held, noise), held, dt)
         state.cells[index...] = cell
-        state.refrac[index...] = r
+        _store!(state.refrac, CartesianIndex(index), r, held)
         state.spiked[index...] = s
-        state.spike_count[x.index...] += s
+        _count!(state.spike_count, CartesianIndex(index), s)
     end
     return nothing
 end

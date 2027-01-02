@@ -93,10 +93,17 @@ end
 # Read / write the accumulators at neuron `i` as a plain tuple. `_map_values` over the NamedTuple's values unrolls
 # at compile time (isbits tuple in/out, allocation-free, GPU-kernel-safe; the same shape as `_resolve`).
 @inline _read_acc(acc::NamedTuple, i) = _map_values(a -> (@inbounds a[i]), values(acc))
-@inline function _write_acc!(acc::NamedTuple, i, vals::Tuple)
-    _map_values((a, x) -> (@inbounds a[i] = x), values(acc), vals)
+@inline function _write_acc!(acc::NamedTuple, i, vals::Tuple, old::Tuple)
+    _map_values((a, x, x0) -> _store!(a, i, x, x0), values(acc), vals, old)
     return nothing
 end
+
+# A step of a large network on a device is limited by memory traffic, so it writes only what changes. On the CPU the
+# condition would stop the compiler from vectorizing the loop.
+@inline _store!(a::Array, i, new, old) = (@inbounds a[i] = new; nothing)
+@inline _store!(a, i, new, old) = (new === old || (@inbounds a[i] = new); nothing)
+@inline _count!(a::Array, i, s) = (@inbounds a[i] += s; nothing)
+@inline _count!(a, i, s) = (iszero(s) || (@inbounds a[i] += s); nothing)
 
 # The shared per-target physics (index-free, so the fused and batched paths call it identically): kick every
 # accumulator by the delivered `due`, read the membrane coupling, and decay. Returns (Δgtot, Δitot, newacc).

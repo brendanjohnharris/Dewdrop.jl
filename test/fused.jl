@@ -213,3 +213,44 @@ end
         @test isconcretetype(Base.promote_op(solve!, typeof(init(network_of(), FixedStep(0.1); record, kw...))))
     end
 end
+
+@testitem "a device writes only what changes" tags = [:fast] begin
+    import Dewdrop as D
+    using Dewdrop.Adapt: Adapt, adapt
+    # Host arrays that count their writes, and take the path of a device since they are no `Array`
+    struct Counted{T, N} <: AbstractArray{T, N}
+        data::Array{T, N}
+        writes::Base.RefValue{Int}
+    end
+    Base.size(a::Counted) = size(a.data)
+    Base.@propagate_inbounds Base.getindex(a::Counted{T, N}, i::Vararg{Int, N}) where {T, N} = a.data[i...]
+    Base.@propagate_inbounds Base.setindex!(a::Counted{T, N}, x, i::Vararg{Int, N}) where {T, N} = (a.writes[] += 1; a.data[i...] = x)
+    D._KA.get_backend(::Counted) = D._KA.CPU()
+    struct Counting end
+    Adapt.adapt_storage(::Counting, a::Array) = Counted(copy(a), Ref(0))
+
+    m = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 0.0, R = 1.0, tref = 0.5)
+    wiring = fixed_prob(CPU(), 50, 50, 0.2; weight = 0.5, delay = steps(2), seed = 1)
+    net(input) = DewdropNetwork(m, 50; input, tspan = (0.0, 50.0), projection = Projection(CurrentSynapse(; τ = 5.0), wiring))
+    written(a) = a.writes[]
+    function launch(integ)                                          # the neurons of one step, without the delivery
+        counted = adapt(Counting(), integ)
+        D._launch_groups!(counted, D.ThresholdSpikes())
+        syn = only(counted.syns)
+        return counted, map(written, (; counted.state.state.V, counted.state.state.refrac, counted.spike_count, slots = syn.buf.slots, acc = only(syn.acc)))
+    end
+    quiet = init(net(10.0), FixedStep(0.1); backend = Serial())
+    @test launch(quiet)[2] == (; V = 50, refrac = 0, spike_count = 0, slots = 0, acc = 0)
+
+    # with spikes, the values are those of the CPU, and only the neurons concerned are written
+    busy = init(net(range(15, 60; length = 50)), FixedStep(0.1); backend = Serial())
+    for _ in 1:400
+        before = copy(busy.spike_count)
+        counted, writes = launch(busy)
+        step!(busy)
+        @assert counted.state.state.V.data == busy.state.state.V && counted.state.state.refrac.data == busy.state.state.refrac
+        @assert only(only(counted.syns).acc).data == only(only(busy.syns).acc) && counted.spike_count.data == busy.spike_count
+        @assert writes.spike_count == sum(busy.spike_count .- before)
+    end
+    @test sum(busy.spike_count) > 20
+end

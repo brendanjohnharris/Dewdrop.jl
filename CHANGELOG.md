@@ -284,6 +284,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- On a GPU, a step writes the spike count, the refractory timer, the delay ring, and the synaptic current of a neuron only
+  when they change. From about 1 million neurons, a step on an L40S takes 16 to 61% less time. With 1 million `LIF` neurons
+  and four synapse models it takes 0.10 ms, and took 0.26 ms. The results are the same (#117).
 - The connection builders store indices and delays in steps as `Int32`, and as `Int64` only for more than about 2.1 billion
   neurons or connections. A `Float32` connection takes 16 bytes instead of 28. In networks of 20,000 and 100,000 neurons on
   an L40S, a step takes 1.2 to 3.6 times less time, with the same spikes. `index_type = Int64` restores the old type. A batch
