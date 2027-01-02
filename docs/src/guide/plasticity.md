@@ -80,7 +80,8 @@ w = integ.syns[1].weight        # learned per-edge weights (device array on a GP
 x_pre = integ.syns[1].x_pre     # final presynaptic eligibility traces
 ```
 
-`integ.syns` follows the order of the projections, including drives. Each run has its own
+`integ.syns` follows the order of the projections, including drives. Static projections that
+[share a synapse](networks.md#Many-projections) have no current of their own there. Each run has its own
 weights and traces. On a [`GPU`](@ref) these are device arrays. The [`SparseCSR`](@ref)
 connectome retains the starting weights.
 

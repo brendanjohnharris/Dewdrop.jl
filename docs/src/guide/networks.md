@@ -111,6 +111,22 @@ project!(nb, :E => :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), FixedProbabilit
     weight = 0.3, delay = 1.5, seed = 0x01, adjust = correlate_weights(0.3; seed = 0x01))
 ```
 
+### Many projections
+
+Write one `project!` for each pair of populations. The inputs through a synapse add up, so projections with the same
+synapse model and parameters share one synaptic current and one delay buffer for each neuron. The cost of a step then
+depends on the number of different synapses, connections, and spikes, and hardly on the number of projections. On a
+GPU each projection still adds about 4 µs to a step.
+
+Each projection keeps its number and its own connections. `Trace(:Isyn; projection = 3)` records the current of the
+third alone, and recording it does not change the run. These have a current of their own:
+
+- projections with [`STDP`](@ref) or [`STD`](@ref), and external sources
+- projections whose synapse differs in any parameter, or that `syn_overrides` gives values for each member
+- a synapse model of your own, since its response may saturate
+- projections with weights that are integers, or very different in size from those of the others
+- all projections in training with [`Differentiable`](@ref)
+
 ### External drive
 
 [`drive!`](@ref) attaches an external input. With a [`PoissonDrive`](@ref) it sets a per-neuron

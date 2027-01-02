@@ -121,9 +121,9 @@ end
 end
 
 @testitem "a step with many projections does not allocate" setup = [ManyParts] begin
-    kinds = (CurrentSynapse(; τ = 2.0), DeltaSynapse(), ConductanceSynapse(; τ = 2.0, Erev = 0.0))
+    synapse(j) = isodd(j) ? CurrentSynapse(; τ = 2.0 + j / 100) : ConductanceSynapse(; τ = 2.0 + j / 100, Erev = 0.0)     # none alike
     wiring(j) = fixed_prob(CPU(), 40, 40, 0.1; weight = 0.1, delay = 1.0, seed = j)
-    net = network_of(; projections = Tuple(Projection(kinds[mod1(j, 3)], wiring(j)) for j in 1:K))
+    net = network_of(; projections = Tuple(Projection(synapse(j), wiring(j)) for j in 1:K))
     for kw in ((; backend = Serial()), (; backend = Fused()), (; batch = 2))
         @test bytes(net; kw...) == 0
     end

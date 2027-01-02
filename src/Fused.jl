@@ -120,7 +120,7 @@ end
 @inline function _launch_group!((m, rows), integ, rule, (itot, gtot))
     st = integ.state.state
     state = (; cells = _cells(st, m), st.refrac, integ.spiked, integ.spike_count, itot, gtot)
-    inputs = (; integ.syns, integ.stimuli, streams = _streams(integ))
+    inputs = (; syns = _map_values(_cell_state, integ.syns), integ.stimuli, streams = _streams(integ))
     clock = (; integ.n, integ.dt, t = _step_time(integ))
     return _step_group!(get_backend(st.V), rule, m, state, inputs, clock, rows, _threaded(integ, rule))
 end
@@ -187,11 +187,12 @@ function _threads_pay(m, syns, stimuli, N, nt)
     N ≥ _TIGHT_MIN_PER_THREAD * nt || return false
     _vectorizes(m, syns, stimuli) || return true
     pays(ns) = N * ns ≥ 1000 * (10 + nt)
-    ns = _cell_ns(m) + 0.2 * length(syns)
+    ns = _cell_ns(m) + 0.2 * _nstates(syns)
     return pays(ns) || (pays(ns + 2) && (_varies(m) || _any_tuple(_shunts, syns)))    # 2 ns if each cell finds its own coefficients
 end
+@generated _nstates(syns::Tuple) = count(!=(Nothing), fieldtypes(syns))
 _vectorizes(m, syns, stimuli) =
-    float_type(m) <: Union{Float32, Float64} && syns isa Tuple{Vararg{Union{SynState, BatchedSyn}}} &&
+    float_type(m) <: Union{Float32, Float64} && syns isa Tuple{Vararg{Union{SynState, BatchedSyn, _Watched, Nothing}}} &&
     stimuli isa Tuple{ConstantCurrent} && _plain(m) && _plain(only(stimuli).input)
 
 # Time in ns for one cell without synapses, on one thread. For a model written by hand it is not known, and may be long.
@@ -208,6 +209,7 @@ _plain(h::Heterogeneous) = !_any_tuple(!_plain, values(h.params))
 _varies(::AbstractNeuronModel) = false
 _varies(h::Heterogeneous) = _any_tuple(k -> k in (:τ, :R, :tref, :C, :gL, :τw, :τK), keys(h.params))
 _shunts(s) = _syn_couple(typeof(s.model)) === Val(:conductance)
+_shunts(::Nothing) = false
 
 # Device stream ordering keeps the scatter visible to the next step without a host sync.
 @inline _propagate_nosync!(syn::AbstractSynapseState, integ) =

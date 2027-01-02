@@ -248,16 +248,18 @@
 
             @testset "a network with more parts than Julia's short tuples hold" begin
                 cell = LIF(; τ = 10.0f0, EL = 0.0f0, Vθ = 15.0f0, Vr = 0.0f0, R = 1.0f0, tref = 2.0f0)
-                function many(arch)
+                function many(arch, alike)
                     wiring(j) = fixed_prob(arch, 200, 200, 0.05; weight = 0.3f0, delay = 1.0f0, seed = j)
-                    projections = Tuple(Projection(isodd(j) ? CurrentSynapse(; τ = 2.0f0) : DeltaSynapse(), wiring(j)) for j in 1:40)
+                    projections = Tuple(Projection(CurrentSynapse(; τ = alike ? 2.0f0 : 2.0f0 + j / 100.0f0), wiring(j)) for j in 1:40)
                     net = DewdropNetwork(cell, 200; input = collect(Float32, range(14, 20; length = 200)), tspan = (0.0f0, 50.0f0), arch, projections)
                     record = NamedTuple(Symbol(:r, j) => Spikes(; of = j:j) for j in 1:40)
                     return solve(net, FixedStep(0.1f0); record, progress = false)
                 end
-                on_gpu, on_cpu = many(Dewdrop.GPU()), many(Dewdrop.CPU())
-                @test Array(on_gpu.spike_count) == on_cpu.spike_count && sum(on_cpu.spike_count) > 200
-                @test sum(on_gpu.record.r40.data) == on_cpu.spike_count[40]
+                for alike in (true, false)                  # as one projection, and each by itself
+                    on_gpu, on_cpu = many(Dewdrop.GPU(), alike), many(Dewdrop.CPU(), alike)
+                    @test Array(on_gpu.spike_count) == on_cpu.spike_count && sum(on_cpu.spike_count) > 200
+                    @test sum(on_gpu.record.r40.data) == on_cpu.spike_count[40]
+                end
                 vars = [Symbol(:x, j) for j in 1:40]
                 @eval @neuron ManyVariables begin
                     @parameters b = 1.0f0

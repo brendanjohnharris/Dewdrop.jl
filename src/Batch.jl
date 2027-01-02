@@ -108,14 +108,17 @@ _step_limit(s::BatchedSpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 # plasticity seam: `nothing` forwards to the plain builder (PoissonSource's own more-specific
 # method keeps dispatching on the synapse model through the forward); rules that support batching
 # (see `_batch_plastic_supported`) add their own method, e.g. STD in Plasticity.jl.
-_make_batched_synstate(arch, m, conn, ::Nothing, ::Type{T}, N, B, dt, over) where {T} =
-    _make_batched_synstate(arch, m, conn, T, N, B, dt, over)
-function _make_batched_synstate(arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over; ringrows = N) where {T}
+_make_batched_synstate(arch, m, conn, ::Nothing, ::Type{T}, N, B, dt, over; kw...) where {T} =
+    _make_batched_synstate(arch, m, conn, T, N, B, dt, over; kw...)
+function _make_batched_synstate(
+        arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over; ringrows = N,
+        scale = fixedpoint_scale(conn.post, conn.weight, N), longest = maximum(conn.delay; init = 0)
+    ) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, Int(N), Int(B)), zero(T)), length(names)))
     buf = BatchedRing(
-        arch, T, ringrows, B, maximum(conn.delay; init = 0);
-        scale = fixedpoint_scale(conn.post, conn.weight, N)
+        arch, T, ringrows, B, longest;
+        scale
     )
     return BatchedSyn(m, acc, buf, conn, _build_coeffs(arch, m, dt, Int(B), over, T))
 end
@@ -215,7 +218,7 @@ _threads_pay(m::BatchedModel, syns, stimuli, N, nt) = _threads_pay(m.base, syns,
     end
 end
 
-function batched_scatter!(buf::BatchedRing, conn::SparseCSR, spiked, now::Integer; sync::Bool = false)
+function batched_scatter!(buf::BatchedRing, conn::SparseCSR, spiked, now::Integer; sync::Bool = false, rows = nothing)
     backend = get_backend(buf.slots)
     ne = nedges(conn)
     if ne > 0 && !isempty(spiked)
@@ -234,14 +237,14 @@ end
 function batched_scatter!(
         buf::BatchedRing{<:Array},
         conn::SparseCSR{<:Array, <:Array, <:Array, <:Array},
-        spiked::AbstractArray, now::Integer; sync::Bool = false,
+        spiked::AbstractArray, now::Integer; sync::Bool = false, rows = axes(spiked, 1),
     )
     slots, L, scale = buf.slots, buf.L, buf.scale
     rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
     n = Int(now)
-    N, B = size(spiked)
-    if Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
-        @inbounds for b in 1:B, pre in 1:N
+    B = size(spiked, 2)
+    if Threads.nthreads() == 1 || _scatter_work(conn, spiked, rows) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
+        @inbounds for b in 1:B, pre in rows
             spiked[pre, b] || continue
             for e in rowptr[pre]:(rowptr[pre + 1] - 1)
                 slots[post[e], b, mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
@@ -249,7 +252,7 @@ function batched_scatter!(
         end
     else
         Threads.@threads for b in 1:B
-            @inbounds for pre in 1:N
+            @inbounds for pre in rows
                 spiked[pre, b] || continue
                 for e in rowptr[pre]:(rowptr[pre + 1] - 1)
                     slots[post[e], b, mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
@@ -260,8 +263,8 @@ function batched_scatter!(
     return nothing
 end
 
-@inline _scatter_nosync!(buf::BatchedRing, conn, spiked, integ) =
-    batched_scatter!(buf, conn, spiked, integ.n; sync = false)
+@inline _scatter_nosync!(buf::BatchedRing, conn, spiked, integ; rows = axes(spiked, 1)) =
+    batched_scatter!(buf, conn, spiked, integ.n; sync = false, rows)
 
 # Batched compacted scatter (the per-column analogue of src/Compaction.jl)
 # Each batch column has its own spiking set, so the compacted list is per-column: `active` is
@@ -363,7 +366,11 @@ mutable struct BatchedIntegrator{M, ST, SM, A, T, BL, C, IT, GT, SY, MO, STR, CO
     const progress::PG           # the `progress` kwarg spec (:auto/Bool/String/Int); host-side, read by solve!
     const subpops::SP            # named-subpopulation registry (host metadata; travels onto the solution)
 end
-Adapt.@adapt_structure BatchedIntegrator
+# As `Adapt.@adapt_structure`, but projections still share their ring.
+function Adapt.adapt_structure(to, integ::BatchedIntegrator)
+    moved(name) = name === :syns ? _adapt_synstates(to, integ.syns) : adapt(to, getfield(integ, name))
+    return BatchedIntegrator(map(moved, fieldnames(BatchedIntegrator))...)
+end
 
 # Initial V for the batched state. `nothing`→EL, scalar→clamp, (lo,hi)→per-(neuron,batch) uniform
 # drawn on the column's own RNG stream, so `streams` keys the initial condition exactly as it keys the
@@ -421,7 +428,7 @@ Base.@constprop :aggressive function _batched_init(
         prob::DewdropNetwork, alg::FixedStep, B::Int;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
-        scatter::Symbol = :edge, progress = :auto, syn_overrides = nothing, model_overrides = nothing
+        scatter::Symbol = :edge, progress = :auto, syn_overrides = nothing, model_overrides = nothing, _sharing = missing
     )
     arch = prob.arch
     T = float_type(prob.model)
@@ -477,9 +484,16 @@ Base.@constprop :aggressive function _batched_init(
     _check_syn_overrides(syn_overrides, length(prob.projections), B)
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
     foreach(p -> _check_projection(p, N), prob.projections)
-    syns = ntuple(Val(length(prob.projections))) do j
-        p = prob.projections[j]
-        _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
+    _sharing === missing && (_sharing = _find_sharing(prob.projections, nothing, N, syn_overrides))
+    syns = if _sharing === nothing
+        ntuple(Val(length(prob.projections))) do j
+            p = prob.projections[j]
+            _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
+        end
+    else
+        _make_synstates(prob.projections, _sharing, record, dt) do j, p, conn, options
+            _make_batched_synstate(arch, p.synapse, conn, p.plasticity, T, N, B, dt, ov(j); options...)
+        end
     end
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
     extras = (_opt_stim(prob.noise)..., prob.stimuli...)

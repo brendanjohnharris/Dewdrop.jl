@@ -112,7 +112,7 @@ checks. [`Auto`](@ref), the default, selects `Fused` or `Serial`.
 | A batch member and its own solve, with the same inputs and random stream | Same spikes. On the CPU, the same bits for an `Aggregate` with the same unit selection |
 | `Turbo` and `Serial` | Same number of spikes per neuron in the tests; voltages differ in the last digits |
 | CPU and GPU | Same wiring and random numbers, up to the rounding of `exp`, `log`, and sums over neurons; a long run can diverge, with a similar number of spikes |
-| `Differentiable` and `Serial` (or `Fused` for varied models) | Same spikes and state bits with plain numbers. With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
+| `Differentiable` and `Serial` (or `Fused` for varied models) | Same spikes and state bits with plain numbers, or the last digits differ if [projections share a synapse](guide/networks.md#Many-projections). With dual numbers the [delay sum can round differently](guide/backends.md#Reproducibility). The optional `smooth = true` changes the dynamics. |
 | Two releases | Same spikes, unless the changelog says otherwise |
 
 ## Rules for changing the package

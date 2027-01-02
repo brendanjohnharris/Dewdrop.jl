@@ -40,10 +40,11 @@ edge-parallel (one thread per synapse), the CPU path a serial per-neuron walk.
 scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer; sync::Bool = true) =
     _scatter!(buf, conn, spiked, now, true; sync)
 
-@inline _scatter_nosync!(buf, conn, spiked, integ) =
-    _scatter!(buf, conn, spiked, integ.n, integ.threaded; sync = false)
+# Only the neurons in `rows` have connections. A device visits the connections themselves.
+@inline _scatter_nosync!(buf, conn, spiked, integ; rows = axes(spiked, 1)) =
+    _scatter!(buf, conn, spiked, integ.n, integ.threaded; sync = false, rows)
 
-function _scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer, threaded::Bool; sync::Bool)
+function _scatter!(buf::DelayBuffer, conn::SparseCSR, spiked, now::Integer, threaded::Bool; sync::Bool, rows = nothing)
     backend = get_backend(buf.slots)
     ne = nedges(conn)
     if ne > 0
@@ -80,19 +81,21 @@ const _SCATTER_MIN_PER_THREAD = 625
 # so the batched scatters (which thread over the member axis) use the same estimate and threshold.
 # Only counts add up alike in any order, and atomically. Threads leave other rings (of dual numbers, or in Enzyme) alone.
 @inline _adds_in_parallel(buf) = eltype(buf.slots) <: Integer
-@inline _scatter_work(conn, spiked) = count(spiked) * (nedges(conn) ÷ max(size(spiked, 1), 1))
+@inline _scatter_work(conn, spiked, rows = axes(spiked, 1)) = count(_of_rows(spiked, rows)) * (nedges(conn) ÷ max(length(rows), 1))
+@inline _of_rows(spiked::AbstractVector, rows) = view(spiked, rows)
+@inline _of_rows(spiked, rows) = view(spiked, rows, :)
 
 function _scatter!(
         buf::DelayBuffer{<:Array},
         conn::SparseCSR{<:Array, <:Array, <:Array, <:Array},
-        spiked::AbstractArray, now::Integer, threaded::Bool; sync::Bool,
+        spiked::AbstractArray, now::Integer, threaded::Bool; sync::Bool, rows = axes(spiked, 1),
     )
     slots, L, scale = buf.slots, buf.L, buf.scale
     rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
     n = Int(now)
-    if !threaded || !_adds_in_parallel(buf) || Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
+    if !threaded || !_adds_in_parallel(buf) || Threads.nthreads() == 1 || _scatter_work(conn, spiked, rows) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
         # serial: no contention, so no atomics needed.
-        @inbounds for pre in eachindex(spiked)
+        @inbounds for pre in rows
             spiked[pre] || continue
             for e in rowptr[pre]:(rowptr[pre + 1] - 1)
                 slots[post[e], mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
@@ -103,7 +106,7 @@ function _scatter!(
         # hit the same (target, slot), so accumulate atomically. The ring holds fixed-point counts,
         # and integer addition is associative, so this is bit-identical to the serial branch above
         # and to the device kernel, whatever order the deposits land in.
-        @inbounds Threads.@threads for pre in eachindex(spiked)
+        @inbounds Threads.@threads for pre in rows
             spiked[pre] || continue
             for e in rowptr[pre]:(rowptr[pre + 1] - 1)
                 Atomix.@atomic slots[post[e], mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
