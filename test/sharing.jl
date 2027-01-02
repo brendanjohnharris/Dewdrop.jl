@@ -222,3 +222,13 @@ end
         @test Array(sol.spike_count) == own.spike_count && sol.record.I.data ≈ own.record.I.data
     end
 end
+
+@testitem "Turbo runs projections that share a synapse" setup = [Sharing] begin
+    using LoopVectorization
+    for synapse in (CurrentSynapse(; τ = 2.0), ConductanceSynapse(; τ = 5.0, Erev = 0.0))
+        net = network_of(ntuple(j -> Projection(synapse, wiring(j; w = 0.02)), 4))
+        @test states(net; backend = Turbo()) == 1
+        fused, turbo = run(net; backend = Fused()), run(net; backend = Turbo())
+        @test sum(fused.spike_count) > 0 && turbo.spike_count == fused.spike_count && turbo.state.state.V ≈ fused.state.state.V
+    end
+end
