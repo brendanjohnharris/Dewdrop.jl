@@ -219,24 +219,33 @@ nothing # hide
 None of the built-in [connection rules](../guide/networks.md#Projections) draws a given number of pairs
 with replacement, so we [define one](../guide/networks.md#A-custom-connection-rule). A
 [`SparseCSR`](@ref) takes a list of `(source, target, weight, delay)` tuples, with weights in pA and
-delays in ms. The rule draws the two neurons from the ranges of their populations, then a weight and a delay.
+delays in ms. The rule draws the two neurons from the ranges of their populations, then a weight and a delay around
+the means that it is given.
 
 ```@example microcircuit
 struct FixedTotal <: Dewdrop.AbstractConnectionRule
     count::Int
 end
 
-function Dewdrop.connectome(rule::FixedTotal, neurons; weight, delay, seed, index_type)
+function Dewdrop.connectome(rule::FixedTotal, neurons; weight::Real, delay::Real, seed, index_type)
+    rule.count ≥ 0 || throw(ArgumentError("FixedTotal needs a count of 0 or more"))
     (; sources, targets, npre, npost) = neurons
     rng = Xoshiro(seed)
-    edges = [(rand(rng, sources), rand(rng, targets), weight(rng), delay(rng)) for _ in 1:rule.count]
+    edges = map(1:rule.count) do _
+        source, target = rand(rng, sources), rand(rng, targets)
+        w = Float32(weight * draw(rng, 1.0, 0.1, 0.0))
+        d = Float32(draw(rng, delay, delay / 2, dt / 2))
+        return (source, target, w, d)
+    end
     return SparseCSR(CPU(), edges; npre, npost, index_type)
 end
+refuses(E, count; weight = 1.0) = try Dewdrop.connectome(FixedTotal(count), (; sources = 1:1, targets = 2:2, npre = 2, npost = 2); weight, delay = 1.5, seed = 1, index_type = Int); false catch e; e isa E end # hide
+@assert refuses(ArgumentError, -1) && refuses(TypeError, 1; weight = pre -> 1.0) && !refuses(Any, 0) # hide
 nothing # hide
 ```
 
-Connect each pair of populations with [`project!`](@ref). All recurrent connections and the external drive
-use the same synapse model, so the projections [run as one](../guide/networks.md#Many-projections).
+Connect each pair of populations with [`project!`](@ref). All recurrent connections use the same synapse model, so
+they [share one synaptic current](../guide/networks.md#Many-projections). The external drive has one of its own.
 
 ```@example microcircuit
 function microcircuit(scale; arch)
@@ -247,15 +256,14 @@ function microcircuit(scale; arch)
     drive!(nb, :all, syn, background(n, scale, J / factor))
     count = counts(scale)
     for i in 1:8, j in 1:8
-        w, d = W[i, j] / factor, isodd(j) ? 1.5 : 0.75
         project!(nb, pops[j] => pops[i], syn, FixedTotal(count[i, j]); seed = 8i + j, index_type = Int32,
-                 weight = rng -> Float32(w * draw(rng, 1.0, 0.1, 0.0)),
-                 delay = rng -> Float32(draw(rng, d, d / 2, dt / 2)))
+                 weight = W[i, j] / factor, delay = isodd(j) ? 1.5 : 0.75)
     end
     return build(nb), v0
 end
 
 prob, v0 = microcircuit(scale; arch = CPU())
+@assert count(s -> s isa Dewdrop.SharedSyn ? s.lead !== nothing : true, init(prob, FixedStep(dt); v0).syns) == 2 # hide
 nothing # hide
 ```
 
