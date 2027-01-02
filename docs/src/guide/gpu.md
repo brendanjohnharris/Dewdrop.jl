@@ -94,6 +94,19 @@ On the GPU the batch uses one fused kernel per model group for all members. The 
 keyword does not apply. Each member draws an independent, bit-reproducible stream. See
 [batching & ensembles](batching.md) for per-member variation and the block-diagonal alternative.
 
+## Networks that do not fit in memory
+
+Most of the memory of a large network holds its connections. Each takes 16 bytes in a `Float32` network, so a billion
+take about 16 GB. If that is too much, wrap the rule in [`Calculated`](@ref). Each neuron then draws its targets again when
+it spikes, and no connections are stored:
+
+```julia
+project!(nb, :E => :all, synapse, Calculated(FixedProbability(0.001)); weight = 0.1f0, delay = 1.5, seed = 1)
+```
+
+The spikes stay the same, and a step takes longer. See [calculated connections](connectivity.md#Calculated-connections) for
+measurements and for the rules and features that need stored connections.
+
 ## Arrays in a neuron model
 
 Dewdrop supplies `Adapt.adapt_structure` for neuron models. It moves the fields with `Adapt`

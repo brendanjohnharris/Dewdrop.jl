@@ -3,10 +3,31 @@
 
 using LinearAlgebra: Adjoint, Transpose
 
+"""
+    AbstractStimulus
+
+Supertype of the inputs that act on neurons without a synapse, such as [`ConstantCurrent`](@ref),
+[`TimedArray`](@ref), [`InhomogeneousPoisson`](@ref), and [`WhiteNoise`](@ref). Pass one, or a tuple of them, as
+`stimuli` to a [`DewdropNetwork`](@ref), or to [`stimulate!`](@ref). [`stim_point`](@ref) says where each enters the step.
+For a waveform of your own, wrap a function in [`FunctionalCurrent`](@ref), [`FunctionalKick`](@ref), or
+[`FunctionalConductance`](@ref).
+"""
 abstract type AbstractStimulus end
 Base.Broadcast.broadcastable(s::AbstractStimulus) = Ref(s)
 
-# The application point, a type trait (isbits + JET-stable; never a runtime field).
+# A type trait (isbits + JET-stable; never a runtime field).
+"""
+    stim_point(::Type{<:AbstractStimulus}) -> Val
+
+Where a stimulus enters the step of a neuron:
+
+- `Val(:current)`: added to the total current `itot`
+- `Val(:conductance)`: added to the total conductance and, times its reversal potential, to `itot`
+- `Val(:kick)`: added to `V` after the synaptic inputs and before the membrane advances
+- `Val(:noise)`: added to `V` after the membrane advances, except in the refractory period
+
+Call it with a type, as in `stim_point(typeof(stimulus))`.
+"""
 stim_point(::Type{S}) where {S <: AbstractStimulus} = throw(ArgumentError("$(nameof(S)) must define stim_point (one of :current/:conductance/:kick/:noise)"))
 
 # What a stimulus sees of a cell: the model with the parameters of the neuron, the voltage, the neuron `i` and member `b`

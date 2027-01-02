@@ -79,6 +79,8 @@ All notable changes to Dewdrop.jl are documented here.
   agree to the last bit.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
+- Docstrings for `AbstractStimulus`, `stim_point`, and `connectivity!`, and a guide section on networks that do not fit in
+  the memory of a GPU.
 - The Zenodo DOI in the README.
 
 ### Fixed
@@ -86,6 +88,8 @@ All notable changes to Dewdrop.jl are documented here.
 - A network with more than 32 projections, stimuli, or monitors, or a model with 30 or more further variables, or 32 or
   more parameters that vary between neurons or members, no longer allocates in each step. With 40 projections a step took hundreds of times longer than with 32, and on a GPU it stopped
   with an error (#103).
+- A neuron model whose `Dewdrop.step_state` returns other variables than its own is refused, with the names it should
+  return.
 - `DewdropNetwork` refuses a model with additional state variables and no step for them. These variables
   could stay at their initial values throughout the run. List `V` and `refrac` once each, use distinct names
   and leave `itot` and `gtot` for the total inputs recorded by `Trace`. `@neuron` checks at expansion (#28).
@@ -288,7 +292,7 @@ All notable changes to Dewdrop.jl are documented here.
   projections through one synapse takes 0.36 ms on a CPU, and took 4.5 ms. The last digits of networks with such projections
   change, and with them some spikes. `integ.syns[i].acc` of a projection that shares its synapse is refused, with advice:
   record it with a `Trace`. A parameter in `syn_overrides` gives its projection a current of its own.
-- **Breaking:** a delay of less than one step is refused, such as one that `adjust` sets to 0. Its input could arrive in a
+- **Breaking:** a delay in steps of less than 1 is refused, such as one that `adjust` sets to 0. Its input could arrive in a
   later step, which depended on the longest delay of the projection.
 - **Breaking:** `RecordResult` is now `Record`. Its `idx` is `neurons`, which holds numbers in place of a `Colon`, and its
   `monitor`, such as `Trace(:V)`, replaces `kind`, `every`, `bin`, `var`, and `spike_reducer` (#80).

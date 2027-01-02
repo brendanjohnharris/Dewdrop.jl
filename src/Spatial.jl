@@ -179,7 +179,8 @@ end
 end
 
 """
-    distance_prob(arch, positions; kernel, weight, delay, seed, allow_self=false, period=nothing, sources=eachindex(positions), targets=eachindex(positions))
+    distance_prob(arch, positions; kernel, weight, delay, seed, allow_self=false, period=nothing, sources=eachindex(positions), targets=eachindex(positions),
+                  index_type=nothing)
 
 Distance-dependent random connectivity: each ordered `(pre, post)` pair (with `pre` in
 `sources`, `post` in `targets`) is connected with probability
@@ -188,7 +189,7 @@ counter-based RNG. `weight` and `delay` take numbers, `f(pre)`, or `f(pre, post)
 [`fixed_prob`](@ref). Use [`by_distance(f)`](@ref by_distance) for a function of the same
 distance as the kernel. `period` (a tuple of box side lengths) enables periodic boundaries.
 `sources` and `targets` restrict the two sets of neurons. Indices stay absolute.
-Returns a [`SparseCSR`](@ref). Together with
+`index_type` is as in [`fixed_prob`](@ref). Returns a [`SparseCSR`](@ref). Together with
 [`grid_positions`](@ref)/[`ring_positions`](@ref) and the kernel helpers this expresses
 distance-kernel, ring and grid topologies.
 """
@@ -273,7 +274,7 @@ end
 @inline _gumbel(u) = -log(-log(max(u, floatmin(Float64))))
 
 """
-    distance_fixed_count(arch, positions; kernel, count, weight, delay, seed, allow_self=false, period=nothing, sources=…, targets=…)
+    distance_fixed_count(arch, positions; kernel, count, weight, delay, seed, allow_self=false, period=nothing, sources=…, targets=…, index_type=nothing)
 
 Distance-dependent connectivity with an exact total edge `count`: samples `count` `(pre, post)` pairs
 without replacement, with probability ∝ `kernel(distance(positions[pre], positions[post]))`, via the
@@ -282,7 +283,7 @@ counter-based RNG. Unlike per-pair Bernoulli [`distance_prob`](@ref) (random edg
 the total exactly; the degrees of the neurons still vary. `sources`/`targets` restrict the pair set; pairs
 with zero kernel probability are never selected. O(|sources|·|targets|) time, O(count) memory.
 
-`weight`, `delay`, and `period` are as in [`distance_prob`](@ref). A function of the source
+`weight`, `delay`, `period`, and `index_type` are as in [`distance_prob`](@ref). A function of the source
 alone runs once on the first source and once per selected pair before sorting. Functions
 of both neurons or of distance run in order of source, then target.
 """

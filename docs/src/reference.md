@@ -9,6 +9,10 @@ The complete public API, grouped by role. The execution backends
 documented in [Choosing a backend](guide/backends.md) and [Turbo & model
 specialization](guide/turbo.md).
 
+```@docs
+Dewdrop
+```
+
 ## Architecture
 
 `arch` selects *where* the state lives; the [backend](guide/backends.md) selects *how* each step runs.
@@ -155,6 +159,8 @@ distance_fixed_count
 See the [Inputs & stimuli](@ref) guide for the unified stimulus API.
 
 ```@docs
+AbstractStimulus
+stim_point
 ConstantCurrent
 FunctionalCurrent
 FunctionalKick
@@ -228,6 +234,7 @@ firing_rate
 raster
 with_units
 duration
+Population
 ```
 
 ## Batching
@@ -273,6 +280,7 @@ phaseplane!
 positionplot
 positionplot!
 connectivity
+connectivity!
 ```
 
 ## Performance advisor

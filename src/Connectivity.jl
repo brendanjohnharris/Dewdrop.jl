@@ -460,7 +460,8 @@ function _draw_edges!(edges, draw, sources, of_source)
 end
 
 """
-    fixed_prob(arch, npre, npost, p; weight, delay, seed, allow_self=true, sources=1:npre, targets=1:npost)
+    fixed_prob(arch, npre, npost, p; weight, delay, seed, allow_self=true, sources=1:npre, targets=1:npost,
+               index_type=nothing)
 
 Connect each ordered pair `(pre, post)` with probability `p`, reproducibly from `seed`.
 `sources` and `targets` restrict the two sets of neurons, as in a projection from `:E` to
@@ -469,7 +470,7 @@ Connect each ordered pair `(pre, post)` with probability `p`, reproducibly from 
 Each of `weight` and `delay` takes a number, a function `f(pre)` of the source, a function
 `f(pre, post)` of both neurons, or [`by_distance(f, positions)`](@ref by_distance).
 A function that accepts either number of arguments gets `pre` alone. Give delays in ms
-or use [`steps`](@ref) for every delay.
+or use [`steps`](@ref) for every delay. `index_type` is the type of the indices, as in [`SparseCSR`](@ref).
 
 All four constructors evaluate pair functions once per connection, including repeats, in
 the order of `zip(conn.src, conn.post)` with `Int` indices. Pair weights come first, then
@@ -499,7 +500,8 @@ end
 export fixed_prob
 
 """
-    fixed_indegree(arch, npre, npost, k; weight, delay, seed, allow_self=false, replace=false, sources=1:npre, targets=1:npost)
+    fixed_indegree(arch, npre, npost, k; weight, delay, seed, allow_self=false, replace=false, sources=1:npre, targets=1:npost,
+                   index_type=nothing)
 
 Random connectivity in which every target receives exactly `k` connections, from sources drawn with equal
 probability. The number of targets of each source still varies. By default the `k` sources of a target all
@@ -507,8 +509,8 @@ differ. With `replace = true` they are drawn with replacement, so that a source 
 more than once, and `k` can exceed the number of sources. The weights of such connections add up; under
 [`STDP`](@ref), each of them learns on its own.
 
-The draws of a target depend only on `seed` and the index of the target. `weight`, `delay`, `sources`, and
-`targets` are as in [`fixed_prob`](@ref), which instead draws each connection on its own. Returns a
+The draws of a target depend only on `seed` and the index of the target. `weight`, `delay`, `sources`,
+`targets`, and `index_type` are as in [`fixed_prob`](@ref), which instead draws each connection on its own. Returns a
 [`SparseCSR`](@ref).
 """
 function fixed_indegree(
