@@ -274,12 +274,16 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
-- Projections with the same synapse share one synaptic current and delay ring. A step of a network with 56 projections
-  through one synapse takes 0.36 ms on a CPU, and took 4.5 ms. The last digits of networks with such projections change, and a
-  spike that hangs on them. `integ.syns[i].acc` of a projection that shares its synapse is refused, with advice: record it
-  with a `Trace`. A parameter in `syn_overrides` gives its projection a current of its own.
-- A delay of less than one step is refused, such as one that `adjust` sets to 0. Its input could arrive in a later step,
-  which depended on the longest delay of the projection.
+- The connection builders store indices and delays in steps as `Int32`, and as `Int64` only for more than about 2.1 billion
+  neurons or connections. A `Float32` connection takes 16 bytes instead of 28. In networks of 20,000 and 100,000 neurons on
+  an L40S, a step takes 1.2 to 3.6 times less time, with the same spikes. `index_type = Int64` restores the old type. A batch
+  in the `:block` mode chooses again for the stacked network (#107).
+- **Breaking:** projections with the same synapse share one synaptic current and delay ring. A step of a network with 56
+  projections through one synapse takes 0.36 ms on a CPU, and took 4.5 ms. The last digits of networks with such projections
+  change, and with them some spikes. `integ.syns[i].acc` of a projection that shares its synapse is refused, with advice:
+  record it with a `Trace`. A parameter in `syn_overrides` gives its projection a current of its own.
+- **Breaking:** a delay of less than one step is refused, such as one that `adjust` sets to 0. Its input could arrive in a
+  later step, which depended on the longest delay of the projection.
 - **Breaking:** `RecordResult` is now `Record`. Its `idx` is `neurons`, which holds numbers in place of a `Colon`, and its
   `monitor`, such as `Trace(:V)`, replaces `kind`, `every`, `bin`, `var`, and `spike_reducer` (#80).
 - `raster(sol; of = :E)` reads the first `Spikes()` that recorded a neuron of `:E`, and throws an error if there is none.

@@ -108,12 +108,11 @@ parameter changes does not override a user adaptation.
 ## Float32 on the GPU
 
 The device prefers single precision. Write the model in convenient `Float64` literals and switch the
-whole network (model, connectome, weights) in one call with [`convertfloat`](@ref), and use
-`Int32` connectome indices to halve the scatter's index bandwidth:
+whole network (model, connectome, weights) in one call with [`convertfloat`](@ref):
 
 ```julia
 m32 = convertfloat(Float32, LIF(; τ = 20.0, EL = -60.0, Vθ = -50.0, Vr = -60.0, R = 0.1, tref = 5.0))
-conn = fixed_prob(GPU(), N, N, 0.02; weight = 0.5f0, delay = 1.0, seed = 0x1234, index_type = Int32)
+conn = fixed_prob(GPU(), N, N, 0.02; weight = 0.5f0, delay = 1.0, seed = 0x1234)
 
 prob = DewdropNetwork(m32, N; input = 0.0f0, tspan = (0.0, 1000.0),
                       projections = (Projection(CurrentSynapse(; τ = 5.0f0), conn),),
@@ -122,15 +121,17 @@ prob = DewdropNetwork(m32, N; input = 0.0f0, tspan = (0.0, 1000.0),
 sol = solve(prob, FixedStep(0.1f0))   # Float32 dt keeps the propagator single-precision end to end
 ```
 
-Float32 state with `Int32` indices runs roughly 1.7 to 2.4× faster than Float64 and matches the Float64
-dynamics to within ~5%. [`convertfloat`](@ref) does not convert the function of a stimulus, which computes in the type of
-its own parameters: give [`sinusoid`](@ref) and the other input shapes `Float32` parameters too.
+Float32 state runs roughly 1.1 to 1.4× faster than Float64 and matches the Float64 dynamics to within ~5%. (Measured on
+an L40S with 20,000 and 100,000 `LIF` neurons of 1,000 connections each. The 32-bit indices of the connections, which are
+the default, made the same runs 1.2 to 3.6× faster than 64-bit ones.) [`convertfloat`](@ref) does not convert the function
+of a stimulus, which computes in the type of its own parameters: give [`sinusoid`](@ref) and the other input shapes
+`Float32` parameters too.
 
 ## The performance advisor
 
 On a GPU run the [advisor](backends.md) emits a one-off `@info` hint when the
-regime suggests a faster path: Float64 state (suggests Float32), 64-bit indices (suggests
-`index_type = Int32`), `scatter = :edge` forced on a large, sparsely firing network (suggests `:compacted`), or a
+regime suggests a faster path: Float64 state (suggests Float32), 64-bit indices (suggests 32-bit ones),
+`scatter = :edge` forced on a large, sparsely firing network (suggests `:compacted`), or a
 small quiet network that is launch-bound (suggests `batch = B`). It is off by default; enable it
 with `Dewdrop.set_advice!(true)`, and suppress a single call with `solve(...; advise = false)`.
 

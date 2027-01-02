@@ -16,7 +16,7 @@ Interface for synaptic connectivity. Implementations expose [`for_each_post`](@r
 abstract type AbstractConnectivity end
 
 """
-    SparseCSR(arch, edges; npre, npost)
+    SparseCSR(arch, edges; npre, npost, index_type=nothing)
 
 Compressed-sparse-row connectivity grouped by presynaptic neuron. `edges` is a
 collection of `(pre, post, weight, delay)` tuples. As everywhere in Dewdrop, a `delay` is a
@@ -24,6 +24,9 @@ number of milliseconds, whole or not, or [`steps(n)`](@ref steps) for a number o
 edges use the same unit. With `Unitful` loaded, a `weight` and a `delay` may have units. Out-edges of
 presynaptic neuron `i` occupy `rowptr[i]:rowptr[i+1]-1` of the parallel `post` / `weight` /
 `delay` arrays, in the order given. Arrays are allocated through `arch`.
+
+Indices and delays in steps take 32 bits each, or 64 if the network has more neurons or connections than `Int32` can count
+(about 2.1 billion). `index_type` chooses a type instead.
 """
 struct SparseCSR{
         RV <: AbstractVector{<:Integer},
@@ -88,12 +91,20 @@ _check_delay_unit(d, insteps::Bool) = (d isa Integer) == insteps || throw(
 
 SparseCSR(arch::AbstractArchitecture, edges; kw...) = _csr(_edgedelay, arch, edges; kw...)
 
+# `n` is the largest number to index, and `rowptr` goes to one more.
+_index_type(::Type{IT}, n) where {IT <: Integer} = IT
+_index_type(::Nothing, n) = n < typemax(Int32) ? Int32 : Int
+
 # The connectome of a list of edges, where `stored(delay)` is the delay as the connectome holds it. Edges that
 # Dewdrop made or took from another connectome hold such values already, and pass `identity`.
 function _csr(
         stored::F, arch::AbstractArchitecture, edges; npre::Integer, npost::Integer,
-        index_type::Type{IT} = Int, given::WeightKind = any_weight, values = nothing,
-    ) where {F, IT <: Integer}
+        index_type::Union{Nothing, Type{<:Integer}} = nothing, given::WeightKind = any_weight, values = nothing,
+    ) where {F}
+    IT = _index_type(index_type, max(npre, npost, length(edges)))
+    return _csr(stored, arch, edges, IT, npre, npost, given, values)
+end
+function _csr(stored::F, arch, edges, ::Type{IT}, npre, npost, given, values) where {F, IT}
     Tw = isempty(edges) ? Float32 : typeof(to_weight(edges[1][3]))
     nE = length(edges)
 
@@ -109,9 +120,6 @@ function _csr(
         (1 ≤ p ≤ npost) || throw(ArgumentError("SparseCSR: edge target $p is outside 1:$npost"))
         counts[pre] += 1
     end
-    # `index_type = Int32` halves the rowptr/post/delay bandwidth on the scatter (the
-    # bandwidth-bound inner loop): safe whenever nedges < 2^31. Counts/positions are computed in
-    # `Int` and stored narrowed.
     rowptr = Vector{IT}(undef, npre + 1)
     rowptr[1] = 1
     maxdeg = 0
@@ -158,7 +166,7 @@ nedges(c::SparseCSR) = length(c.post)
 # A connectome without edges. Over the whole network, it serves projections whose contribution is not network-spike
 # driven (a prescribed/streaming external drive): makes the per-step network scatter a no-op while
 # satisfying the synapse-state interface (the real wiring, if any, lives inside the synapse model).
-_empty_csr(arch, npre, npost = npre; index_type = Int) =
+_empty_csr(arch, npre, npost = npre; index_type = nothing) =
     _csr(identity, arch, Tuple{Int, Int, Float32, Int}[]; npre, npost, index_type)
 
 # Leave a function of both indices until the edges are in CSR order.
@@ -416,7 +424,7 @@ both, including an initial call on the first source to determine the storage typ
 function fixed_prob(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, p::Real;
         weight::W, delay::D, seed::Integer, allow_self::Bool = true, sources = 1:npre, targets = 1:npost,
-        index_type::Type = Int,
+        index_type = nothing,
     ) where {W, D}
     pT = Float64(p)
     # unchecked, p > 1 gives `log1p(-p)` a negative argument and the sampler fails with a DomainError
@@ -472,7 +480,7 @@ The draws of a target depend only on `seed` and the index of the target. `weight
 function fixed_indegree(
         arch::AbstractArchitecture, npre::Integer, npost::Integer, k::Real;
         weight::W, delay::D, seed::Integer, allow_self::Bool = false, replace::Bool = false,
-        sources = 1:npre, targets = 1:npost, index_type::Type = Int,
+        sources = 1:npre, targets = 1:npost, index_type = nothing,
     ) where {W, D}
     isinteger(k) && k ≥ 0 || throw(ArgumentError("fixed_indegree: the number of inputs k must be a whole number, 0 or more (got $k)"))
     k = Int(k)                                                 # a product such as `0.1 * 8000` is a float
