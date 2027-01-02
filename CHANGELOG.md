@@ -274,6 +274,11 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
+- Projections with the same synapse run as one, with one synaptic current and delay ring for all. A step of a network with
+  56 projections through one synapse takes 0.29 ms, and took 4.5 ms. The last digits of networks with such projections
+  change, and over a long run some spikes. Each projection keeps its number for `Trace` and `syn_overrides`, and one with
+  `STDP` or `STD` runs by itself. `integ.syns[i]` of the others has no current to read, so record it with a `Trace`. During a
+  run the connections of a group take their memory twice.
 - **Breaking:** `RecordResult` is now `Record`. Its `idx` is `neurons`, which holds numbers in place of a `Colon`, and its
   `monitor`, such as `Trace(:V)`, replaces `kind`, `every`, `bin`, `var`, and `spike_reducer` (#80).
 - `raster(sol; of = :E)` reads the first `Spikes()` that recorded a neuron of `:E`, and throws an error if there is none.

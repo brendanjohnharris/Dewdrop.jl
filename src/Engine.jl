@@ -71,6 +71,11 @@ struct SynState{S <: AbstractSynapseModel, ACC <: NamedTuple, R, C, K} <: Abstra
     coeffs::K
 end
 Adapt.@adapt_structure SynState
+# The place of a projection that runs as part of another (see Merge.jl), and its copy for the monitors.
+struct MergedSyn <: AbstractSynapseState end
+struct ObservedSyn{S <: AbstractSynapseState} <: AbstractSynapseState
+    inner::S
+end
 
 # Read / write the accumulators at neuron `i` as a plain tuple. `map` over the NamedTuple's values unrolls
 # at compile time (isbits tuple in/out, allocation-free, GPU-kernel-safe; the same shape as `_resolve`).
@@ -280,8 +285,12 @@ accepted but has no effect here. The advisor runs after a `solve`.
 """
 CommonSolve.init(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _init(prob, alg, true; kwargs...)
 
+# Projections that share a synapse run as one (see Merge.jl), unless the caller has merged them (`_merged`).
+Base.@constprop :aggressive _init(prob, alg, threaded; record = nothing, syn_overrides = nothing, backend = nothing, _merged = false, kw...) =
+    _init_merged(_merged ? prob : _merge_projections(prob, backend, record, syn_overrides), alg, threaded; record, syn_overrides, backend, kw...)
+
 # Propagate the default scatter mode so the compiler knows the type of the compaction scratch.
-Base.@constprop :aggressive function _init(
+Base.@constprop :aggressive function _init_merged(
         prob::DewdropNetwork, alg::FixedStep, threaded::Bool;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
