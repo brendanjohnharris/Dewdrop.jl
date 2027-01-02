@@ -1,3 +1,9 @@
+"""
+Simulate networks of spiking neurons on CPUs and GPUs.
+
+Build a network with [`network`](@ref), [`population!`](@ref), and [`project!`](@ref), or directly as a
+[`DewdropNetwork`](@ref), then run it with [`solve`](@ref) and a [`FixedStep`](@ref).
+"""
 module Dewdrop
 
 # Dewdrop.jl: a generic, GPU-aware spiking neural network simulator.

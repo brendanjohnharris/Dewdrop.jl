@@ -69,6 +69,12 @@ or a [`DewdropNetwork`](@ref) (`post × pre`). Large connectomes are block-mean 
 image bounded. All connections must be stored. Requires a Makie backend and `TimeseriesMakie` loaded.
 """
 function connectivity end
+
+"""
+    connectivity!(ax, x; kwargs...)
+
+Draw the heatmap of [`connectivity`](@ref) into the axis `ax`, and return the plot.
+"""
 function connectivity! end
 export connectivity, connectivity!
 

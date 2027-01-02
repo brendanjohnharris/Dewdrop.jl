@@ -7,8 +7,8 @@
     Population(arch, T, names, N)
 
 A population of `N` units whose per-unit state is a struct-of-arrays
-([`StructArray`](@ref)) with one column per symbol in `names`, element type `T`,
-allocated through `arch` and zero-initialised. The SoA element type is `isbits`, so
+(a `StructArray`) with one column per symbol in `names`, element type `T`,
+allocated through `arch` and zero-initialized. The SoA element type is `isbits`, so
 the population is movable to a device via `Adapt`.
 
 The number of units is `length(pop)`; columns are accessed as `pop.state.<name>`.

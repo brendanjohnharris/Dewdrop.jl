@@ -5,7 +5,7 @@ CurrentModule = Dewdrop
 # Inputs & stimuli
 
 Every external input to a network (a constant current, a Poisson background drive, membrane noise, a
-time-varying waveform) is an `AbstractStimulus` applied at one point in the per-neuron step; only [inputs through a
+time-varying waveform) is an [`AbstractStimulus`](@ref) applied at one [point](@ref stim_point) in the per-neuron step; only [inputs through a
 synapse](#Inputs-through-a-synapse) and [replayed spikes](#Spike-replay) arrive through a projection. The three
 most common stimuli are keywords of [`DewdropNetwork`](@ref); the others are passed through `stimuli =`. A builder
 takes stimuli with the `input` of [`population!`](@ref), [`drive!`](@ref), and [`stimulate!`](@ref).
@@ -15,7 +15,7 @@ takes stimuli with the `input` of [`population!`](@ref), [`drive!`](@ref), and [
 | `input =` | [`ConstantCurrent`](@ref) | current (`itot`) |
 | `drive =` | [`PoissonDrive`](@ref) | voltage kick |
 | `noise =` | [`WhiteNoise`](@ref) | membrane noise |
-| `stimuli =` | any `AbstractStimulus` (or a tuple) | its own point |
+| `stimuli =` | any [`AbstractStimulus`](@ref) (or a tuple) | its own point |
 
 Stimuli of the current kind sum into `itot`; kicks add to `V` after the synaptic currents have been accumulated and before the membrane advance, so a voltage-dependent synaptic current sees the start-of-step `V` (the BrainPy and Brian2 convention); noise adds under the refractory
 gate. All families run identically on every execution backend (Serial, Fused-CPU, GPU megakernel, batched),
