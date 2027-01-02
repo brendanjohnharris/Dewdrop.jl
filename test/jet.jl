@@ -115,8 +115,7 @@
                 minteg = init(mprob, FixedStep(0.1))
                 step!(minteg)
                 JET.@test_opt target_modules = (Dewdrop,) step!(minteg)
-                # `init` itself dispatches once, on which of the projections share a synapse
-                JET.@test_opt target_modules = (Dewdrop,) Dewdrop._init_merged(mprob, FixedStep(0.1), true)
+                JET.@test_opt target_modules = (Dewdrop,) init(mprob, FixedStep(0.1))
 
                 # a @neuron-generated model: the macro's membrane_step/threshold dispatch + the
                 # Val-based Population (replacing the @generated one) must stay dispatch-free.

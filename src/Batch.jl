@@ -108,14 +108,17 @@ _step_limit(s::BatchedSpikeSourceArrayState, nsteps) = size(s.spikes, 2)
 # plasticity seam: `nothing` forwards to the plain builder (PoissonSource's own more-specific
 # method keeps dispatching on the synapse model through the forward); rules that support batching
 # (see `_batch_plastic_supported`) add their own method, e.g. STD in Plasticity.jl.
-_make_batched_synstate(arch, m, conn, ::Nothing, ::Type{T}, N, B, dt, over) where {T} =
-    _make_batched_synstate(arch, m, conn, T, N, B, dt, over)
-function _make_batched_synstate(arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over; ringrows = N) where {T}
+_make_batched_synstate(arch, m, conn, ::Nothing, ::Type{T}, N, B, dt, over; kw...) where {T} =
+    _make_batched_synstate(arch, m, conn, T, N, B, dt, over; kw...)
+function _make_batched_synstate(
+        arch, m::AbstractSynapseModel, conn, ::Type{T}, N, B, dt, over; ringrows = N,
+        scale = fixedpoint_scale(conn.post, conn.weight, N), longest = maximum(conn.delay; init = 0)
+    ) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, Int(N), Int(B)), zero(T)), length(names)))
     buf = BatchedRing(
-        arch, T, ringrows, B, maximum(conn.delay; init = 0);
-        scale = fixedpoint_scale(conn.post, conn.weight, N)
+        arch, T, ringrows, B, longest;
+        scale
     )
     return BatchedSyn(m, acc, buf, conn, _build_coeffs(arch, m, dt, Int(B), over, T))
 end
@@ -421,7 +424,7 @@ Base.@constprop :aggressive function _batched_init(
         prob::DewdropNetwork, alg::FixedStep, B::Int;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
-        scatter::Symbol = :edge, progress = :auto, syn_overrides = nothing, model_overrides = nothing
+        scatter::Symbol = :edge, progress = :auto, syn_overrides = nothing, model_overrides = nothing, _sharing = missing
     )
     arch = prob.arch
     T = float_type(prob.model)
@@ -477,10 +480,9 @@ Base.@constprop :aggressive function _batched_init(
     _check_syn_overrides(syn_overrides, length(prob.projections), B)
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
     foreach(p -> _check_projection(p, N), prob.projections)
-    syns = ntuple(length(prob.projections)) do j
-        p = prob.projections[j]
-        _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
-    end
+    _sharing === missing && (_sharing = _find_sharing(prob.projections, nothing, N, syn_overrides))
+    make(j, p, conn; kw...) = _make_batched_synstate(arch, p.synapse, conn, p.plasticity, T, N, B, dt, ov(j); kw...)
+    syns = _make_synstates(make, prob.projections, map(p -> _resolve_delays(p.conn, dt), prob.projections), _sharing, record)
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
     extras = (_opt_stim(prob.noise)..., prob.stimuli...)
     for c in (inp, (s.input for s in extras if s isa ConstantCurrent)...)

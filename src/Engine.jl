@@ -56,6 +56,7 @@ end
 # physics lives entirely in the descriptor methods (src/Synapses.jl: `_syn_accumulators`, `_syn_coeffs`,
 # `_syn_membrane`, `_syn_decay`, `_syn_couple`), from which the serial / fused / batched paths are generated.
 abstract type AbstractSynapseState end
+@inline _cell_state(s::AbstractSynapseState) = s                   # what the step of a cell reads
 @inline _transmission(s::AbstractSynapseState) = s                 # a wrapper (a source, a plastic projection) gives the synapse inside
 
 # The per-target accumulators (`acc`, a NamedTuple of (N,) arrays keyed by `_syn_accumulators`), the delay
@@ -71,10 +72,13 @@ struct SynState{S <: AbstractSynapseModel, ACC <: NamedTuple, R, C, K} <: Abstra
     coeffs::K
 end
 Adapt.@adapt_structure SynState
-# The place of a projection that runs as part of another (see Merge.jl), and its copy for the monitors.
-struct MergedSyn <: AbstractSynapseState end
-struct ObservedSyn{S <: AbstractSynapseState} <: AbstractSynapseState
-    inner::S
+# A projection whose synapse serves others too (see SharedSynapses.jl). It deposits its connections into the ring `buf` of
+# its group, whose synaptic state the first projection holds in `lead`. `own` is a copy for the monitors, or `nothing`.
+struct SharedSyn{S, R, C, O} <: AbstractSynapseState
+    lead::S
+    buf::R
+    conn::C
+    own::O
 end
 
 # Read / write the accumulators at neuron `i` as a plain tuple. `map` over the NamedTuple's values unrolls
@@ -243,7 +247,7 @@ end
 Adapt.adapt_structure(to, integ::DewdropIntegrator) = DewdropIntegrator(
     adapt(to, integ.model), adapt(to, integ.state), adapt(to, integ.stimuli), integ.dt,
     integ.n, integ.t, integ.t0, integ.tend, integ.nsteps, integ.arch, integ.schedule, adapt(to, integ.spiked),
-    adapt(to, integ.spike_count), adapt(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
+    adapt(to, integ.spike_count), _adapt_synstates(to, integ.syns), adapt(to, integ.gtot), adapt(to, integ.itot),
     adapt(to, integ.arrivals), adapt(to, integ.monitors), integ.sync_every, adapt(to, integ.compaction),
     integ.backend, integ.threaded, integ.subpops, integ.positions, integ.progress,
 )
@@ -285,17 +289,13 @@ accepted but has no effect here. The advisor runs after a `solve`.
 """
 CommonSolve.init(prob::DewdropNetwork, alg::FixedStep; kwargs...) = _init(prob, alg, true; kwargs...)
 
-# Projections that share a synapse run as one (see Merge.jl), unless the caller has merged them (`_merged`).
-Base.@constprop :aggressive _init(prob, alg, threaded; record = nothing, syn_overrides = nothing, backend = nothing, _merged = false, kw...) =
-    _init_merged(_merged ? prob : _merge_projections(prob, backend, record, syn_overrides), alg, threaded; record, syn_overrides, backend, kw...)
-
 # Propagate the default scatter mode so the compiler knows the type of the compaction scratch.
-Base.@constprop :aggressive function _init_merged(
+Base.@constprop :aggressive function _init(
         prob::DewdropNetwork, alg::FixedStep, threaded::Bool;
         record = nothing, v0 = nothing, v0_seed::Integer = 0x05eed00d % UInt64,
         batch = nothing, input = nothing, streams = nothing, sync_every::Integer = _DEFAULT_WINDOW,
         scatter::Symbol = :auto, backend::Union{Nothing, SimBackend} = nothing, step::Union{Nothing, Symbol} = nothing,
-        progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true
+        progress = :auto, syn_overrides = nothing, model_overrides = nothing, advise::Bool = true, _sharing = missing
     )
     # `scatter = :auto` (default): on the GPU pick edge-parallel vs compacted from the connectome size and the
     # number of members (see `_resolve_scatter`); CPU / plastic projections → always `:edge`.
@@ -308,7 +308,7 @@ Base.@constprop :aggressive function _init_merged(
     _check_batch_kwargs(batch, input, streams, syn_overrides, model_overrides, backend, step)
     batch === nothing || return _batched_init(
         prob, alg, Int(batch);
-        record, v0, v0_seed, input, streams, sync_every, scatter, progress, syn_overrides, model_overrides
+        record, v0, v0_seed, input, streams, sync_every, scatter, progress, syn_overrides, model_overrides, _sharing
     )
     # the execution backend (Auto/Serial/Fused/Turbo; see Backends.jl). `Auto` resolves to the best
     # available for this problem; the deprecated `step::Symbol` (:auto/:fused/…) maps onto a backend.
@@ -348,7 +348,9 @@ Base.@constprop :aggressive function _init_merged(
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
-    syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
+    _sharing === missing && (_sharing = _find_sharing(prob.projections, bk, N, nothing))
+    make(j, p, conn; kw...) = _make_synstate(arch, p.synapse, conn, p.plasticity, T, N, dt; kw...)
+    syns = _make_synstates(make, prob.projections, map(p -> _resolve_delays(p.conn, dt), prob.projections), _sharing, record)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
     arrivals = any(_needs_arrivals, syns) ? allocate(arch, T, N) : nothing
@@ -471,13 +473,13 @@ end
 # `_make_synstate` methods, which wrap this.)
 function _make_synstate(
         arch, m::AbstractSynapseModel, conn, ::Type{T}, N, dt;
-        scale = fixedpoint_scale(conn.post, conn.weight, N)
+        scale = fixedpoint_scale(conn.post, conn.weight, N), longest = maximum(conn.delay; init = 0)
     ) where {T}
     names = _syn_accumulators(typeof(m))
     acc = NamedTuple{names}(ntuple(_ -> fill!(allocate(arch, T, N), zero(T)), length(names)))
     # empty projection → L=1 no-op. The ring's fixed-point scale is sized from this projection's
     # weights, so each ring gets the finest resolution its own worst case allows.
-    buf = DelayBuffer(arch, T, N, maximum(conn.delay; init = 0); scale)
+    buf = DelayBuffer(arch, T, N, longest; scale)
     return SynState(m, acc, buf, conn, _syn_coeffs(m, dt, T))
 end
 

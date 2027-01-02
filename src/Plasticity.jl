@@ -104,7 +104,7 @@ function _fit_ring(rule, post, w, N)
 end
 
 # build the runtime state (called from `init`, dispatched on the projection's plasticity)
-_make_synstate(arch, syn, conn, ::Nothing, ::Type{T}, N, dt) where {T} = _make_synstate(arch, syn, conn, T, N, dt)
+_make_synstate(arch, syn, conn, ::Nothing, ::Type{T}, N, dt; kw...) where {T} = _make_synstate(arch, syn, conn, T, N, dt; kw...)
 function _make_synstate(arch, syn, conn, rule::AbstractPlasticityRule, ::Type{T}, N, dt) where {T}
     edges = _plastic_conn(syn, conn)
     w = clamp.(edges.weight, T(rule.wmin), T(rule.wmax))    # mutable working copy on the architecture, in bounds

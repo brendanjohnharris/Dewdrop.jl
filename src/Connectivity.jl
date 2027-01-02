@@ -275,7 +275,10 @@ through unchanged (the identity); physical (Float ms) delays convert via [`_ms_t
 connectome's index type. Called once at `init`, so the per-step scatter always reads integer steps.
 """
 function _resolve_delays(conn::SparseCSR, dt)
-    eltype(conn.delay) <: Integer && return conn     # explicit steps → identity (already resolved)
+    if eltype(conn.delay) <: Integer                 # explicit steps → identity (already resolved)
+        minimum(conn.delay; init = 1) ≥ 1 || throw(ArgumentError("a connection has a delay of $(minimum(conn.delay)) steps, but the next step is the earliest. Use `steps(1)` or more."))
+        return conn
+    end
     IT = eltype(conn.src)                            # Float ms delays → Int steps (at the solve dt)
     stepd = IT.(_ms_to_steps.(conn.delay, dt))
     return SparseCSR(conn.rowptr, conn.post, conn.weight, stepd, conn.src, conn.maxdeg, conn.npre, conn.npost, conn.given)
