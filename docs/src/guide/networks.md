@@ -73,7 +73,8 @@ name `src` means `src => :all`. The fourth argument chooses which pairs to conne
 The four rules exclude self-connections unless you pass `allow_self = true` to the rule.
 With `FixedIndegree(k; replace = true)` a source can connect to a target more than once.
 Both distance rules need [positions](connectivity.md#Positions-and-kernels)
-and take `period` for periodic boundaries.
+and take `period` for periodic boundaries. For a large network, use a
+[kernel with a cutoff](connectivity.md#Kernels-with-a-cutoff).
 
 Give [`project!`](@ref) the `weight` in the unit of the synapse, the `delay` in ms or
 [`steps`](@ref), and a `seed` for the draw. See [connectivity](connectivity.md) for

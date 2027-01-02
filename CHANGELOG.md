@@ -6,6 +6,9 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Added
 
+- Distance rules test only neurons that are near each other if their kernel has a cutoff, as `box_kernel` does. `Cutoff(kernel, r)`
+  gives one to any other kernel, and `Dewdrop.cutoff` to a type of your own. A lattice of 1 million neurons with four
+  neighbors each is built in 0.5 s, and took about 8 h. The connections are the same (#115).
 - `Calculated(FixedProbability(p))` and `Calculated(DistanceKernel(f))` draw the targets of a neuron again each time it
   spikes, on the CPU or a GPU, and store no connections. The spikes are the same. On an L40S, one million neurons with a
   billion connections take 0.2 GB instead of 16.2 GB, and a step 98 µs instead of 66 µs. Ten billion connections take
