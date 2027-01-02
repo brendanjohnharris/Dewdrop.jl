@@ -60,7 +60,7 @@ The coupling ``g_{\mathrm{syn}}/V_T = 10`` in Fig. 1 gives ``G = 150`` pA.
 
 Connection strength falls by a factor of ``e`` over one synaptic footprint length
 ``\sigma`` (Eq. 5). We place ``\rho = 50`` neurons per footprint, spaced
-``\Delta x = \sigma/\rho`` apart. Neuron `i` is at position ``x_i = i\,\Delta x``.
+``\Delta x = \sigma/\rho`` apart. Neuron `i` is at position ``x_i = (i-1)\,\Delta x``.
 Replacing the integral in Eq. 3 by a sum gives the weight (pA) from neuron `i` to neuron `j`,
 
 ```math
@@ -69,15 +69,19 @@ G\,\Delta x\,\frac{e^{-|x_i-x_j|/\sigma}}{2\sigma}.
 
 We measure distance `d` in units of ``\sigma`` and axonal conduction speed `c` in
 ``\sigma``/ms. The delay (ms) is the sum of a fixed delay ``\tau_d`` and the travel
-time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 5`, and ``\tau_d = 10`` ms.
+time `d / c` (Eq. 1). We start with 5,000 neurons, `c = 0.2` (5 ms per footprint length), and
+``\tau_d = 10`` ms. The caption of Fig. 1 gives `c` as 5 per ms, but the pulses in the figure travel
+as with 5 ms per footprint length.
 
-Place the neurons with [`line_positions`](@ref) and connect them with [`project!`](@ref).
-The [`DistanceKernel`](@ref) of a [`box_kernel`](@ref) connects every pair within ``10\sigma``, and
-[`by_distance`](@ref) computes the weight and the delay of each connection from the distance.
+Start with an empty [`network`](@ref), and add the neurons with [`population!`](@ref) under the name `:E`,
+at the positions of [`line_positions`](@ref). Then [`project!`](@ref) connects `:E` to itself. The
+[`DistanceKernel`](@ref) of a [`box_kernel`](@ref) connects every pair within ``10\sigma``, and no neuron to
+itself. [`by_distance`](@ref) computes the weight and the delay of each connection from the distance.
+Finally, [`build`](@ref) makes the network that we can run.
 
 ```@example pulse
-ρ = 50
-function line(N; G, τd, c = Inf, T = 1100.0)
+const ρ = 50    # neurons per footprint length
+function line(N; G, τd, c = Inf, T = 1600.0)
     nb = network(; tspan = (0.0, T))
     population!(nb, :E, m, N; positions = line_positions(N; spacing = 1 / ρ))
     rule = DistanceKernel(box_kernel(10 + 0.5 / ρ))    # Cut off halfway between two neurons
@@ -86,7 +90,7 @@ function line(N; G, τd, c = Inf, T = 1100.0)
     return build(nb)
 end
 
-net10 = line(5000; G, τd = 10, c = 5)
+net10 = line(5000; G, τd = 10, c = 0.2)
 ```
 
 Each neuron has up to 500 targets on each side, with fewer near the ends of the line.
@@ -98,7 +102,7 @@ Golomb and Ermentrout inject current over at least one footprint length at the l
 of the line. We start the first 100 neurons (two footprint lengths) above threshold by
 passing their initial voltages `v0` to [`solve`](@ref).
 
-We run for 1,100 ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
+We run for 1,600 ms with a [`FixedStep`](@ref) of `dt = 0.1` ms. From the [`Spikes`](@ref)
 recording, [`raster`](@ref) gives a time (ms) and a neuron index for each spike. We store
 each time at the corresponding index, leaving `NaN` for neurons that never fire.
 
@@ -124,19 +128,18 @@ neurons fire, so the pulse reaches the right end of the line.
 
 For this coupling, the paper gives a critical delay of 11.15 ms. Increase ``\tau_d``
 from 10 ms (a) to 12 ms (b), keeping the time step at 0.1 ms. As in Fig. 1, plot every
-fifth neuron over the last ten footprint lengths. We shift the time windows to account
-for the different starting stimulus.
+fifth neuron over the last ten footprint lengths.
 
 ```@example pulse
-net12 = line(5000; G, τd = 12, c = 5)
+net12 = line(5000; G, τd = 12, c = 0.2)
 t12 = pulse(net12)
-neurons = 4500:5:5000
+neurons = 4501:5:5000
 
 fig = TwoPanel()
-for (i, τd, t, start) in ((1, 10, t10, 755), (2, 12, t12, 915))
+for (i, τd, t, start) in ((1, 10, t10, 1180), (2, 12, t12, 1340))
     ax = Axis(fig[1, i]; title = "Fixed delay $τd ms", xlabel = "Time (ms)",
-              ylabel = "Position x/σ", limits = (start, start + 120, 90, 100))
-    scatter!(ax, t[neurons], neurons ./ ρ; markersize = 4)
+              ylabel = "Position x/σ", limits = (start, start + 170, 90, 100))
+    scatter!(ax, t[neurons], (neurons .- 1) ./ ρ; markersize = 4)
 end
 addlabels!(fig)
 fig
@@ -155,8 +158,8 @@ longest_gap(t) = maximum(diff(t[4500:5000]))
 round.(longest_gap.((t10, t12, t12fine)); digits = 2)
 ```
 
-The longest gap grows from 0.2 to 4.8 ms as we increase the delay. At the finer step,
-the longest gap in the lurching pulse spans 113 steps (5.65 ms).
+The longest gap grows from 0.3 to 4.9 ms as we increase the delay. At the finer step,
+the longest gap in the lurching pulse spans 116 steps (5.80 ms).
 
 ## 5. Pulse velocity
 
@@ -186,8 +189,8 @@ end
 round.((speed(t10, 2500:4500), speed(t12, 2500:4500)); digits = 3)
 ```
 
-The continuous pulse travels at ``0.115\sigma``/ms and the lurching pulse averages
-``0.096\sigma``/ms. Dewdrop holds the synaptic current constant within a step, increasing
+The continuous pulse travels at ``0.074\sigma``/ms and the lurching pulse averages
+``0.066\sigma``/ms. Dewdrop holds the synaptic current constant within a step, increasing
 the total charge by 2.5% at `dt = 0.1` ms. We reduce the step to 0.01 ms for the remaining
 runs, bringing the excess to 0.25%.
 
@@ -270,7 +273,7 @@ makes the pulse travel faster. The slow branch is unstable at every coupling.
 
 ## Next steps
 
-- Halve `c` in step 2 and repeat step 3. Use `speed` to check how much longer the pulse
+- Double `c` in step 2 and repeat step 3. Use `speed` to check how much less time the pulse
   takes to travel one footprint length (Eq. 47).
 - [Connectivity and spatial networks](../guide/connectivity.md) describes how Dewdrop rounds
   delays to time steps.
