@@ -165,7 +165,7 @@ distance-kernel, ring and grid topologies.
 function distance_prob(
         arch::AbstractArchitecture, positions; kernel, weight::W, delay::D,
         seed::Integer, allow_self::Bool = false, period = nothing,
-        sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
+        sources = eachindex(positions), targets = eachindex(positions), index_type = nothing
     ) where {W, D}
     positions, period = to_length(positions), to_length(period)
     kernel = _takes_length(kernel)
@@ -270,7 +270,7 @@ of both neurons or of distance run in order of source, then target.
 function distance_fixed_count(
         arch::AbstractArchitecture, positions; kernel, count, weight::W, delay::D,
         seed::Integer, allow_self::Bool = false, period = nothing,
-        sources = eachindex(positions), targets = eachindex(positions), index_type::Type = Int
+        sources = eachindex(positions), targets = eachindex(positions), index_type = nothing
     ) where {W, D}
     positions, period = to_length(positions), to_length(period)
     kernel = _takes_length(kernel)

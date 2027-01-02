@@ -69,7 +69,7 @@ end
     end
 end
 
-@testitem "edge-source array + Int32 indices" tags = [:fast] setup = [Connectivity] begin
+@testitem "edge-source array and the type of the indices" tags = [:fast] setup = [Connectivity] begin
     arch = Dewdrop.CPU()
     edges = [(1, 2, 0.5f0, steps(1)), (1, 3, 0.25f0, steps(2)), (2, 3, 1.0f0, steps(1))]
     conn = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3)
@@ -77,18 +77,47 @@ end
     @test conn.src == [1, 1, 2]
     @test all(conn.rowptr[conn.src[e]] ≤ e < conn.rowptr[conn.src[e] + 1] for e in 1:Dewdrop.nedges(conn))
 
-    # Int32 indices: narrower rowptr/post/delay/src, same connectome + same src
-    c32 = Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3, index_type = Int32)
-    @test eltype(c32.rowptr) == Int32 && eltype(c32.post) == Int32
-    @test eltype(c32.delay) == Int32 && eltype(c32.src) == Int32
-    @test eltype(c32.weight) == Float32                      # weight type unchanged
-    @test c32.rowptr == conn.rowptr && c32.post == conn.post && c32.src == conn.src
+    # 32 bits unless the network is too large for them, or another type is given
+    @test Dewdrop._index_type(nothing, typemax(Int32) - 1) === Int32        # `rowptr` ends at the number of edges + 1
+    @test Dewdrop._index_type(nothing, Int(typemax(Int32))) === Int64
+    @test Dewdrop._index_type(Int64, 3) === Int64
+    types(c) = map(eltype, (c.rowptr, c.post, c.src, c.delay))
+    options = (; weight = 0.5, delay = steps(3), seed = 9)
+    place = [(i / 60, mod(7i, 60) / 60) for i in 1:60]
+    for build in (
+            kw -> Dewdrop.SparseCSR(arch, edges; npre = 3, npost = 3, kw...),
+            kw -> fixed_prob(arch, 200, 200, 0.1; options..., kw...), kw -> fixed_prob(arch, 20, 20, 0.0; options..., kw...),
+            kw -> fixed_indegree(arch, 60, 60, 5; options..., kw...),
+            kw -> distance_prob(arch, place; kernel = gaussian_kernel(0.3), options..., kw...),
+            kw -> distance_fixed_count(arch, place; kernel = gaussian_kernel(0.3), count = 50, options..., kw...),
+        )
+        narrow, wide = build((;)), build((; index_type = Int64))
+        @test types(narrow) == ntuple(_ -> Int32, 4) && types(wide) == ntuple(_ -> Int64, 4)
+        @test all(getfield(narrow, f) == getfield(wide, f) for f in (:rowptr, :post, :src, :delay, :weight, :maxdeg))
+        @test eltype(narrow.weight) === eltype(wide.weight)
+    end
+    @test eltype(fixed_prob(arch, 20, 20, 0.5; weight = 0.5, delay = 1.5, seed = 9).delay) === Float64      # ms, until the run
+end
 
-    # fixed_prob with index_type = Int32 yields the SAME connectome as Int64 (bit-identical sampling)
-    a = fixed_prob(arch, 200, 200, 0.1; weight = 0.5, delay = steps(3), seed = UInt64(9))
-    b = fixed_prob(arch, 200, 200, 0.1; weight = 0.5, delay = steps(3), seed = UInt64(9), index_type = Int32)
-    @test a.post == b.post && a.rowptr == b.rowptr && a.src == b.src
-    @test eltype(b.post) == Int32
+@testitem "both types of indices give the same run" setup = [Connectivity] begin
+    lif = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+    learn = STDP(; Aplus = 0.02, Aminus = 0.01, τplus = 20.0, τminus = 20.0, wmin = 0.0, wmax = 8.0)
+    function net(index_type; plasticity = nothing)
+        nb = network(lif, 80, 20; tspan = (0.0, 50.0))
+        project!(nb, :E => :all, CurrentSynapse(; τ = 5.0), FixedProbability(0.2); weight = 4.0, delay = 1.5, seed = 1, index_type, plasticity)
+        project!(nb, :I => :E, CurrentSynapse(; τ = 5.0), FixedIndegree(4); weight = -6.0, delay = (i, j) -> steps(1 + mod(i + j, 7)), seed = 2, index_type)
+        return build(nb; input = 30.0)
+    end
+    cpu(net) = solve(net, FixedStep(0.1); backend = Fused())
+    device(net) = solve!(adapt(JLArray, init(net, FixedStep(0.1); scatter = :compacted)))
+    for (run, kw) in ((cpu, (; plasticity = learn)), (device, (;)))
+        narrow, wide = run(net(nothing; kw...)), run(net(Int64; kw...))
+        @test Array(narrow.spike_count) == Array(wide.spike_count) && Array(narrow.state.state.V) == Array(wide.state.state.V)
+        @test length(unique(Array(narrow.spike_count))) > 2                     # the connections matter
+    end
+    # a stacked batch chooses again, for the size of the stack
+    stacked(T) = Dewdrop._block_diagonal([net(T), net(T)])
+    @test all(p -> eltype(p.conn.post) === eltype(p.conn.src) === Int32, (stacked(nothing).projections..., stacked(Int64).projections...))
 end
 
 # correlate_weights!: in-degree-normalised (1/√k) weights with relative Gaussian jitter, reproducible from
