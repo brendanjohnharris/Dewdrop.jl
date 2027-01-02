@@ -60,7 +60,9 @@ metadata for the spatial measures in [analysis](analysis.md), never touched in t
 
 ## Spike scatter strategy
 
-On the GPU the synaptic scatter has two strategies, chosen by `scatter` on [`solve`](@ref)/[`init`](@ref):
+[`Calculated`](@ref) connections always use a list of the neurons that spike, and read its length once per step.
+
+For stored connections, choose the scatter strategy with `scatter` on [`solve`](@ref)/[`init`](@ref):
 
 ```julia
 sol = solve(prob, FixedStep(0.1); scatter = :auto)    # :auto (default) | :edge | :compacted

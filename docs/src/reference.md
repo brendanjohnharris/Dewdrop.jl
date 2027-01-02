@@ -50,6 +50,7 @@ Dewdrop.NetworkBuilder
 ### Connection rules
 
 ```@docs
+Calculated
 FixedProbability
 FixedIndegree
 DistanceKernel
@@ -122,6 +123,10 @@ FrozenDualExpSynapse
 ## Connectivity
 
 ```@docs
+AbstractConnectivity
+npre
+npost
+for_each_post
 SparseCSR
 fixed_prob
 fixed_indegree

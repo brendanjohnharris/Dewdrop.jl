@@ -8,6 +8,7 @@ A connectome maps presynaptic spikes onto postsynaptic targets. Dewdrop stores i
 sparse type, [`SparseCSR`](@ref), and gives you constructors that build one from a rule: a fixed
 edge probability, a fixed number of inputs per neuron, or a distance kernel over neuron positions. Each edge carries its own weight and
 its own conduction delay, so heterogeneous wiring costs the same per-step traffic as a uniform one.
+For networks that are too large to store, see [Calculated connections](#Calculated-connections).
 
 Connectivity is usually reached through `project!(...)` in the [builder](networks.md); the
 constructors below are what `project!` calls, and you can build a [`SparseCSR`](@ref) directly when
@@ -176,6 +177,74 @@ constructors have none. With these two, give `by_distance` the period as well.
 conn = fixed_indegree(CPU(), 100, 100, 10; weight = 0.2,
                       delay = by_distance(lag, pos; period = (5.0,)), seed = 1)
 ```
+
+## Calculated connections
+
+Wrap [`FixedProbability`](@ref) or [`DistanceKernel`](@ref) in [`Calculated`](@ref) when storing
+the connections would take too much memory. A neuron then draws its targets again each time it
+spikes. The rule and the seed always give it the same ones, so the spikes are those of the stored network:
+
+```@example calculated
+using Dewdrop
+cell = LIF(; τ = 20.0, EL = 0.0, Vθ = 20.0, Vr = 10.0, R = 1.0, tref = 2.0)
+function spikes(rule)
+    nb = network(cell, 80, 20; tspan = (0.0, 50.0))
+    project!(nb, :E => :all, CurrentSynapse(; τ = 5.0), rule; weight = 4.0, delay = 1.5, seed = 1)
+    return solve(build(nb; input = 30.0), FixedStep(0.1); v0 = (0, 20)).spike_count
+end
+spikes(Calculated(FixedProbability(0.1))) == spikes(FixedProbability(0.1))
+```
+
+[`init`](@ref) visits every connection once to size the delay buffer, on the GPU for a GPU run. The
+memory does not depend on the number of connections.
+
+With one million neurons and 1,000 targets per neuron on average, storing the connections
+took 16.2 GB of GPU memory for the run. Calculating them took 0.2 GB. On an L40S a step
+took 66 μs with stored connections and 98 μs with calculated connections, with about 0.06%
+of the neurons spiking per step. With 10,000 targets per neuron, calculated connections
+still took 0.2 GB and a step took 395 μs.
+
+On a CPU the draws cost more. Delivering 200 spikes to 1,000 targets each took 14 ms instead of 1.5 ms on one thread,
+and 2.4 ms instead of 1.2 ms on eight.
+
+These measurements use `FixedProbability`, which skips directly to the next target.
+`DistanceKernel` tests every candidate target.
+
+Give `weight` and `delay` as numbers, `f(pre)`, `f(pre, post)` or [`by_distance(f)`](@ref by_distance),
+with the same units as for stored connections. Functions must be pure and return one concrete
+type each. A function that advances a random generator would give different values on every spike.
+On a GPU the functions must run on the device, with `isbits` captures after Adapt moves them.
+A last-bit difference in device distance or kernel arithmetic can change a pair, about one
+in 10¹⁶ for a one-digit change in a `Float64` probability.
+
+For a regular network, give [`project!`](@ref) your own [`AbstractConnectivity`](@ref).
+This square lattice wraps at the boundaries. Each spike reaches four neighbors one step later.
+
+```@example calculated
+struct Square <: Dewdrop.AbstractConnectivity
+    side::Int
+end
+Dewdrop.npre(c::Square) = c.side^2
+Dewdrop.npost(c::Square) = c.side^2
+function Dewdrop.for_each_post(f::F, c::Square, pre) where {F}
+    y, x = divrem(pre - 1, c.side)
+    for (i, j) in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))
+        f(1 + mod(i, c.side) + c.side * mod(j, c.side), 2.0, 1)
+    end
+end
+
+grid = network(cell, 64, 0; tspan = (0.0, 50.0))
+project!(grid, :E, CurrentSynapse(; τ = 5.0), Square(8))
+sum(solve(build(grid; input = 30.0), FixedStep(0.1); v0 = (0, 20)).spike_count)
+```
+
+Both sizes count all neurons of the network. Call `f(post, weight, delay)` with indices in the named
+populations, a finite weight in the unit of the synapse, and a positive whole number of steps.
+
+[`drive!`](@ref) also accepts `Calculated(FixedProbability(p))` for virtual sources. There are no indices to store, so
+`index_type` is refused.
+Use stored connections for [`FixedIndegree`](@ref) and [`DistanceFixedCount`](@ref), whose draws do not belong to a
+source, and for plasticity, training, `adjust`, `correlate_weights!`, matrix plots, and `batch` in the `:block` mode.
 
 ## Delays: milliseconds versus steps
 
