@@ -477,7 +477,7 @@ Base.@constprop :aggressive function _batched_init(
     _check_syn_overrides(syn_overrides, length(prob.projections), B)
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
     foreach(p -> _check_projection(p, N), prob.projections)
-    syns = ntuple(length(prob.projections)) do j
+    syns = ntuple(Val(length(prob.projections))) do j
         p = prob.projections[j]
         _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
     end
@@ -572,7 +572,7 @@ end
 function BatchedSolution(integ::BatchedIntegrator)
     return BatchedSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), integ.batch, map(m -> Record(m, integ), integ.monitors),
+        _covered_tspan(integ), integ.batch, _map_values(m -> Record(m, integ), integ.monitors),
         integ.subpops, _state_units(integ),
     )
 end

@@ -67,3 +67,23 @@ end
         @test decay(synapse(70_000.0), Float16, 1000) ≈ exp(-1 / 70) rtol = 1.0e-3             # beyond the range of `Float16`
     end
 end
+
+@testitem "a synapse with any number of variables runs on every backend" begin
+    import Dewdrop as D
+    struct Channels{K} <: D.AbstractSynapseModel end
+    D._syn_accumulators(::Type{Channels{K}}) where {K} = ntuple(j -> Symbol(:x, j), K)
+    D._syn_couple(::Type{<:Channels}) = Val(:current)
+    D._syn_coeffs(::Channels, dt, ::Type{T}) where {T} = (; decay = T(0.9))
+    D._syn_membrane(::Channels, acc, c, v) = (false, acc[end])
+    D._syn_decay(::Channels{K}, acc, c) where {K} = ntuple(j -> acc[j] * c.decay, Val(K))
+    m = LIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    wiring = fixed_prob(CPU(), 8, 8, 0.5; weight = 1.0, delay = 1.0, seed = 1)
+    function run(K; kw...)
+        net = DewdropNetwork(m, 8; input = 20.0, tspan = (0.0, 40.0), projection = Projection(Channels{K}(), wiring))
+        return solve(net, FixedStep(0.1); kw...).state.state.V
+    end
+    expected = run(1)
+    for K in (1, 2, 3, 34), kw in ((; backend = Serial()), (; backend = Fused()), (; backend = Differentiable()))
+        @test run(K; kw...) == expected
+    end
+end

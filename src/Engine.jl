@@ -72,18 +72,18 @@ struct SynState{S <: AbstractSynapseModel, ACC <: NamedTuple, R, C, K} <: Abstra
 end
 Adapt.@adapt_structure SynState
 
-# Read / write the accumulators at neuron `i` as a plain tuple. `map` over the NamedTuple's values unrolls
+# Read / write the accumulators at neuron `i` as a plain tuple. `_map_values` over the NamedTuple's values unrolls
 # at compile time (isbits tuple in/out, allocation-free, GPU-kernel-safe; the same shape as `_resolve`).
-@inline _read_acc(acc::NamedTuple, i) = map(a -> (@inbounds a[i]), values(acc))
+@inline _read_acc(acc::NamedTuple, i) = _map_values(a -> (@inbounds a[i]), values(acc))
 @inline function _write_acc!(acc::NamedTuple, i, vals::Tuple)
-    map((a, x) -> (@inbounds a[i] = x), values(acc), vals)
+    _map_values((a, x) -> (@inbounds a[i] = x), values(acc), vals)
     return nothing
 end
 
 # The shared per-target physics (index-free, so the fused and batched paths call it identically): kick every
 # accumulator by the delivered `due`, read the membrane coupling, and decay. Returns (Δgtot, Δitot, newacc).
 @inline function _syn_kinetics(model, acc0::Tuple, due, coeffs, v)
-    acc = map(a -> a + due, acc0)
+    acc = _map_values(a -> a + due, acc0)
     Δg, Δi = _syn_membrane(model, acc, coeffs, v)
     return (Δg, Δi, _syn_decay(model, acc, coeffs))
 end
@@ -339,10 +339,10 @@ Base.@constprop :aggressive function _init(
     # resolve each projection's delays to integer steps at this dt (ms → steps; explicit steps pass through),
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
-    syns = map(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
+    syns = _map_values(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
-    arrivals = any(_needs_arrivals, syns) ? allocate(arch, T, N) : nothing
+    arrivals = _any_tuple(_needs_arrivals, syns) ? allocate(arch, T, N) : nothing
     nsteps = round(Int, (tspan[2] - tspan[1]) / dt)
     monitors = _make_monitors(record, prob, alg, size(spiked), nsteps, syns)
     foreach(m -> _check_record(bk, m), monitors)
@@ -528,12 +528,10 @@ end
 end
 @inline _syn_decay!(::Tuple{}, m, c) = nothing
 @inline function _syn_decay!(a::Tuple, m, c)
-    d = _syn_decay(m, map(_ -> true, a), c)
-    _decay_each!(a, d)
+    d = _syn_decay(m, _map_values(_ -> true, a), c)
+    _map_values((x, y) -> (x .*= y; nothing), a, d)
     return nothing
 end
-@inline _decay_each!(a::Tuple{Any}, d) = (@. a[1] *= d[1]; nothing)
-@inline _decay_each!(a::Tuple{Any, Any}, d) = (@. a[1] *= d[1]; @. a[2] *= d[2]; nothing)
 
 @inline _decay_all!(s::Tuple) = _foreach_tuple!(_decay!, s)
 
@@ -713,7 +711,7 @@ end
 function DewdropSolution(integ::DewdropIntegrator)
     return DewdropSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), map(m -> Record(m, integ), integ.monitors), integ.subpops, integ.positions, _state_units(integ),
+        _covered_tspan(integ), _map_values(m -> Record(m, integ), integ.monitors), integ.subpops, integ.positions, _state_units(integ),
     )
 end
 export DewdropSolution

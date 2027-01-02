@@ -249,3 +249,14 @@ end
     @test occursin("I 0.0 Hz", s)
     @test Dewdrop._rate_hz(Int[], 0, 100.0) == 0.0
 end
+
+@testitem "a network shows the model of each population once" tags = [:fast] setup = [Show] begin
+    lif = LIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0)
+    adapting = AdaptLIF(; τ = 10.0, EL = 0.0, Vθ = 15.0, Vr = 0.0, R = 1.0, tref = 2.0, a = 0.0, b = 1.0, τw = 50.0)
+    nb = network(; tspan = (0.0, 1.0))
+    foreach(j -> population!(nb, Symbol(:p, j), lif, 2), 1:3)
+    population!(nb, :none, adapting, 0)
+    shown = rich(build(nb))
+    @test occursin(r"none +\[7:6\] +AdaptLIF", shown)              # an empty one too
+    @test count("τw", shown) == 1 && !occursin("models =", shown)
+end

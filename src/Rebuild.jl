@@ -136,7 +136,7 @@ end
 
 @inline _column(a, i, b) = @inbounds a[b]
 @inline _column(a::AbstractMatrix, i, b) = @inbounds a[i, b]
-@inline _changes(params, i, b) = map(a -> _column(a, i, b), params)
+@inline _changes(params, i, b) = _map_values(a -> _column(a, i, b), params)
 @inline _resolved(make, m, params, i, b) = make(m, _replace(m, _changes(params, i, b)))::typeof(m)
 
 # Check requested values as well as the base. A constructor dividing by 100 keeps a zero.

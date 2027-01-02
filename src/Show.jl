@@ -149,8 +149,10 @@ end
 
 # population sub-tree: a simple neuron model expands to its parameters; a merged model (Heterogeneous /
 # multi-type) stays type-level; its parameters are per-neuron, so there is no single sheet to show.
-_pop_param_children(model::AbstractNeuronModel, r) = _param_children(model)
-_pop_param_children(model, r) = Any[]
+function _pop_param_children(model, r)
+    m = _pop_model(model, r)
+    return m isa Union{MultiModel, Heterogeneous} ? Any[] : _param_children(m)
+end
 
 # === neuron model leaves (LIF / AdaptLIF / AdEx / FNSNeuron / @neuron) ===
 function Base.show(io::IO, ::MIME"text/plain", m::AbstractNeuronModel)
@@ -296,13 +298,13 @@ Base.show(io::IO, d::PoissonDrive) = print(io, "PoissonDrive(rate=", _fmt(d.rate
 # === DewdropNetwork: the full problem tree (populations + projections + drive + noise) ===
 # the per-population model: a bare model is shared by every population; a MultiModel resolves the
 # group whose range covers `r`; a Heterogeneous shows its base model.
-_pop_model_str(model::AbstractNeuronModel, r) = string(typeof(model))
-function _pop_model_str(model::MultiModel, r)
-    for (m, rg) in zip(model.models, model.ranges)
-        first(rg) ≤ first(r) && last(r) ≤ last(rg) && return string(typeof(m))
-    end
-    return string(typeof(model))
+_pop_model(model, r) = model
+function _pop_model(model::MultiModel, r)
+    k = findfirst(==(r), model.ranges)              # an empty range also lies within its neighbor
+    k === nothing && (k = findfirst(rg -> first(rg) ≤ first(r) && last(r) ≤ last(rg), model.ranges))
+    return k === nothing ? model : model.models[k]
 end
+_pop_model_str(model, r) = string(typeof(_pop_model(model, r)))
 _pop_model_str(model::Heterogeneous, r) = string(typeof(model.base))
 
 # a projection's `src → dst` label: exact from the builder's `projlabels`, else recovered by matching
