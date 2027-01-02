@@ -77,8 +77,8 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Fixed
 
-- A network with more than 32 projections, stimuli, or monitors, or a model with 30 or more further variables, no longer
-  allocates in each step. With 40 projections a step took hundreds of times longer than with 32, and on a GPU it stopped
+- A network with more than 32 projections, stimuli, or monitors, or a model with 30 or more further variables, or 32 or
+  more parameters that vary between neurons or members, no longer allocates in each step. With 40 projections a step took hundreds of times longer than with 32, and on a GPU it stopped
   with an error (#103).
 - `DewdropNetwork` refuses a model with additional state variables and no step for them. These variables
   could stay at their initial values throughout the run. List `V` and `refrac` once each, use distinct names
@@ -274,11 +274,12 @@ All notable changes to Dewdrop.jl are documented here.
 
 ### Changed
 
-- Projections with the same synapse run as one, with one synaptic current and delay ring for all. A step of a network with
-  56 projections through one synapse takes 0.29 ms, and took 4.5 ms. The last digits of networks with such projections
-  change, and over a long run some spikes. Each projection keeps its number for `Trace` and `syn_overrides`, and one with
-  `STDP` or `STD` runs by itself. `integ.syns[i]` of the others has no current to read, so record it with a `Trace`. During a
-  run the connections of a group take their memory twice.
+- Projections with the same synapse share one synaptic current and delay ring. A step of a network with 56 projections
+  through one synapse takes 0.36 ms on a CPU, and took 4.5 ms. The last digits of networks with such projections change, and a
+  spike that hangs on them. `integ.syns[i].acc` of a projection that shares its synapse is refused, with advice: record it
+  with a `Trace`. A parameter in `syn_overrides` gives its projection a current of its own.
+- A delay of less than one step is refused, such as one that `adjust` sets to 0. Its input could arrive in a later step,
+  which depended on the longest delay of the projection.
 - **Breaking:** `RecordResult` is now `Record`. Its `idx` is `neurons`, which holds numbers in place of a `Colon`, and its
   `monitor`, such as `Trace(:V)`, replaces `kind`, `every`, `bin`, `var`, and `spike_reducer` (#80).
 - `raster(sol; of = :E)` reads the first `Spikes()` that recorded a neuron of `:E`, and throws an error if there is none.

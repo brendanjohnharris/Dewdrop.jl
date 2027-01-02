@@ -170,7 +170,7 @@ end
 # their own: such members (`Float32` weights, mostly) can share one projection.
 function _block_fit(p::Projection, own, coarsest)
     own.scale == coarsest && return own
-    whole = p.plasticity === nothing && all(w -> isinteger(w * coarsest), Array(p.conn.weight))
+    whole = p.plasticity === nothing && _whole(p, coarsest)
     return whole ? (; scale = coarsest) : own
 end
 
@@ -237,8 +237,27 @@ of projections. Stimuli see the neuron index within the member, and member `b` d
 """
 _block_diagonal(nets::AbstractVector{<:DewdropNetwork}; kw...) = first(_stack_members(nets; kw...))
 
-# The block network, and where it holds the projections of the members: `place[b, j]` for projection `j` of member `b`.
-function _stack_members(nets; streams = 0:(length(nets) - 1))
+# What each member gives its projections by itself: the lead and the ring scale of the group of each, or `nothing` without
+# groups. Groups whose weights are whole counts at the coarsest scale of all members deliver the same values there.
+function _member_groups(nets, backend)
+    found = IdDict{Any, Any}()
+    sharings = [get!(() -> _find_sharing(net.projections, backend, net.n, nothing), found, net.projections) for net in nets]
+    any(isnothing, sharings) && return nothing
+    groups = [[_can_share(p) ? (; lead = s.first[j], scale = s.scale[j]) : nothing for (j, p) in pairs(net.projections)] for (net, s) in zip(nets, sharings)]
+    for lead in eachindex(first(groups))
+        mine = [findall(g -> g !== nothing && g.lead == lead, gs) for gs in groups]
+        coarsest = minimum(gs[js[1]].scale for (gs, js) in zip(groups, mine) if !isempty(js); init = Inf)
+        for (net, gs, js) in zip(nets, groups, mine)
+            isempty(js) || gs[js[1]].scale == coarsest || !all(j -> _whole(net.projections[j], coarsest), js) || (gs[js] .= Ref((; lead, scale = coarsest)))
+        end
+    end
+    return groups
+end
+_whole(p, scale) = all(w -> isinteger(w * scale), Array(p.conn.weight))
+
+# The block network, where it holds the projections of the members (`place[b, j]` for projection `j` of member `b`), and
+# which of them share a synapse, as they do in the run of each member by itself.
+function _stack_members(nets; streams = 0:(length(nets) - 1), backend = nothing)
     isempty(nets) && throw(ArgumentError("batch needs at least one member"))
     B = length(nets)
     arch = first(nets).arch
@@ -261,6 +280,7 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
     # by its own source rather than member 1's.
     cells = on_architecture(arch, [(; i, b, stream = Int(streams[b])) for b in 1:B for i in 1:Ns[b]])
     projlist, place = Projection[], zeros(Int, B, nproj)
+    groups, keys_of = _member_groups(nets, backend), Any[]
     Ts = [float_type(net.model) for net in nets]
     fits = IdDict{Any, NamedTuple}()       # members may share a connectome
     for j in 1:nproj
@@ -279,7 +299,8 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
         shared = map(1:B) do b
             p = ps[b]
             _block_mergeable(p.synapse) || return b
-            return (p.synapse, p.plasticity, eltype(p.conn.weight), _block_fit(p, own[b], coarsest))
+            group = groups === nothing ? nothing : groups[b][j]
+            return (p.synapse, p.plasticity, eltype(p.conn.weight), something(group, _block_fit(p, own[b], coarsest)))
         end
         for key in unique(shared)
             bs = findall(isequal(key), shared)
@@ -288,6 +309,7 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
             same = proj.plasticity === nothing || _ring_fit(proj.plasticity, proj.conn, float_type(model), Ntot) == own[first(bs)]
             for (members, p) in (same ? [(bs, proj)] : [([b], stack([b])) for b in bs])
                 push!(projlist, p)
+                push!(keys_of, key isa Tuple && groups !== nothing && groups[first(members)][j] !== nothing ? (key[1], key[4]) : nothing)
                 place[members, j] .= length(projlist)
             end
         end
@@ -301,7 +323,9 @@ function _stack_members(nets; streams = 0:(length(nets) - 1))
         schedule = first(nets).schedule, projections = projs, subpops = subpops,
         stimuli = _member_stimuli(first(nets), cells)
     )
-    return net, place
+    groups === nothing && return net, place, nothing
+    leads = [k === nothing ? i : k[2].lead == 0 ? 0 : findfirst(isequal(k), keys_of) for (i, k) in pairs(keys_of)]
+    return net, place, Sharing(leads, [k === nothing ? NaN : k[2].scale for k in keys_of])
 end
 
 # the unified batch result
@@ -509,8 +533,8 @@ end
 # The B solves are independent and a shared connectome is read-only, so `threads` runs them in parallel
 # (a large member can also use spare threads). `threads = :auto` threads when there are
 # ≥2 members and >1 thread.
-function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :auto, record = nothing, kwargs...)
-    runs = map(enumerate(_merge_members(_resolve_members(nets, alg), record))) do (b, net)
+function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :auto, kwargs...)
+    runs = map(enumerate(_resolve_members(nets, alg))) do (b, net)
         cell = (; b, stream = streams[b])
         projections = map(p -> Projection(_member_synapse(p.synapse, cell), p.conn, p.plasticity), net.projections)
         return _respec(net; drive = nothing, noise = nothing, stimuli = _member_stimuli(net, cell), projections)
@@ -518,7 +542,7 @@ function _solve_multirun(nets, alg; streams, v0 = nothing, v0_seed, threads = :a
     v0s = _member_v0(v0, nets, streams, v0_seed)
     dothread = threads === true || (threads === :auto && length(nets) ≥ 2 && Threads.nthreads() > 1)
     sols = Vector{Any}(undef, length(nets))
-    run!(b, inner) = (sols[b] = _solve(runs[b], alg, inner; v0 = v0s[b], record, _merged = true, kwargs...))
+    run!(b, inner) = (sols[b] = _solve(runs[b], alg, inner; v0 = v0s[b], kwargs...))
     if dothread
         full = length(runs) - length(runs) % Threads.nthreads()
         Threads.@threads for b in 1:full
@@ -552,11 +576,11 @@ end
 
 # Mode B, block-diagonal: stack the B members into one network, one scalar solve.
 function _solve_block(nets, alg; streams, v0 = nothing, v0_seed, record = nothing, kwargs...)
-    stacked, place = _stack_members(_merge_members(_resolve_members(nets, alg), record; block = true); streams)
+    stacked, place, sharing = _stack_members(_resolve_members(nets, alg); streams, backend = get(kwargs, :backend, nothing))
     record === nothing || (record = map(spec -> _stacked_spec(spec, stacked, place), record))
     v0s = _member_v0(v0, nets, streams, v0_seed)
     v = first(v0s) isa AbstractVector ? reduce(vcat, v0s) : v0
-    sol = solve(stacked, alg; v0 = v, record = record, _merged = true, kwargs...)
+    sol = solve(stacked, alg; v0 = v, record = record, _sharing = sharing, kwargs...)
     Ns = [net.n for net in nets]
     offs = [0; cumsum(Ns)[1:(end - 1)]]   # exclusive prefix sum of member sizes (member b's base offset)
     return BatchSolution(

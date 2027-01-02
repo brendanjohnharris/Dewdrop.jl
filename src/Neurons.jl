@@ -77,8 +77,8 @@ that do not occur in the converted fields stay the same. If the fields cannot ho
 convertfloat(::Type{T}, x::AbstractFloat) where {T <: AbstractFloat} = convert(T, x)
 convertfloat(::Type{<:AbstractFloat}, x::Real) = x                      # Integer / Bool / Unsigned: unchanged
 convertfloat(::Type{<:AbstractFloat}, x::Union{Symbol, AbstractString, Function, Type, AbstractRange, WeightKind}) = x
-convertfloat(::Type{T}, x::Tuple) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
-convertfloat(::Type{T}, x::NamedTuple) where {T <: AbstractFloat} = map(e -> convertfloat(T, e), x)
+convertfloat(::Type{T}, x::Tuple) where {T <: AbstractFloat} = _map_values(e -> convertfloat(T, e), x)
+convertfloat(::Type{T}, x::NamedTuple) where {T <: AbstractFloat} = _map_values(e -> convertfloat(T, e), x)
 function convertfloat(::Type{T}, x::AbstractArray) where {T <: AbstractFloat}
     E = eltype(x)
     E <: Union{T, Integer, Symbol, AbstractString} && return x
