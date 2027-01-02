@@ -216,33 +216,27 @@ end
 nothing # hide
 ```
 
-A [`SparseCSR`](@ref) takes a list of `(source, target, weight, delay)` tuples, with
-weights in pA and delays in ms. The ranges `ids` follow the order of the populations in
-step 2. We reserve space for the whole list before drawing the first pair.
+None of the built-in [connection rules](../guide/networks.md#Projections) draws a given number of pairs
+with replacement, so we [define one](../guide/networks.md#A-custom-connection-rule). A
+[`SparseCSR`](@ref) takes a list of `(source, target, weight, delay)` tuples, with weights in pA and
+delays in ms. The rule draws the two neurons from the ranges of their populations, then a weight and a delay.
 
 ```@example microcircuit
-function wiring(n, count, weights, dt)
-    rng = Xoshiro(3)
-    ids = [stop - k + 1:stop for (k, stop) in zip(n, cumsum(n))]
-    edges = Tuple{Int32, Int32, Float32, Float32}[]
-    sizehint!(edges, sum(count))
-    for i in eachindex(n), j in eachindex(n)
-        d = isodd(j) ? 1.5 : 0.75
-        for _ in 1:count[i, j]
-            w = weights[i, j] * draw(rng, 1.0, 0.1, 0.0)
-            src, dst = rand(rng, ids[j]), rand(rng, ids[i])
-            delay = draw(rng, d, d / 2, dt / 2)
-            push!(edges, (src, dst, w, delay))
-        end
-    end
-    N = sum(n)
-    return SparseCSR(CPU(), edges; npre = N, npost = N, index_type = Int32)
+struct FixedTotal <: Dewdrop.AbstractConnectionRule
+    count::Int
+end
+
+function Dewdrop.connectome(rule::FixedTotal, neurons; weight, delay, seed, index_type)
+    (; sources, targets, npre, npost) = neurons
+    rng = Xoshiro(seed)
+    edges = [(rand(rng, sources), rand(rng, targets), weight(rng), delay(rng)) for _ in 1:rule.count]
+    return SparseCSR(CPU(), edges; npre, npost, index_type)
 end
 nothing # hide
 ```
 
-The list covers the whole network, so we pass it to [`project!`](@ref) for `:all => :all`.
-All recurrent connections and the external drive use the same synapse model.
+Connect each pair of populations with [`project!`](@ref). All recurrent connections and the external drive
+use the same synapse model, so the projections [run as one](../guide/networks.md#Many-projections).
 
 ```@example microcircuit
 function microcircuit(scale; arch)
@@ -251,7 +245,13 @@ function microcircuit(scale; arch)
     nb, v0 = populations(n, dc; arch)
     factor = sqrt(scale) * charge_factor
     drive!(nb, :all, syn, background(n, scale, J / factor))
-    project!(nb, :all => :all, syn, wiring(n, counts(scale), W ./ factor, dt))
+    count = counts(scale)
+    for i in 1:8, j in 1:8
+        w, d = W[i, j] / factor, isodd(j) ? 1.5 : 0.75
+        project!(nb, pops[j] => pops[i], syn, FixedTotal(count[i, j]); seed = 8i + j, index_type = Int32,
+                 weight = rng -> Float32(w * draw(rng, 1.0, 0.1, 0.0)),
+                 delay = rng -> Float32(draw(rng, d, d / 2, dt / 2)))
+    end
     return build(nb), v0
 end
 
@@ -359,7 +359,7 @@ for the entire second.
 Set `scale` to 1 to restore all 77,169 neurons and about 299 million recurrent synapses.
 With [`GPU`](@ref), `build` copies the connections to the device. The raster (a)
 again samples 4,000 neurons, and the rate distributions (b) include every neuron.
-The run needs about 14 GB of memory on the host and 6 GB on the GPU.
+The run needs about 13 GB of memory on the host and 11 GB on the GPU.
 
 ```julia
 using CUDA
