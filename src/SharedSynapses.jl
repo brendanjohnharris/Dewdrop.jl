@@ -14,7 +14,8 @@ struct Sharing
 end
 
 # A ring holds weights to about 16 digits of the largest input of a neuron. Projections share one only if this loses at most
-# `_SHARED_RANGE` of the precision that each would have by itself, and if their sum cannot exceed what the ring holds.
+# `_SHARED_RANGE` of the precision that each would have by itself. A scale leaves room for `_FP_SAFETY` times the largest
+# input, so half as many projections cannot exceed what the ring holds.
 const _SHARED_RANGE = 2.0^16
 function _sharing(ps, N; apart = ())
     n = length(ps)
@@ -25,7 +26,7 @@ function _sharing(ps, N; apart = ())
         nedges(p.conn) == 0 && (sharing.first[j] = 0; continue)
         scale = fixedpoint_scale(p.conn.post, p.conn.weight, N)
         k = findfirst(groups) do g
-            _same(ps[first(g.members)].synapse, p.synapse) && length(g.members) < _FP_SAFETY &&
+            _same(ps[first(g.members)].synapse, p.synapse) && length(g.members) < _FP_SAFETY ÷ 2 &&
                 max(g.high[], scale) ≤ _SHARED_RANGE * min(g.low[], scale)
         end
         k === nothing && (push!(groups, (; members = Int[], low = Ref(scale), high = Ref(scale))); k = length(groups))
@@ -51,7 +52,7 @@ _overridden(::Nothing) = ()
 _overridden(overrides) = [j for (j, params) in pairs(overrides isa NamedTuple ? values(overrides) : overrides) if !isempty(params)]
 
 # The states of all projections. `make(j, p, conn; kw...)` makes that of `p`, number `j`, whose delays are in steps in `conn`.
-_make_synstates(make, ps, conns, ::Nothing, record) = map(make, ntuple(identity, Val(length(ps))), ps, conns)
+_make_synstates(make, ps, conns, ::Nothing, record) = _map_values(make, ntuple(identity, Val(length(ps))), ps, conns)
 function _make_synstates(make, ps, conns, sharing::Sharing, record)
     (; first, scale) = sharing
     recorded = _recorded_projections(record)
@@ -59,13 +60,13 @@ function _make_synstates(make, ps, conns, sharing::Sharing, record)
     for (j, (p, conn)) in enumerate(zip(ps, conns))
         group = findall(==(first[j]), first)
         if first[j] == 0
-            push!(states, j in recorded ? make(j, p, conn) : SharedSyn(nothing, nothing, conn, nothing))
+            push!(states, j in recorded ? make(j, p, conn) : SharedSyn(nothing, nothing, conn, nothing, 1:0))
         elseif length(group) == 1
             push!(states, isnan(scale[j]) ? make(j, p, conn) : make(j, p, conn; scale = scale[j]))
         else
             lead = j == first[j] ? make(j, p, conn; scale = scale[j], longest = maximum(k -> maximum(conns[k].delay), group)) : nothing
             ring = lead === nothing ? states[first[j]].buf : lead.buf
-            push!(states, SharedSyn(lead, ring, conn, j in recorded ? make(j, p, conn) : nothing))
+            push!(states, SharedSyn(lead, ring, conn, j in recorded ? make(j, p, conn) : nothing, _source_rows(conn)))
         end
     end
     return Tuple(states)
@@ -78,7 +79,7 @@ _recorded_projections(record) = [_recorded(spec) for spec in values(record)]
 
 # A current of the group must not pass for one of the projection.
 function Base.getproperty(s::SharedSyn, name::Symbol)
-    name in (:lead, :buf, :conn, :own) && return getfield(s, name)
+    name in (:lead, :buf, :conn, :own, :rows) && return getfield(s, name)
     own = getfield(s, :own)
     own === nothing || return getproperty(own, name)
     throw(
@@ -104,7 +105,17 @@ struct _Deposit{R, C} <: AbstractSynapseState
 end
 @inline _deposits(f::F, s::SharedSyn, args...) where {F} =
     (s.buf === nothing || f(_Deposit(s.buf, s.conn), args...); s.own === nothing || f(s.own, args...); nothing)
-@inline _propagate_nosync!(s::SharedSyn, integ) = _deposits(_propagate_nosync!, s, integ)
+@inline function _propagate_nosync!(s::SharedSyn, integ)
+    s.buf === nothing || _scatter_nosync!(s.buf, s.conn, integ.spiked, integ; s.rows)
+    return s.own === nothing ? nothing : _propagate_nosync!(s.own, integ)
+end
+# The neurons with connections, often one population of many, so that a step need not look at all for spikes.
+_source_rows(conn) = 1:npre(conn)
+function _source_rows(conn::SparseCSR{<:Array})
+    (; rowptr) = conn
+    nedges(conn) == 0 && return 1:0
+    return (searchsortedlast(rowptr, rowptr[1])):(searchsortedfirst(rowptr, rowptr[end]) - 1)
+end
 @inline _compacted_propagate!(s::SharedSyn, active, na, integ) = _deposits(_compacted_propagate!, s, active, na, integ)
 @inline _bcompacted_propagate!(s::SharedSyn, active, na, max_na, integ) = _deposits(_bcompacted_propagate!, s, active, na, max_na, integ)
 
@@ -131,6 +142,6 @@ function _adapt_synstates(to, syns::Tuple)
         s isa SharedSyn || return adapt(to, s)
         lead = adapt(to, s.lead)
         lead === nothing || (rings[s.buf.slots] = lead.buf)
-        return SharedSyn(lead, s.buf === nothing ? nothing : rings[s.buf.slots], adapt(to, s.conn), adapt(to, s.own))
+        return SharedSyn(lead, s.buf === nothing ? nothing : rings[s.buf.slots], adapt(to, s.conn), adapt(to, s.own), s.rows)
     end
 end

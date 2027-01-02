@@ -491,8 +491,7 @@ end
     end
     # a newly added synapse model has to be classified above, or this fails
     covered = union(Set(nameof(typeof(s)) for s in sources), Set(nameof(typeof(s)) for s in ordinary))
-    places = Set((:_Merged, :_Observed))                      # of projections that run as part of another, see merge.jl
-    @test Set(nameof.(subtypes(Dewdrop.AbstractSynapseModel))) == union(covered, places)
+    @test Set(nameof.(subtypes(Dewdrop.AbstractSynapseModel))) == covered
 end
 
 @testitem "a member is the same in every mode, whatever drives it" setup = [Blockbatch] begin

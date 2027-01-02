@@ -114,19 +114,17 @@ project!(nb, :E => :E, ConductanceSynapse(τ = 5.0, Erev = 0.0), FixedProbabilit
 ### Many projections
 
 Write one `project!` for each pair of populations. The inputs through a synapse add up, so projections with the same
-synapse model and parameters run as one, with one synaptic current and one delay buffer for each neuron. The cost of a
-step then depends on the number of different synapses and of connections, and not on the number of projections. One
-without connections costs nothing.
+synapse model and parameters share one synaptic current and one delay buffer for each neuron. The cost of a step then
+depends on the number of different synapses, connections, and spikes, and hardly on the number of projections.
 
-The projections keep their numbers. `Trace(:Isyn; projection = 3)` records the current of the third alone, and recording
-it does not change the run. These run by themselves:
+Each projection keeps its number and its own connections. `Trace(:Isyn; projection = 3)` records the current of the
+third alone, and recording it does not change the run. These have a current of their own:
 
 - projections with [`STDP`](@ref) or [`STD`](@ref), and external sources
-- projections whose synapse differs in any parameter, or whose connections differ in a number type
+- projections whose synapse differs in any parameter, or that `syn_overrides` gives values for each member
 - a synapse model of your own, since its response may saturate
+- projections with weights that are integers, or very different in size from those of the others
 - all projections in training with [`Differentiable`](@ref)
-
-[`init`](@ref) copies the connections of a group into one connectome, so they take their memory twice during a run.
 
 ### External drive
 

@@ -218,7 +218,7 @@ _threads_pay(m::BatchedModel, syns, stimuli, N, nt) = _threads_pay(m.base, syns,
     end
 end
 
-function batched_scatter!(buf::BatchedRing, conn::SparseCSR, spiked, now::Integer; sync::Bool = false)
+function batched_scatter!(buf::BatchedRing, conn::SparseCSR, spiked, now::Integer; sync::Bool = false, rows = nothing)
     backend = get_backend(buf.slots)
     ne = nedges(conn)
     if ne > 0 && !isempty(spiked)
@@ -237,14 +237,14 @@ end
 function batched_scatter!(
         buf::BatchedRing{<:Array},
         conn::SparseCSR{<:Array, <:Array, <:Array, <:Array},
-        spiked::AbstractArray, now::Integer; sync::Bool = false,
+        spiked::AbstractArray, now::Integer; sync::Bool = false, rows = axes(spiked, 1),
     )
     slots, L, scale = buf.slots, buf.L, buf.scale
     rowptr, post, weight, delay = conn.rowptr, conn.post, conn.weight, conn.delay
     n = Int(now)
-    N, B = size(spiked)
-    if Threads.nthreads() == 1 || _scatter_work(conn, spiked) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
-        @inbounds for b in 1:B, pre in 1:N
+    B = size(spiked, 2)
+    if Threads.nthreads() == 1 || _scatter_work(conn, spiked, rows) < Threads.nthreads() * _SCATTER_MIN_PER_THREAD
+        @inbounds for b in 1:B, pre in rows
             spiked[pre, b] || continue
             for e in rowptr[pre]:(rowptr[pre + 1] - 1)
                 slots[post[e], b, mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
@@ -252,7 +252,7 @@ function batched_scatter!(
         end
     else
         Threads.@threads for b in 1:B
-            @inbounds for pre in 1:N
+            @inbounds for pre in rows
                 spiked[pre, b] || continue
                 for e in rowptr[pre]:(rowptr[pre + 1] - 1)
                     slots[post[e], b, mod(n + delay[e], L) + 1] += _fp_quantise(eltype(slots), weight[e], scale)
@@ -263,8 +263,8 @@ function batched_scatter!(
     return nothing
 end
 
-@inline _scatter_nosync!(buf::BatchedRing, conn, spiked, integ) =
-    batched_scatter!(buf, conn, spiked, integ.n; sync = false)
+@inline _scatter_nosync!(buf::BatchedRing, conn, spiked, integ; rows = axes(spiked, 1)) =
+    batched_scatter!(buf, conn, spiked, integ.n; sync = false, rows)
 
 # Batched compacted scatter (the per-column analogue of src/Compaction.jl)
 # Each batch column has its own spiking set, so the compacted list is per-column: `active` is
@@ -482,7 +482,7 @@ Base.@constprop :aggressive function _batched_init(
     foreach(p -> _check_projection(p, N), prob.projections)
     _sharing === missing && (_sharing = _find_sharing(prob.projections, nothing, N, syn_overrides))
     make(j, p, conn; kw...) = _make_batched_synstate(arch, p.synapse, conn, p.plasticity, T, N, B, dt, ov(j); kw...)
-    syns = _make_synstates(make, prob.projections, map(p -> _resolve_delays(p.conn, dt), prob.projections), _sharing, record)
+    syns = _make_synstates(make, prob.projections, _map_values(p -> _resolve_delays(p.conn, dt), prob.projections), _sharing, record)
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
     extras = (_opt_stim(prob.noise)..., prob.stimuli...)
     for c in (inp, (s.input for s in extras if s isa ConstantCurrent)...)
@@ -574,7 +574,7 @@ end
 function BatchedSolution(integ::BatchedIntegrator)
     return BatchedSolution(
         integ.state, integ.spike_count, integ.n, integ.dt,
-        _covered_tspan(integ), integ.batch, map(m -> Record(m, integ), integ.monitors),
+        _covered_tspan(integ), integ.batch, _map_values(m -> Record(m, integ), integ.monitors),
         integ.subpops, _state_units(integ),
     )
 end

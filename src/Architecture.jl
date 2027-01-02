@@ -80,8 +80,12 @@ end
 end
 @generated _any_tuple(f::F, t::Tuple) where {F} = Expr(:block, Expr(:meta, :inline), Expr(:||, (:(f(t[$i])) for i in 1:fieldcount(t))..., false))
 @generated _rest(t::Tuple) = Expr(:block, Expr(:meta, :inline), Expr(:tuple, (:(t[$i]) for i in 2:fieldcount(t))...))
-# `map` over tuples of one length, or over the fields of named tuples by name.
+# `map` over tuples of one length, or over named tuples with the same names.
 @generated function _map_values(f::F, t, rest...) where {F}
+    alike = t <: NamedTuple ? NamedTuple{fieldnames(t)} : NTuple{fieldcount(t), Any}
+    for r in rest
+        r <: alike || return :(_names_differ(t, $(r <: Union{Tuple, NamedTuple} ? fieldnames(r) : r)))
+    end
     each = map(1:fieldcount(t)) do i
         at = t <: NamedTuple ? QuoteNode(fieldname(t, i)) : i
         :(f(getfield(t, $at), $((:(getfield(rest[$j], $at)) for j in 1:length(rest))...)))
@@ -89,3 +93,4 @@ end
     values = Expr(:tuple, each...)
     return Expr(:block, Expr(:meta, :inline), t <: NamedTuple ? :(NamedTuple{$(fieldnames(t))}($values)) : values)
 end
+@noinline _names_differ(t, got) = throw(ArgumentError("a neuron has the variables $(keys(t)), in this order, but its model returned $got."))

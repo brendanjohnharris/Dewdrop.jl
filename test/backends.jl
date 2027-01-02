@@ -108,7 +108,7 @@
             function threads(model, N; synapses = (), kw...)     # does a step start tasks? they are what it allocates
                 projections = map(s -> Projection(s, Dewdrop._empty_csr(Dewdrop.CPU(), N)), synapses)
                 net = DewdropNetwork(model, N; input = 0.0, tspan = (0.0, 10.0), projections, kw...)
-                integ = init(net, FixedStep(0.1); backend = Fused(), _merged = true)      # keeps projections without connections
+                integ = init(net, FixedStep(0.1); backend = Fused(), _sharing = nothing)      # keeps projections without connections
                 foreach(_ -> step!(integ), 1:3)
                 return (@allocated step!(integ)) > 0
             end
@@ -130,7 +130,7 @@
             varied(key) = Heterogeneous(m; key => fill(getfield(m, key), 8))
             function pays(model; synapses = (), input = 0.0, stimuli = nothing)
                 projections = map(s -> Projection(s, Dewdrop._empty_csr(Dewdrop.CPU(), 8)), synapses)
-                g = init(DewdropNetwork(model, 8; input, tspan = (0.0, 1.0), projections, stimuli), FixedStep(0.1); _merged = true)
+                g = init(DewdropNetwork(model, 8; input, tspan = (0.0, 1.0), projections, stimuli), FixedStep(0.1); _sharing = nothing)
                 return (N, nt) -> Dewdrop._threads_pay(g.model, g.syns, g.stimuli, N, nt)
             end
             each(arrays) = [f for a in arrays for f in (pays(m; input = a), pays(Heterogeneous(m; EL = a)))]
