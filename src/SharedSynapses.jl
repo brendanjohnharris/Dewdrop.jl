@@ -51,25 +51,28 @@ _find_sharing(ps::Tuple, backend, N, overrides) = _sharing(ps, N; apart = _overr
 _overridden(::Nothing) = ()
 _overridden(overrides) = [j for (j, params) in pairs(overrides isa NamedTuple ? values(overrides) : overrides) if !isempty(params)]
 
-# The states of all projections. `make(j, p, conn; kw...)` makes that of `p`, number `j`, whose delays are in steps in `conn`.
-_make_synstates(make, ps, conns, ::Nothing, record) = _map_values(make, ntuple(identity, Val(length(ps))), ps, conns)
-function _make_synstates(make, ps, conns, sharing::Sharing, record)
+# The states of all projections. `make(j, p, conn, options)` makes that of `p`, number `j`, whose delays are in steps in
+# `conn`. It works on lists, so that it compiles once for all networks.
+_make_synstates(make, ps::Tuple, sharing::Sharing, record, dt) = Tuple(_list_synstates(make, Any[ps...], sharing, record, dt))
+function _list_synstates(make, ps::Vector{Any}, sharing, record, dt)
     (; first, scale) = sharing
     recorded = _recorded_projections(record)
+    conns = Any[_resolve_delays(p.conn, dt) for p in ps]
     states = Any[]
-    for (j, (p, conn)) in enumerate(zip(ps, conns))
+    for (j, conn) in enumerate(conns)
+        own(options = (;)) = make(j, ps[j], conn, options)
         group = findall(==(first[j]), first)
         if first[j] == 0
-            push!(states, j in recorded ? make(j, p, conn) : SharedSyn(nothing, nothing, conn, nothing, 1:0))
+            push!(states, j in recorded ? own() : SharedSyn(nothing, nothing, conn, nothing, 1:0))
         elseif length(group) == 1
-            push!(states, isnan(scale[j]) ? make(j, p, conn) : make(j, p, conn; scale = scale[j]))
+            push!(states, isnan(scale[j]) ? own() : own((; scale = scale[j])))
         else
-            lead = j == first[j] ? make(j, p, conn; scale = scale[j], longest = maximum(k -> maximum(conns[k].delay), group)) : nothing
+            lead = j == first[j] ? own((; scale = scale[j], longest = maximum(k -> Int(maximum(conns[k].delay)), group))) : nothing
             ring = lead === nothing ? states[first[j]].buf : lead.buf
-            push!(states, SharedSyn(lead, ring, conn, j in recorded ? make(j, p, conn) : nothing, _source_rows(conn)))
+            push!(states, SharedSyn(lead, ring, conn, j in recorded ? own() : nothing, _source_rows(conn)))
         end
     end
-    return Tuple(states)
+    return states
 end
 _recorded(spec) = nothing
 _recorded(t::Trace) = t.projection

@@ -481,8 +481,16 @@ Base.@constprop :aggressive function _batched_init(
     ov(j) = syn_overrides === nothing ? (;) : get(syn_overrides, j, (;))
     foreach(p -> _check_projection(p, N), prob.projections)
     _sharing === missing && (_sharing = _find_sharing(prob.projections, nothing, N, syn_overrides))
-    make(j, p, conn; kw...) = _make_batched_synstate(arch, p.synapse, conn, p.plasticity, T, N, B, dt, ov(j); kw...)
-    syns = _make_synstates(make, prob.projections, _map_values(p -> _resolve_delays(p.conn, dt), prob.projections), _sharing, record)
+    syns = if _sharing === nothing
+        ntuple(Val(length(prob.projections))) do j
+            p = prob.projections[j]
+            _make_batched_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, B, dt, ov(j))
+        end
+    else
+        _make_synstates(prob.projections, _sharing, record, dt) do j, p, conn, options
+            _make_batched_synstate(arch, p.synapse, conn, p.plasticity, T, N, B, dt, ov(j); options...)
+        end
+    end
     inp = input === nothing ? prob.input : on_architecture(arch, to_current(input))
     extras = (_opt_stim(prob.noise)..., prob.stimuli...)
     for c in (inp, (s.input for s in extras if s isa ConstantCurrent)...)

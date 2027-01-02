@@ -351,8 +351,13 @@ Base.@constprop :aggressive function _init(
     # so a physical delay means a fixed latency regardless of dt and the scatter reads an integer connectome.
     foreach(p -> _check_projection(p, N), prob.projections)
     _sharing === missing && (_sharing = _find_sharing(prob.projections, bk, N, nothing))
-    make(j, p, conn; kw...) = _make_synstate(arch, p.synapse, conn, p.plasticity, T, N, dt; kw...)
-    syns = _make_synstates(make, prob.projections, _map_values(p -> _resolve_delays(p.conn, dt), prob.projections), _sharing, record)
+    syns = if _sharing === nothing
+        _map_values(p -> _make_synstate(arch, p.synapse, _resolve_delays(p.conn, dt), p.plasticity, T, N, dt), prob.projections)
+    else
+        _make_synstates(prob.projections, _sharing, record, dt) do j, p, conn, options
+            _make_synstate(arch, p.synapse, conn, p.plasticity, T, N, dt; options...)
+        end
+    end
     gtot = fill!(allocate(arch, T, N), zero(T))
     itot = fill!(allocate(arch, T, N), zero(T))
     arrivals = _any_tuple(_needs_arrivals, syns) ? allocate(arch, T, N) : nothing
