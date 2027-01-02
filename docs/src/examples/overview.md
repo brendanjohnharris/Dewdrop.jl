@@ -17,6 +17,7 @@ the page links to the original, so you can read the two side by side.
 | [A cortical microcircuit](microcircuit.md) | Can wiring explain why layers and cell types fire at different rates? | Potjans and Diesmann (2014), in NEST |
 | [A traveling pulse](traveling-pulse.md) | How fast does activity spread along a line of neurons? | Golomb and Ermentrout (2000) |
 | [Training a small classifier](classifier.md) | How can a network of spiking neurons be trained? | SpyTorch, tutorial 1 |
+| [The Ising model](ising.md) | When is a general simulator the right tool, and when a kernel of your own? | Onsager (1944) and Yang (1952), exact solutions |
 
 The examples run from one neuron to large and trained networks, and each can be read alone. The balanced random network
 gives every quantity its unit, from the parameters to the figures; the others use plain numbers in Dewdrop's

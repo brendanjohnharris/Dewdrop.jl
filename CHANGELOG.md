@@ -79,6 +79,10 @@ All notable changes to Dewdrop.jl are documented here.
   agree to the last bit.
 - Docstrings for `traceplot!`, `phaseplane!` and `positionplot!`, and guide sections on `STD`,
   `ConstantCurrent` and `FunctionalConductance`.
+- An example page on the Ising model, from a neuron model of your own to calculated connections and a GPU kernel of its
+  own, checked against the exact solution (#106).
+- `Dewdrop.draw_uniform` and `Dewdrop.draw_normal` are public, for random values in a function of `FunctionalCurrent` and
+  its like. The same seed, step, and neuron always give the same draw.
 - Docstrings for `AbstractStimulus`, `stim_point`, and `connectivity!`, and a guide section on networks that do not fit in
   the memory of a GPU.
 - The Zenodo DOI in the README.
