@@ -105,23 +105,31 @@ function _connection_value(x::_ByDistance, call, name, pre, positions, period)
             throw(ArgumentError("$call supplies the positions and period. Use `$name = by_distance(f)`."))
         positions, period
     end
-    f = _takes_length(x.f)
-    function at(i, j)
-        max(i, j) ≤ length(pos) || throw(
-            DimensionMismatch("In $call, give `$name = by_distance(f, positions)` a position for each neuron, including $(max(i, j)).")
-        )
-        a, b = pos[i], pos[j]
-        applicable(distance, a, b, box) || throw(
-            ArgumentError("In $call, give `$name = by_distance(f, positions)` coordinate tuples of equal length.")
-        )
-        box === nothing || length(box) == length(a) || throw(
-            DimensionMismatch("In $call, give `$name = by_distance(f, positions; period)` one box length per coordinate.")
-        )
-        d = distance(a, b, box)
-        applicable(f, d) || throw(ArgumentError("In $call, `$name = by_distance(f)` needs a function `f(d)` of one distance."))
-        return f(d)
-    end
-    return _PerPair(at, call)
+    return _PerPair(_ByDistance(_takes_length(x.f), pos, box))
+end
+
+@inline _separation(x::_ByDistance, i, j) = distance(x.positions[i], x.positions[j], x.period)
+@inline (x::_ByDistance)(i, j) = x.f(_separation(x, i, j))
+
+function _check_distance(x::_ByDistance, i, j, call, name)
+    pos, box = x.positions, x.period
+    max(i, j) ≤ length(pos) || throw(
+        DimensionMismatch("In $call, give `$name = by_distance(f, positions)` a position for each neuron, including $(max(i, j)).")
+    )
+    a, b = pos[i], pos[j]
+    applicable(distance, a, b, box) || throw(
+        ArgumentError("In $call, give `$name = by_distance(f, positions)` coordinate tuples of equal length.")
+    )
+    box === nothing || length(box) == length(a) || throw(
+        DimensionMismatch("In $call, give `$name = by_distance(f, positions; period)` one box length per coordinate.")
+    )
+    return _separation(x, i, j)
+end
+function _pair_value(x::_PerPair{<:_ByDistance}, i, j, call, name)
+    d = _check_distance(x.f, i, j, call, name)
+    f = x.f.f
+    applicable(f, d) || throw(ArgumentError("In $call, `$name = by_distance(f)` needs a function `f(d)` of one distance."))
+    return f(d)
 end
 
 # Connection kernels: distance → probability in [0, 1]
@@ -148,6 +156,28 @@ box_kernel(r; p = 1.0) = (r = to_length(r); d -> to_length(d) ≤ r ? p : zero(p
 
 export gaussian_kernel, exponential_kernel, box_kernel
 
+struct _Pairs{R, K, P, L}
+    targets::R
+    allow_self::Bool
+    seed::UInt64
+    kernel::K
+    positions::P
+    period::L
+end
+_distance_pairs(seed, targets, allow_self, kernel, positions, period) =
+    _Pairs(targets, allow_self, domain_seed(seed, DOMAIN_DISTPROB), _takes_length(kernel), to_length(positions), to_length(period))
+
+@inline function _accept(draw::_Pairs, pre, post)
+    d = distance(draw.positions[pre], draw.positions[post], draw.period)
+    return draw_uniform(Float64, draw.seed, pre, post) < draw.kernel(d)
+end
+@inline function _foreach_target(f::F, draw::_Pairs, pre, table) where {F}
+    for post in draw.targets
+        _visit_target(f, draw, pre, post)
+    end
+    return nothing
+end
+
 """
     distance_prob(arch, positions; kernel, weight, delay, seed, allow_self=false, period=nothing, sources=eachindex(positions), targets=eachindex(positions))
 
@@ -167,22 +197,11 @@ function distance_prob(
         seed::Integer, allow_self::Bool = false, period = nothing,
         sources = eachindex(positions), targets = eachindex(positions), index_type = nothing
     ) where {W, D}
-    positions, period = to_length(positions), to_length(period)
-    kernel = _takes_length(kernel)
-    npost = length(positions)
+    draw = _distance_pairs(seed, targets, allow_self, kernel, positions, period)
+    npost = length(draw.positions)
     (isempty(sources) || isempty(targets)) && return _empty_csr(arch, npost; index_type)
-    dseed = domain_seed(seed, DOMAIN_DISTPROB)                         # independent of positions / other builders
-    of_source = SourceValues(:distance_prob, weight, delay, sources, positions, period)
-    edges = _edge_list(of_source)
-    for pre in sources
-        w, d = of_source(pre)
-        ppos = positions[pre]
-        for post in targets
-            (!allow_self && pre == post) && continue
-            draw_uniform(Float64, dseed, pre, post) < kernel(distance(ppos, positions[post], period)) || continue
-            push!(edges, (Int(pre), Int(post), w, d))
-        end
-    end
+    of_source = SourceValues(:distance_prob, weight, delay, sources, draw.positions, draw.period)
+    edges = _draw_edges!(_edge_list(of_source), draw, sources, of_source)
     return _csr(identity, arch, edges; npre = npost, npost, index_type, values = of_source)
 end
 export distance_prob
