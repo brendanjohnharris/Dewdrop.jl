@@ -8,6 +8,8 @@
 
 import Random123: philox
 
+public draw_uniform, draw_normal
+
 # Golden-ratio odd constant; spreads the entity index across the RNG key space so
 # that adjacent entities draw from well-separated streams.
 const _RNG_MIX = 0x9e3779b97f4a7c15

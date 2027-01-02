@@ -175,6 +175,8 @@ PoissonSource
 SpikeSourceArray
 SynapticInput
 WhiteNoise
+Dewdrop.draw_uniform
+Dewdrop.draw_normal
 ```
 
 ## Scheduling

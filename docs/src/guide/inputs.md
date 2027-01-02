@@ -125,7 +125,8 @@ The time has the number type of the network. A `Float32` network passes a `Float
 
 The function is stateless and may use numbers and arrays. On the GPU it can only use those that it
 captures, which the network copies to the device when it is built. A function does not capture global variables, so
-write it in a `let` block or inside another function.
+write it in a `let` block or inside another function. For random values, call [`Dewdrop.draw_uniform`](@ref) or
+[`Dewdrop.draw_normal`](@ref) with the number of the step and the neuron: the same arguments always give the same draw.
 
 ```julia
 DewdropNetwork(m, 100; input = 0.0, tspan = (0.0, 1.0),
