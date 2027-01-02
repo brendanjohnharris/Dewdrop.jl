@@ -76,6 +76,7 @@ pages = [
         "A cortical microcircuit" => "examples/microcircuit.md",
         "A traveling pulse" => "examples/traveling-pulse.md",
         "Training a small classifier" => "examples/classifier.md",
+        "The Ising model" => "examples/ising.md",
     ],
     "Performance" => [
         "Choosing a backend" => "guide/backends.md",
